@@ -7,7 +7,7 @@ USER ftuser
 WORKDIR /freqtrade/trading_system_src
 COPY --chown=ftuser:ftuser pyproject.toml README.md ./
 COPY --chown=ftuser:ftuser src ./src
-RUN pip freeze > /tmp/freqtrade-constraints.txt \
+RUN pip freeze --exclude-editable > /tmp/freqtrade-constraints.txt \
     && pip install --no-cache-dir --user --constraint /tmp/freqtrade-constraints.txt . \
     && rm /tmp/freqtrade-constraints.txt
 

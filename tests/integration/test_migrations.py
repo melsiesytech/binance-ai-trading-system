@@ -3,6 +3,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from sqlalchemy import inspect
 
 from trading_system.persistence.db import downgrade_base, make_engine, run_migrations
@@ -75,3 +76,12 @@ def test_cli_refuses_unsafe_config(tmp_path: Path) -> None:
     )
     assert r.returncode == 1
     assert "ALLOW_FUTURES" in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("url", ["postgresql://u:pw@host:notaport/db", "", "mysql://u:pw9z@h/db"])
+def test_cli_bad_url_reports_unhealthy(url: str) -> None:
+    r = _health(url)
+    assert r.returncode == 1
+    assert "Traceback" not in r.stderr
+    assert '"healthy": false' in r.stdout
+    assert "pw9z" not in r.stdout + r.stderr

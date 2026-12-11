@@ -22,9 +22,15 @@ def _health() -> int:
         print(json.dumps({"healthy": False, "error": str(exc)}))
         return 1
     configure_logging(settings.log_level, stream=sys.stderr)
-    engine = make_engine(settings.database_url.get_secret_value())
-    report = check_health(engine, settings.safety)
-    engine.dispose()
+    try:
+        engine = make_engine(settings.database_url.get_secret_value())
+    except Exception as exc:  # bad/unsupported URL: report the type only, never the URL
+        print(json.dumps({"healthy": False, "error": f"database url: {type(exc).__name__}"}))
+        return 1
+    try:
+        report = check_health(engine, settings.safety)
+    finally:
+        engine.dispose()
     print(json.dumps({"healthy": report.healthy, "checks": report.checks}))
     return 0 if report.healthy else 1
 

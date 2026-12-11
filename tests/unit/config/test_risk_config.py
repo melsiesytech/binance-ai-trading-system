@@ -99,3 +99,23 @@ def test_hash_stable_and_sensitive(tmp_path: Path) -> None:
     assert a == config_hash(load_risk_config(PROVISIONAL))
     changed = _raw() | {"risk_per_trade": "0.002"}
     assert config_hash(load_risk_config(_write(tmp_path, changed))) != a
+
+
+def test_duplicate_key_rejected(tmp_path: Path) -> None:
+    text = PROVISIONAL.read_text() + 'risk_per_trade: "0.9"\n'
+    p = tmp_path / "dup.yaml"
+    p.write_text(text)
+    with pytest.raises(ValueError, match="risk_per_trade"):
+        load_risk_config(p)
+
+
+@pytest.mark.parametrize("value", [1, True])
+def test_unquoted_numbers_rejected(value: object) -> None:
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_raw() | {"risk_per_trade": value})
+
+
+@pytest.mark.parametrize("value", [True, "3", 1.0])
+def test_max_positions_must_be_plain_int(value: object) -> None:
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_raw() | {"max_concurrent_positions": value})

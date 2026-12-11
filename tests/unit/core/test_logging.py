@@ -64,3 +64,35 @@ def test_exception_text_redacted(stream: io.StringIO) -> None:
     out = stream.getvalue()
     assert "abc123" not in out
     assert "ValueError" in out
+
+
+class _Obj:
+    def __repr__(self) -> str:
+        return "C(token=tok555)"
+
+
+@pytest.mark.parametrize(
+    "kwargs, secret",
+    [
+        ({"err": ValueError("postgresql://u:hunter2e@h/db")}, "hunter2e"),
+        ({"o": _Obj()}, "tok555"),
+        ({"s": {"password=setpw1"}}, "setpw1"),
+        ({"t": 'password="hunter2a"'}, "hunter2a"),
+        ({"t": str({"password": "dictpw2"})}, "dictpw2"),
+        ({"t": '{"api_secret": "jsonpw3"}'}, "jsonpw3"),
+        ({"t": "Authorization: Bearer hunter2i"}, "hunter2i"),
+        ({"t": "redis://:hunter2d@host:6379"}, "hunter2d"),
+        ({"t": "postgresql://u:p@ss3@host/db"}, "ss3"),
+    ],
+)
+def test_secret_forms_redacted(stream: io.StringIO, kwargs: dict[str, object], secret: str) -> None:
+    structlog.get_logger().info("x", **kwargs)
+    assert secret not in stream.getvalue()
+
+
+def test_namedtuple_does_not_crash(stream: io.StringIO) -> None:
+    from collections import namedtuple
+
+    Pair = namedtuple("Pair", "base quote")
+    structlog.get_logger().info("x", pair=Pair("BTC", "USDT"))
+    assert "BTC" in stream.getvalue()

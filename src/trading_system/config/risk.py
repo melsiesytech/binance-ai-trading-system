@@ -16,13 +16,32 @@ import yaml
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 
-def _no_float(value: Any) -> Any:
-    if isinstance(value, float):
-        raise ValueError("risk limits must be quoted strings, not floats")
+def _quoted(value: Any) -> Any:
+    if not isinstance(value, str):
+        raise ValueError('risk limits must be quoted decimal strings, e.g. "0.0025"')
     return value
 
 
-Fraction = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, le=1)]
+def _plain_int(value: Any) -> Any:
+    if type(value) is not int:
+        raise ValueError("must be a plain integer")
+    return value
+
+
+Fraction = Annotated[Decimal, BeforeValidator(_quoted), Field(gt=0, le=1)]
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that refuses duplicate mapping keys instead of keeping the last one."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise ValueError(f"duplicate key in risk config: {key}")
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
 
 
 class RiskConfig(BaseModel):
@@ -35,8 +54,8 @@ class RiskConfig(BaseModel):
     max_drawdown: Fraction
     max_allocation_per_asset: Fraction
     max_total_exposure: Fraction
-    max_concurrent_positions: int = Field(ge=1)
-    paper_wallet_usdt: Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0)]
+    max_concurrent_positions: Annotated[int, BeforeValidator(_plain_int), Field(ge=1)]
+    paper_wallet_usdt: Annotated[Decimal, BeforeValidator(_quoted), Field(gt=0)]
 
     @model_validator(mode="after")
     def _ordering(self) -> RiskConfig:
@@ -50,7 +69,7 @@ class RiskConfig(BaseModel):
 
 
 def load_risk_config(path: Path) -> RiskConfig:
-    data = yaml.safe_load(path.read_text())
+    data = yaml.load(path.read_text(), Loader=_UniqueKeyLoader)  # noqa: S506 (SafeLoader subclass)
     return RiskConfig.model_validate(data)
 
 

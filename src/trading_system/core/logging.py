@@ -17,13 +17,18 @@ import structlog
 MASK = "***"
 _WORDS = r"(?:key|secret|token|password|passphrase|signature|authorization)"
 SENSITIVE_KEY_PATTERN = re.compile(_WORDS, re.I)
-_URL_USERINFO = re.compile(r"(\b[a-zA-Z][\w+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
-_KEY_VALUE = re.compile(rf"(?i)\b([\w-]*{_WORDS}[\w-]*)(\s*[=:]\s*)([^\s,;&\"']+)")
+# scheme://[user]:password@host — password may contain '@' (greedy up to the last '@' before '/')
+_URL_USERINFO = re.compile(r"(\b[a-zA-Z][\w+.-]*://[^:/@\s]*:)([^/\s]+)(@)")
+# key=value, key: value, "key": "value", 'key': 'value', Authorization: Bearer value
+_KEY_VALUE = re.compile(
+    rf"(?i)([\w-]*{_WORDS}[\w-]*[\"']?)(\s*[=:]\s*)((?:bearer|basic|token)\s+)?([\"']?)([^\s,;&\"'}}]+)"
+)
+_PRIMITIVES = (int, float, bool, type(None))
 
 
 def _redact_text(text: str) -> str:
     text = _URL_USERINFO.sub(rf"\g<1>{MASK}\g<3>", text)
-    return _KEY_VALUE.sub(rf"\g<1>\g<2>{MASK}", text)
+    return _KEY_VALUE.sub(rf"\g<1>\g<2>\g<3>\g<4>{MASK}", text)
 
 
 def _redact_value(value: Any) -> Any:
@@ -35,8 +40,12 @@ def _redact_value(value: Any) -> Any:
             for k, v in value.items()
         }
     if isinstance(value, list | tuple):
-        return type(value)(_redact_value(v) for v in value)
-    return value
+        return [_redact_value(v) for v in value]
+    if isinstance(value, _PRIMITIVES):
+        return value
+    # Anything else (exceptions, sets, arbitrary objects) is rendered to text here,
+    # so the renderer never calls repr() on an unredacted object.
+    return _redact_text(repr(value))
 
 
 def redact(_: Any, __: str, event_dict: MutableMapping[str, Any]) -> MutableMapping[str, Any]:

@@ -77,3 +77,12 @@ def test_multiple_offenders_all_listed() -> None:
         load_safety_settings({"ALLOW_MARGIN": "true", "ALLOW_FUTURES": "1"})
     assert "ALLOW_MARGIN" in str(exc.value)
     assert "ALLOW_FUTURES" in str(exc.value)
+
+
+@pytest.mark.parametrize("order", ["lower_first", "upper_first"])
+def test_conflicting_case_spellings_refused(order: str) -> None:
+    pairs = [("live_trading_enabled", "true"), ("LIVE_TRADING_ENABLED", "false")]
+    if order == "upper_first":
+        pairs.reverse()
+    with pytest.raises(UnsafeConfigurationError, match="LIVE_TRADING_ENABLED"):
+        load_safety_settings(dict(pairs))

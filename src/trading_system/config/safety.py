@@ -56,8 +56,19 @@ class SafetySettings(BaseModel):
 
 
 def _collect(env: Mapping[str, str | None]) -> dict[str, Any]:
-    upper = {k.upper(): v for k, v in env.items()}
-    return {field: upper[name] for field, name in ENV_NAMES.items() if name in upper}
+    """Map env names to fields. If one name appears in several letter cases with
+    different values, refuse: the effective value would depend on lookup order."""
+    spellings: dict[str, set[str | None]] = {}
+    for k, v in env.items():
+        spellings.setdefault(k.upper(), set()).add(v)
+    conflicts = sorted(name for name in ENV_NAMES.values() if len(spellings.get(name, set())) > 1)
+    if conflicts:
+        raise UnsafeConfigurationError(
+            "Refusing to start: conflicting spellings for " + ", ".join(conflicts)
+        )
+    return {
+        field: next(iter(spellings[name])) for field, name in ENV_NAMES.items() if name in spellings
+    }
 
 
 def load_safety_settings(

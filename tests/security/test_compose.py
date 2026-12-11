@@ -48,3 +48,8 @@ def test_env_file_never_in_image() -> None:
     ignored = (ROOT / ".dockerignore").read_text().split()
     assert ".env" in ignored
     assert ".git" in ignored
+
+
+def test_constraints_exclude_editable_installs() -> None:
+    # Freqtrade's image installs freqtrade editable; `-e` lines are invalid as constraints.
+    assert "pip freeze --exclude-editable" in (ROOT / "Dockerfile").read_text()
