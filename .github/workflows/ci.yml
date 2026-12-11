@@ -68,7 +68,7 @@ jobs:
       - run: uv sync --locked
       - run: |
           set -o pipefail
-          uv run pytest -m postgres -rs -q | tee postgres.log
+          uv run pytest tests/integration -m postgres -rs -q | tee postgres.log
           if grep -qi "skipped" postgres.log; then echo "postgres tests were skipped" >&2; exit 1; fi
 
   docker:
