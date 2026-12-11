@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Decimal, localcontext
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -54,6 +54,7 @@ from trading_system.intelligence.fundamentals import FundamentalsView
 from trading_system.intelligence.regime.rules import RULESET, RegimeConfig, classify, evidence_for
 from trading_system.intelligence.selection import Candidate, Evidence, rank, select, top
 from trading_system.persistence.ledger import Ledger
+from trading_system.persistence.types import DECIMAL_PRECISION, DECIMAL_SCALE
 from trading_system.portfolio.correlation import pair_correlations
 from trading_system.portfolio.snapshot import ClosedTrade, MarkedPosition, build_snapshot
 from trading_system.risk import controls
@@ -72,10 +73,23 @@ def sig_col(key: str, column: str) -> str:
     return f"{key}__{column}"
 
 
+_LEDGER_STEP = Decimal(1).scaleb(-DECIMAL_SCALE)  # 1E-18, the ledger columns' scale
+
+
 def _d(value: float) -> Decimal:
+    """A Freqtrade float as the Decimal the ledger stores. Products of floats (a fee is
+    fee rate × price × amount) can print with more than the ledger's 18 decimal places,
+    e.g. 0.0070465200000000006, which the ledger refuses; that float noise is rounded
+    half-even to 18 places. Values with 18 places or fewer are returned unchanged."""
     if not math.isfinite(value):
         raise ValueError(f"not a finite number: {value!r}")
-    return Decimal(repr(float(value)))
+    exact = Decimal(repr(float(value)))
+    exponent = exact.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -DECIMAL_SCALE:
+        with localcontext() as ctx:
+            ctx.prec = 2 * DECIMAL_PRECISION  # quantize must not hit the context limit
+            exact = exact.quantize(_LEDGER_STEP, rounding=ROUND_HALF_EVEN)
+    return exact
 
 
 # --- settings ---------------------------------------------------------------------------
