@@ -85,6 +85,13 @@ def _runmode(cfg: Mapping[str, Any]) -> str | None:
     return str(getattr(rm, "value", rm))
 
 
+def research_allowed(cfg: Mapping[str, Any]) -> bool:
+    """Research mode (untested strategies may trade) is for historical backtests only
+    (owner decision 2026-12-11). It is derived from Freqtrade's runmode, which comes from
+    the command being run, never from a config key or environment override."""
+    return _runmode(cfg) == "backtest" and cfg.get("dry_run") is True
+
+
 def validate_freqtrade_config(
     cfg: Mapping[str, Any],
     risk: RiskConfig,

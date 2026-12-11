@@ -27,6 +27,8 @@ jobs:
       - run: uv run pytest --cov=trading_system --cov-report=term-missing
       - name: Risk engine — 100% branch coverage
         run: uv run pytest -q tests/unit tests/integration --cov=trading_system.risk --cov-branch --cov-fail-under=100 --cov-report=term-missing
+      - name: Research modules — 95% branch coverage
+        run: uv run pytest -q tests/unit tests/integration --cov=trading_system.features --cov=trading_system.intelligence --cov=trading_system.strategies --cov=trading_system.portfolio --cov=trading_system.integrations.freqtrade.pipeline --cov-branch --cov-fail-under=95 --cov-report=term-missing
       - run: uv run pip-audit
 
   contract:

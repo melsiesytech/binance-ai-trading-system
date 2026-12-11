@@ -1,0 +1,17 @@
+# Provisional research candidate (docs/STRATEGY_BASELINES.md §3). Status changes need owner approval.
+strategy_key: vol-breakout
+name: Volatility breakout
+version: 1.0.0
+category: breakout
+description: Buy a close above the prior Donchian high on above-median volume; ATR trailing stop and Donchian exit.
+timeframes: ["1h"]
+supported_regimes: [BREAKOUT, TREND_UP]
+status: DRAFT
+enabled: true
+parameters:
+  donchian: {default: 20, min: 15, max: 40}
+  vol_mult: {default: 1.5, min: 1.2, max: 2.5}
+  atr_mult: {default: 2.0, min: 1.5, max: 3.0}
+  trail_mult: {default: 2.5, min: 2.0, max: 3.5}
+  exit_donchian: {default: 10, min: 5, max: 20}
+  max_hours: {default: 96, min: 48, max: 168}

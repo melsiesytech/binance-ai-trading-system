@@ -46,7 +46,7 @@ class Source:
         self.decision = decision
         self.asked: list[tuple[str, datetime]] = []
 
-    def decision_for(self, pair: str, candle_open: datetime) -> RiskDecision | None:
+    def decision_for(self, pair: str, candle_open: datetime, now: datetime) -> RiskDecision | None:
         self.asked.append((pair, candle_open))
         return self.decision if (pair, candle_open) == ("BTC/USDT", CANDLE) else None
 
@@ -56,7 +56,7 @@ def bridge(decision: RiskDecision | None) -> RiskBridge:
 
 
 def test_no_proposals_source() -> None:
-    assert NoProposals().decision_for("BTC/USDT", CANDLE) is None
+    assert NoProposals().decision_for("BTC/USDT", CANDLE, CANDLE) is None
     b = RiskBridge(NoProposals(), "1h")
     assert b.stake("BTC/USDT", ENTRY_TIME, 50.0, 5.0, 99.0) == 0.0
     assert b.confirm("BTC/USDT", 0.0001, 60000.0, ENTRY_TIME) is False

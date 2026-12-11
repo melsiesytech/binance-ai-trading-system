@@ -35,3 +35,11 @@ Open trades are exited only by the strategy that opened them (`enter_tag`).
 3. **Volatility breakout:** regime BREAKOUT; close above the 20-period Donchian high with volume confirmation; ATR trailing stop.
 
 All long-only spot. Excluded permanently: martingale, unlimited averaging down, grids without a hard stop. DCA and grid categories stay research-only until a capped design exists.
+
+## Implementation status (Phase 5, 2026-12-11)
+
+- **Verified fact:** `trading_system.strategies` implements the three baselines of `docs/STRATEGY_BASELINES.md` behind one interface (`signals`, `exit_reason`, `trailing_stop`), all causal (property-tested: adding later candles never changes an earlier row).
+- **Verified fact:** the registry loads `config/strategies/*.yaml`. Only implementations listed in code can load (a file cannot point at a module); defaults must lie in their ranges; supported regimes must match the code; any bad file fails the whole load. A file may declare only DRAFT or BACKTESTED: VALIDATED, SUSPENDED and RETIRED come only from status rows in the ledger.
+- **Verified fact:** each strategy is versioned by `code_hash` (its module source) and a config hash (file content + code hash). An unchanged strategy keeps its ledger row, so an owner's status change sticks; a changed file or code becomes a new DRAFT/BACKTESTED row and must be validated again.
+- **Verified fact:** selection excludes, with a stated reason, any strategy that is disabled, not eligible, without a signal, outside its regimes, without an entry, or whose stop is more than 4.5% away; among eligible ones it picks the highest evidence-backed edge, then the strategy key.
+- **Recommendation (Claude Code call):** sensitivity runs may move a parameter outside its documented range; those values are recorded in a new config version of the research ledger only.

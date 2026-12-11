@@ -72,5 +72,19 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 **Not yet**
 - Nothing proposes trades (Phase 5), so the bot still makes zero trades; correlation data (Phase 6).
 
+## Phase 5 implementation status (2026-12-11, branch feat/phase-5-simulation, uncommitted)
+
+**Implemented and tested** (verified fact: unit, integration on SQLite and PostgreSQL, and contract tests on the real Freqtrade 2026.11 backtester)
+- End-to-end research workflow: closed 1h candles → features (4h context resampled from 1h) → rule-based regime with confidence and abstention → three DRAFT baseline strategies → selection and ranking → portfolio snapshot → `RiskGate` → simulated fill → ledger, with full lineage for every decision.
+- Research mode: DRAFT strategies may trade only in a dry-run backtest; dry-run stays strict (owner decision). Each research run writes its own ledger under `user_data/research/`.
+- Exits and stops use only the trade and the analysed candles, never the ledger or the gate; a −5% Freqtrade stop is the backstop.
+- Breaker reset sets a new peak (D-27, owner decision).
+- `python -m trading_system validate` writes the validation report and the evidence file.
+
+**Not yet**
+- No real-data results: the sandbox cannot reach Binance. The owner runs `validate` (runbook §3) and sends the reports back.
+- No strategy is validated, so dry-run still makes zero trades. Promotion needs the owner's logged decision (D-31, D-32).
+- Correlation data and ML models (Phase 6).
+
 ## Next milestone
-Owner reviews Phase 4; then Phase 5 (research and simulation workflow).
+Owner reviews Phase 5 and runs the validation commands on real data; then Phase 6 (intelligence foundation).

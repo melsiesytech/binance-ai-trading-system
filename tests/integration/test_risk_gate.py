@@ -21,6 +21,7 @@ from trading_system.domain.risk_inputs import MarketSnapshot
 from trading_system.domain.versions import ConfigVersion
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
+from trading_system.portfolio.snapshot import build_snapshot
 from trading_system.risk import controls
 from trading_system.risk.service import RiskGate
 
@@ -168,6 +169,7 @@ def test_suspended_strategy_rejected(ledger: Ledger, chain: Chain, config: RiskC
 
 def test_breaker_trips_and_latches(ledger: Ledger, chain: Chain, config: RiskConfig) -> None:
     g = _gate(ledger, config)
+    ledger.record(chain.snapshot)
     d = g.assess(chain.proposal, _portfolio(chain, peak_equity=Decimal("106")), _market(), T0)
     assert d.outcome is RiskOutcome.REQUIRES_REVIEW
     assert controls.breaker_latched(ledger) is True
@@ -390,3 +392,56 @@ def test_closed_position_ends_pending_approval(
         _eth_proposal(chain), chain.snapshot, _market("ETH/USDT"), T0 + timedelta(seconds=1)
     )
     assert eth.outcome is RiskOutcome.APPROVED, [c for c in eth.checks if not c.passed]
+
+
+def test_gate_research_flag_reaches_the_engine(
+    ledger: Ledger, chain: Chain, config: RiskConfig
+) -> None:
+    from trading_system.domain.enums import StrategyStatus
+
+    # the chain's strategy is VALIDATED; a DRAFT one needs research
+    draft = chain.strategy.model_copy(
+        update={"id": uuid.uuid4(), "status": StrategyStatus.DRAFT, "strategy_key": "draft-one"}
+    )
+    ledger.record(draft)
+    prop = chain.proposal.model_copy(
+        update={
+            "id": uuid.uuid4(),
+            "strategy_definition_id": draft.id,
+            "idempotency_key": TradeProposal.key_for("draft-one", "1.0.0", "BTC/USDT", "1h", OPEN),
+        }
+    )
+    strict = _gate(ledger, config).assess(prop, chain.snapshot, _market(), T0)
+    assert strict.outcome is RiskOutcome.REJECTED
+    prop2 = prop.model_copy(
+        update={
+            "id": uuid.uuid4(),
+            "pair": "ETH/USDT",
+            "idempotency_key": TradeProposal.key_for("draft-one", "1.0.0", "ETH/USDT", "1h", OPEN),
+        }
+    )
+    research = RiskGate(ledger, config, ALLOW, trading_mode="paper", research=True).assess(
+        prop2, chain.snapshot, _market("ETH/USDT"), T0
+    )
+    assert research.outcome is RiskOutcome.APPROVED, [c for c in research.checks if not c.passed]
+    assert research.inputs["research"] == "true"
+
+
+def test_reset_sets_a_new_peak_and_the_next_proposal_passes(
+    ledger: Ledger, chain: Chain, config: RiskConfig
+) -> None:
+    """D-27: after the owner resets a tripped breaker, peak = current equity."""
+    g = _gate(ledger, config)
+    tripped = _portfolio(chain, peak_equity=Decimal("106"))
+    ledger.record(tripped)
+    d = g.assess(chain.proposal, tripped, _market(), T0)
+    assert d.outcome is RiskOutcome.REQUIRES_REVIEW
+    controls.reset_breaker(ledger, "reviewed", T0 + timedelta(seconds=1))
+    now = T0 + timedelta(seconds=2)
+    stale_peak = build_snapshot(now, Decimal("100"), [], [], Decimal("0"), tripped, None, True)
+    assert stale_peak.peak_equity == Decimal("106")  # without the reset the old peak stays
+    baseline = controls.peak_baseline_after(ledger, tripped.recorded_at)
+    fresh = build_snapshot(now, Decimal("100"), [], [], Decimal("0"), tripped, baseline, True)
+    assert fresh.peak_equity == fresh.equity == Decimal("100")
+    sol = g.assess(_eth_proposal(chain, "SOL/USDT"), fresh, _market("SOL/USDT"), now)
+    assert sol.outcome is RiskOutcome.APPROVED, [c for c in sol.checks if not c.passed]

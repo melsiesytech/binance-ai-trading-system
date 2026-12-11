@@ -29,13 +29,15 @@ class ProposalSource(Protocol):
     Phase 5 implements it: proposal → ``RiskGate.assess`` on EVERY call, never a cached
     decision, so an emergency stop or breaker trip revokes an earlier approval."""
 
-    def decision_for(self, pair: str, candle_open: datetime) -> RiskDecision | None: ...
+    def decision_for(
+        self, pair: str, candle_open: datetime, now: datetime
+    ) -> RiskDecision | None: ...
 
 
 class NoProposals:
     """Phase 4: nothing proposes trades yet, so nothing is ever approved."""
 
-    def decision_for(self, pair: str, candle_open: datetime) -> RiskDecision | None:
+    def decision_for(self, pair: str, candle_open: datetime, now: datetime) -> RiskDecision | None:
         return None
 
 
@@ -50,7 +52,7 @@ class RiskBridge:
         self._source = source
         self._candle: timedelta = timeframe_delta(timeframe).to_pytimedelta()
 
-    def _signal_candle(self, now: datetime) -> datetime:
+    def signal_candle(self, now: datetime) -> datetime:
         """Open time of the last closed candle at ``now`` (the candle that signalled)."""
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("current_time must have a timezone")
@@ -59,7 +61,7 @@ class RiskBridge:
         return current_open - self._candle
 
     def _approved(self, pair: str, now: datetime) -> RiskDecision | None:
-        decision = self._source.decision_for(pair, self._signal_candle(now))
+        decision = self._source.decision_for(pair, self.signal_candle(now), now)
         if decision is None or decision.outcome is not RiskOutcome.APPROVED:
             return None
         return decision

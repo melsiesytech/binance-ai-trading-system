@@ -14,13 +14,13 @@ from decimal import Decimal
 from trading_system.config.risk import RiskConfig
 from trading_system.data.quality import timeframe_delta
 from trading_system.domain.decisions import RiskCheckResult, RiskDecision, TradeProposal
-from trading_system.domain.enums import DataQualityStatus, RiskOutcome
+from trading_system.domain.enums import DataQualityStatus, RiskOutcome, StrategyStatus
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.domain.risk_inputs import MarketSnapshot, RiskContext
 from trading_system.risk.checks import CHECKS, OUTCOME_FOR
 from trading_system.risk.sizing import size_position
 
-ENGINE_VERSION = "1.0.0"
+ENGINE_VERSION = "1.1.0"
 
 CORRELATION_LIMIT = Decimal("0.8")
 """Provisional (plan for Phase 4): an open trade more correlated than this with the
@@ -110,6 +110,11 @@ def _run_checks(
     correlation = max((context.correlations.get(p, _ZERO) for p in open_pairs), default=_ZERO)
     strategy = context.strategy
     regime = context.regime
+    status_ok = strategy.eligible or (
+        context.research
+        and strategy.enabled
+        and strategy.status in (StrategyStatus.DRAFT, StrategyStatus.BACKTESTED)
+    )
 
     checks = [
         _check("TRADING_MODE", context.trading_mode == "paper", f"mode {context.trading_mode}"),
@@ -136,9 +141,9 @@ def _run_checks(
         ),
         _check(
             "STRATEGY_ELIGIBLE",
-            strategy.eligible and proposal.timeframe in strategy.timeframes,
+            status_ok and proposal.timeframe in strategy.timeframes,
             f"{strategy.strategy_key} {strategy.version} {strategy.status}, "
-            f"enabled {strategy.enabled}",
+            f"enabled {strategy.enabled}, research {context.research}",
         ),
         _check(
             "FUNDAMENTAL_BLOCK",
@@ -263,6 +268,7 @@ def _run_checks(
         "sizing_notional": str(sizing.notional),
         "amount": str(sizing.amount),
         "slippage_limit": str(config.slippage_limit),
+        "research": str(context.research).lower(),
         "now": now.isoformat(),
     }
     return checks, order_value, inputs

@@ -61,3 +61,11 @@ Reuse later as a host for per-pair ML models (training, retraining, outlier hand
 ## Model governance
 
 Every model/ruleset has a `ModelVersion` (code hash, training window, features, metrics). States: `RESEARCH → CANDIDATE → VALIDATED → ACTIVE → RETIRED`. Only an owner-approved promotion moves CANDIDATE to VALIDATED. Drift checks (feature distributions, live vs backtest expectancy) can demote to RETIRED automatically; they can never promote.
+
+## Implementation status (Phase 5, 2026-12-11)
+
+- **Verified fact:** features (`trading_system.features`, set 1.0.0) use only closed candles; 4h context is resampled from 1h and becomes visible only after the 4h candle closes. Property tests check that no value at candle t changes when later candles are added.
+- **Verified fact:** the regime rule set 1.0.0 outputs a label, confidence and its supporting values; missing inputs or confidence below the minimum give `UNCERTAIN` (abstain). Precedence: STRESS > LOW_LIQUIDITY > BREAKOUT > TREND_UP/DOWN > RANGE. Thresholds are provisional (D-28).
+- **Verified fact:** ranking implements `score = expected_edge × regime_confidence × liquidity_factor − cost_penalty` with the details of D-30. Outside research, no evidence means no trade, and a tie for first place means no trade. In research without evidence the score is `regime_confidence × liquidity_factor` (recorded with the opportunity) so research runs have an order.
+- **Verified fact:** with one open trade allowed, only the top candidate across all pairs at a candle becomes a proposal.
+- **Assumption:** rule-based regimes are a baseline; ML regime models wait for Phase 6 and a walk-forward pipeline (see BACKTESTING_AND_VALIDATION.md).

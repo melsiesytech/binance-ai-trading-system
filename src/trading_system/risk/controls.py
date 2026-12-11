@@ -10,9 +10,11 @@ latched.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from trading_system.domain.events import SystemEvent
+from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.persistence.ledger import Ledger
 
 STOP_SET = "risk.emergency_stop.set"
@@ -90,8 +92,31 @@ def trip_breaker(
 
 
 def reset_breaker(ledger: Ledger, reason: str, now: datetime) -> SystemEvent:
+    """Owner decision D-27: the reset makes current equity the new peak. Current equity is
+    the newest ``PortfolioSnapshot`` in the ledger, stored as ``peak_baseline``; with no
+    snapshot there is nothing to measure from, so the reset is refused."""
     if not reason.strip():
         raise ControlError("a reason is required")
     if not _is(ledger, _BREAKER):
         raise ControlError("the breaker is not tripped")
-    return _write(ledger, BREAKER_RESET, _BREAKER, reason, now)
+    snapshot = ledger.latest(PortfolioSnapshot)
+    if snapshot is None:
+        raise ControlError("no portfolio snapshot to take the new peak from")
+    return _write(
+        ledger,
+        BREAKER_RESET,
+        _BREAKER,
+        reason,
+        now,
+        {"peak_baseline": format(snapshot.equity.normalize(), "f")},
+    )
+
+
+def peak_baseline_after(ledger: Ledger, after: datetime | None) -> Decimal | None:
+    """The newest reset's ``peak_baseline`` if that reset is later than ``after`` (the
+    previous snapshot's time), else None. Pass the result to ``build_snapshot``."""
+    event = ledger.latest_event((BREAKER_RESET,))
+    if event is None or (after is not None and event.recorded_at <= after):
+        return None
+    raw = event.payload.get("peak_baseline")  # resets recorded before D-27 carry none
+    return None if raw is None else Decimal(str(raw))

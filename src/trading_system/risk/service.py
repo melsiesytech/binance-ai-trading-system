@@ -63,12 +63,19 @@ class RiskGate:
         allowlist: Iterable[str],
         *,
         trading_mode: str,
+        research: bool = False,
     ) -> None:
         self._ledger = ledger
         self._config = config
         self._allowlist = frozenset(allowlist)
         self._trading_mode = trading_mode
+        self._research = research
         self._config_version_id: uuid.UUID | None = None
+
+    @property
+    def research(self) -> bool:
+        """True only for backtest research runs (``guard.research_allowed``)."""
+        return self._research
 
     def assess(
         self,
@@ -210,6 +217,7 @@ class RiskGate:
             existing_proposal_keys=frozenset(),  # a stored key returns its decision above
             recent_results=recent,
             correlations={},  # no correlation source until Phase 6
+            research=self._research,
         )
 
     def _pending_entries(self, proposal: TradeProposal, now: datetime) -> list[OpenTrade]:

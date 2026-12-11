@@ -17,3 +17,10 @@ Freqtrade's trade DB is the source of truth for orders and trades. The ledger re
 ## Not in scope now
 
 Rebalancing, multi-position optimisation (mean-variance, risk parity) and cash yield. These stay open until the owner raises the position limit.
+
+## Implementation status (Phase 5, 2026-12-11)
+
+- **Verified fact:** `trading_system.portfolio.snapshot.build_snapshot` computes equity (cash + marked positions), realised and unrealised P&L, fees, and day (00:00 UTC) and week (Monday 00:00 UTC) start equity. Within a period the start value is carried; on crossing a boundary it is the last equity seen before it (snapshots are taken every candle, so the error is at most one candle). The first snapshot backs out the period's realised P&L and the unrealised P&L of positions opened in it.
+- **Verified fact:** peak equity is the highest equity since the latest breaker reset; the reset stores the then-current equity as the new peak (owner decision D-27).
+- **Verified fact:** fills are mirrored from Freqtrade into the ledger (orders, fills, positions). When the ledger's open positions differ from Freqtrade's open trades the snapshot is marked inconsistent and the risk engine stops new entries.
+- **Recommendation (Claude Code call):** `available_cash` = free cash, because Freqtrade reserves a stake only after the gate approves.
