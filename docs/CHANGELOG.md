@@ -3,7 +3,12 @@
 ## 2026-12-11 — Runbook: extending existing market data
 - Runbook §2: `download-data` now runs with `--prepend` (older history) and then without it (newest candles). Verified fact: on Freqtrade 2026.11 the previous single command could not extend existing files backwards. Added `list-data --show-timerange` and `--no-deps` to the data commands. Runbook §3: `--end` is the day after the last full day (example `20261211`), rebuild the image after a pull, `--no-deps`. Documentation only.
 
-## 2026-12-11 — Phase 7 setup fix: app role password (uncommitted, awaiting owner approval)
+## 2026-12-11 — Fix: ledger refused fills with float noise beyond 18 decimal places
+- Verified fact (owner's Windows validation run): `fee_close × price × amount` gave `0.0070465200000000006`; the ledger (NUMERIC 38,18) refused the exit fill, the strategy failed closed, and the research position stayed OPEN, which can block later entries in that backtest. Validation results produced before this fix may under-count trades.
+- `pipeline._d` now rounds Freqtrade floats with more than 18 decimal places half-even to 18 places; values that fit are unchanged. A test reproduces the owner's value through `record_entry`/`record_exit`.
+- No change to risk limits, pairs, strategy statuses or owner decisions.
+
+## 2026-12-11 — Phase 7 setup fix: app role password
 - Root cause: Phase 7 added the required variable `POSTGRES_APP_PASSWORD` (D-24), but an existing `.env` (created from the Phase 2 `.env.example`) has no way to gain it except a manual runbook step, and the bot's `DATABASE_URL` had to repeat the same password by hand. Without it `docker compose config` fails; with a stale `DATABASE_URL` the containers could have used a SQLite file instead of the ledger.
 - `scripts/init_env.ps1` (Windows) and `scripts/init_env.sh`: create `.env` from `.env.example` or add the variables an older `.env` lacks; empty secrets get random letters and digits; existing values are never changed or printed; warnings name values that are unusable.
 - Compose builds `DATABASE_URL` for `freqtrade`, `ops` and `app` from `POSTGRES_APP_PASSWORD` (overrides `.env`); `migrate` gets `POSTGRES_APP_PASSWORD` explicitly. `db setup` refuses an app password under 20 characters, not letters and digits only, or equal to the owner password, before connecting.
