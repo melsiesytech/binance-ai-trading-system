@@ -28,13 +28,23 @@ If a step does not show the "Success looks like" result, stop and send the outpu
 ## 2. Download market data
 
 ```powershell
-docker compose run --rm freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100
+docker compose run --rm --no-deps freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100 --prepend
+docker compose run --rm --no-deps freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100
 ```
-**Success looks like:** one line per pair, ending without errors. The data is kept in the Docker volume `ftdata`, not in the project folder. Only 1h candles are needed: the system builds 4h candles from them. 1100 days covers the 1000-candle warm-up, about two years of in-sample history and the six-month holdout.
+**Success looks like:** one line per pair for each command, ending without errors. The data is kept in the Docker volume `ftdata`, not in the project folder. Only 1h candles are needed: the system builds 4h candles from them. 1100 days covers the 1000-candle warm-up, about two years of in-sample history and the six-month holdout.
+
+- **Why two commands (verified fact, Freqtrade 2026.11):** when a pair already has data, `download-data` only adds candles **after** the last one it has; it does not fetch older history and only logs "Requested start date ... earlier than local data start date". `--prepend` fetches the history **before** your first candle (and adds nothing newer); the second command then adds the newest candles. Both merge with the existing file and drop duplicates, so no candle you already have is deleted. On a first download the first command simply downloads everything. Never use `--erase` (it deletes the existing data).
+- `--no-deps` keeps the database and the other services from starting for a data command.
+
+Check what you have (first and last candle per pair and timeframe; `list-data` has no timeframe filter and lists every timeframe it finds):
+```powershell
+docker compose run --rm --no-deps freqtrade list-data --config /freqtrade/config/freqtrade/config.json --show-timerange
+```
+**Success looks like:** every pair's `1h` row starts at least 1100 days before today.
 
 Check the data quality:
 ```powershell
-docker compose run --rm --entrypoint python freqtrade -m trading_system data-quality --datadir /freqtrade/user_data/data/binance --timeframe 1h --allowlist /freqtrade/config/freqtrade/pairs.json
+docker compose run --rm --no-deps --entrypoint python freqtrade -m trading_system data-quality --datadir /freqtrade/user_data/data/binance --timeframe 1h --allowlist /freqtrade/config/freqtrade/pairs.json
 ```
 **Success looks like:** `"all_ok": true`, with all 8 pairs listed (a pair without data shows `UNAVAILABLE`). Send the output back either way.
 
