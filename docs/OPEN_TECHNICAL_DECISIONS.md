@@ -1,21 +1,24 @@
 # Open Technical Decisions
 
-Track each item with owner, evidence, decision and date. Do not silently assume answers.
+Track each item with owner, evidence, decision and date. Claude Code may recommend; only the owner turns a recommendation into a decision.
 
 | ID | Decision | Current position | Status |
 |---|---|---|---|
-| D-01 | Backend language | Python preferred | Confirm after repo audit |
-| D-02 | Database | Relational store preferred | Open |
-| D-03 | Deployment target | Persistent managed service / VPS to assess | Open |
-| D-04 | Dashboard | Web dashboard likely | Open |
-| D-05 | Market data source | Binance public endpoints initially | Verify limits and data quality |
-| D-06 | Strategy set | Start with transparent baseline strategies | Open |
-| D-07 | AI model/provider | Keep provider-agnostic interface | Open |
-| D-08 | Alerting | Select after operational requirements | Open |
-| D-09 | Egypt legal eligibility | Must obtain qualified written advice | Blocking for live activity |
-| D-10 | Binance account eligibility | User-specific status unknown | Blocking for live activity |
-| D-11 | Execution model | MCP is confirmation-gated; unattended path not approved | Open; no live implementation |
-| D-12 | Risk limits | Simulation defaults documented | Require backtest calibration and owner review |
-
-## Decision rule
-Claude Code may recommend options with trade-offs. It must not turn a recommendation into an owner-approved decision without explicit confirmation.
+| D-01 | Backend language | Python 3.12 (Freqtrade requires ≥ 3.12) | Recommended |
+| D-02 | Database | PostgreSQL runtime, SQLite for tests; could start SQLite-only | Recommended, open |
+| D-03 | Deployment target | Small Linux VPS or always-on home machine with Docker | Open; needed by Phase 7 |
+| D-04 | Dashboard | FreqUI for now; read-only ledger API later | Recommended |
+| D-05 | Market data source | Binance public endpoints via Freqtrade/ccxt | Recommended; verify limits in Phase 2 |
+| D-06 | Strategy set | Three long-only baselines as research candidates | Proposed; specs need owner review |
+| D-07 | AI model/provider | Rule-based regime first; ML only if walk-forward beats it; LLM for reports only | Recommended |
+| D-08 | Alerting | Freqtrade Telegram bot (localhost-controlled) | Recommended, open |
+| D-09 | Egypt legal eligibility | Qualified written advice required | **Blocking for live** |
+| D-10 | Binance account eligibility | Unknown | **Blocking for live** |
+| D-11 | Execution model | ADR-0001 option A, dry-run only | **Decided by owner 2026-12-11** |
+| D-12 | Risk limits | Provisional values kept; max concurrent positions = 1 decided by owner. Open: 25% per-asset cap leaves 75% idle with one slot; 0.25% risk rejects stops ≳ 4.8% at 100 USDT | Open; calibrate in Phase 5 |
+| D-13 | Paper wallet size | 100 USDT | **Decided by owner 2026-12-11** |
+| D-14 | Holding period / timeframes | Hours–days; 1h decisions, 4h/1d context | Owner delegated; Claude Code call |
+| D-15 | Pair allowlist | 8–12 large USDT pairs | Open; propose list in Phase 2 |
+| D-16 | Promotion gate thresholds | See backtesting doc | Open; owner to approve |
+| D-18 | Fundamental analysis | **Owner decision 2026-12-11: must be included.** Design: block-only flags first, scored input only after walk-forward validation. Open: which data sources (free vs paid) | Decided (scope); sources open |
+| D-17 | Freqtrade upgrade policy | Exact pin; deliberate upgrades behind contract tests | Recommended |

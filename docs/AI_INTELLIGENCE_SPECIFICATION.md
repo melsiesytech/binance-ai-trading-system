@@ -1,0 +1,63 @@
+# AI and Intelligence Specification
+
+**Status:** Proposed. Owner goal (2026-12-11): slow, steady, capital-preserving growth. The intelligence layer should therefore be biased towards **abstaining**: no trade is the default outcome.
+
+## Separation of responsibilities
+
+| Layer | Does | Never does |
+|---|---|---|
+| Quant / ML models | Features, regime classification, probability and volatility estimates, opportunity scores | Size positions, approve trades |
+| Strategy intelligence | Eligibility, ranking, selection, NO_TRADE | Change risk limits, trade unvalidated strategies |
+| Portfolio intelligence | Sizing proposals, exposure and cost assessment | Override risk decisions |
+| Risk engine (not AI) | Final approve/reject | Learn, adapt or call models |
+| LLM | Reports, explanations, diagnostics, research help, engineering | Generate real-time signals, touch config, call trading code paths |
+
+## Regime classification
+
+Phase 6 v1 is **rule-based and explainable**, on 1h candles with 4h/1d context:
+
+- Trend: ADX(14) and the slope of EMA(50) vs EMA(200) on 4h → `TREND_UP`, `TREND_DOWN`, `RANGE`.
+- Volatility: ATR(14)/close percentile over a rolling 90-day window → `HIGH_VOL`, `LOW_VOL`, `NORMAL`.
+- Breakout: close outside the 20-period Donchian channel with volume above its 20-period median.
+- Stress: BTC 1h return beyond 3 standard deviations, or spread/volume anomalies → `STRESS` (blocks entries).
+- Illiquid: quote volume or spread outside thresholds → `ILLIQUID` (blocks entries).
+
+Output: `RegimeClassification{label, confidence 0–1, evidence{feature: value}, ruleset_version, valid_until, status: OK|ABSTAIN|INVALID}`. Confidence is the distance of the evidence from rule thresholds, normalised. Below a configured threshold (provisional 0.6) → `ABSTAIN` → no entries for that pair.
+
+Evaluation: label stability (flip rate), out-of-sample forward return and volatility conditioned on label, and whether strategy performance actually differs by label. A regime model that doesn't change which strategy performs better has no value.
+
+ML options (HMM, clustering, gradient boosting) come later and only if they beat the rule baseline on walk-forward data.
+
+## Opportunity ranking
+
+`score = expected_edge × regime_confidence × liquidity_factor − cost_penalty`, where `expected_edge` is the strategy's out-of-sample expectancy in this regime, shrunk towards zero when the sample is small. Ties and scores below a minimum → NO_TRADE. With `max_open_trades = 1`, only the top candidate per candle may become a proposal.
+
+## Technical and fundamental analysis (owner decision 2026-12-11: both must be included)
+
+**Technical analysis** is the core of features, regime and strategy signals (price, volume, trend, momentum, volatility).
+
+**Fundamental and context analysis** is a separate module, `trading_system.intelligence.fundamentals`, producing a `FundamentalAssessment{pair, flags[], context_score, sources[], as_of, valid_until, version}`. Inputs (to be confirmed for availability and cost in Phase 6):
+
+| Category | Examples | Typical source |
+|---|---|---|
+| Exchange events | Delisting or monitoring-tag notices, new listings, deposit/withdrawal suspensions | Binance announcements |
+| Token supply | Large scheduled token unlocks, inflation, circulating vs total supply | Token unlock calendars, CoinGecko |
+| Security / project | Hacks, exploits, chain halts, major governance changes | News feeds (LLM-summarised, human-auditable) |
+| Macro calendar | US CPI, FOMC, NFP release windows | Economic calendar |
+| Market-wide context | BTC dominance, total market cap trend, stablecoin supply, Fear & Greed index | CoinGecko, alternative.me |
+| On-chain (later) | Exchange net flows, active addresses | Paid providers; only if justified |
+
+Rules:
+
+1. **Veto first.** Initially fundamentals can only **block or reduce** trading (for example no entries in a coin with a delisting notice or large unlock within 7 days, no entries in the hours around CPI/FOMC). They never create a trade by themselves. A block-only signal can't increase risk, so it is safe to use before it has been backtested.
+2. **Score later.** A `context_score` may feed opportunity ranking or regime only after point-in-time historical data exists and walk-forward tests show it improves results. Fundamentals are slow-moving and their history is often revised, so look-ahead bias is a specific risk: every value must be stored with the time it was **known**, not the time it refers to.
+3. **LLM role.** An LLM may read news and propose flags with cited sources. Its flags can only block; they are logged with the source text, and they can never approve or size a trade.
+4. **Fail closed.** If a required fundamental source is unavailable, the affected checks report `UNKNOWN`; the risk engine treats `UNKNOWN` on a blocking category as a reject (configurable per category).
+
+## FreqAI
+
+Reuse later as a host for per-pair ML models (training, retraining, outlier handling). Its predictions are inputs to our ranking, never direct entry signals. Automatic retraining must not promote a model: promotion is a manual, gated step ([Backtesting and validation](BACKTESTING_AND_VALIDATION.md)).
+
+## Model governance
+
+Every model/ruleset has a `ModelVersion` (code hash, training window, features, metrics). States: `RESEARCH → CANDIDATE → VALIDATED → ACTIVE → RETIRED`. Only an owner-approved promotion moves CANDIDATE to VALIDATED. Drift checks (feature distributions, live vs backtest expectancy) can demote to RETIRED automatically; they can never promote.

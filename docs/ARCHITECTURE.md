@@ -1,33 +1,86 @@
 # System Architecture
 
+**Status:** Integration model accepted ([ADR-0001](ARCHITECTURE_DECISION_RECORDS/ADR-0001-freqtrade-integration-model.md)). Component internals below are **proposed** until each phase's design is reviewed.
+
 ## Design objective
-Build an independently running, modular Spot trading platform. Claude Code assists with development; it is not the always-on runtime.
 
-## Logical components
-1. **Market data service** — exchange market data ingestion, normalization, timestamps, gap detection and storage.
-2. **Feature pipeline** — indicators, volatility, liquidity, volume and market-structure features.
-3. **Market regime classifier** — classifies conditions such as trend, range, high volatility and low liquidity; emits confidence and evidence.
-4. **Strategy registry** — versioned, tested strategies with explicit supported regimes and parameter bounds.
-5. **Strategy evaluator / selector** — ranks eligible strategies using out-of-sample evidence and regime fit. AI is advisory and cannot override hard constraints.
-6. **Signal service** — creates structured, traceable trade proposals.
-7. **Deterministic risk engine** — sole authority to approve or reject proposals against configured limits.
-8. **Paper execution engine** — simulates fills, fees, slippage, partial fills and rejected orders.
-9. **Portfolio ledger** — balances, positions, realized/unrealized P&L, fees and exposure.
-10. **Backtesting engine** — point-in-time historical simulation with realistic costs and protection against look-ahead bias.
-11. **Monitoring and operator interface** — health, decisions, positions, risk events, logs and emergency stop.
-12. **Exchange adapter** — market-data integration initially; any future live adapter remains disabled until all gates are met.
+An independently running, modular Binance **Spot** system. Freqtrade is the trading framework; the intelligence (regime, strategy selection, opportunity ranking, portfolio allocation) and the deterministic risk engine are ours. Claude Code is the development tool, never the runtime. Current mode: backtesting and dry-run only.
 
-## Mandatory order flow
-Market data → features/regime → eligible strategy → signal proposal → deterministic risk check → paper execution → ledger and audit log.
+## Owner decisions that shape the design
 
-No model or strategy may call an exchange order endpoint directly. Risk rejection must be final.
+| Decision | Source |
+|---|---|
+| Integration model A (single bot + conductor adapter) | Owner, 2026-12-11 |
+| One wallet, **one open trade at a time** | Owner, 2026-12-11 |
+| Paper wallet **100 USDT** (owner will top up the ~3,000 EGP account to ~$100) | Owner, 2026-12-11 |
+| Goal: slow, steady, capital-preserving growth; prefer no trade over a doubtful trade | Owner, 2026-12-11 |
+| Both technical **and fundamental** analysis must be included | Owner, 2026-12-11 |
+| Holding period hours to days; 1h decision candles, 4h and 1d context | Owner delegated; Claude Code recommendation |
+
+## Process view
+
+```
+┌──────────────────────── one container / process ────────────────────────┐
+│ Freqtrade 2026.11 (dry_run=true, spot, max_open_trades=1, no API keys)  │
+│   exchange (ccxt, public data) · dry-run wallet · backtester · FreqUI   │
+│                     │ strategy callbacks                                │
+│   ConductorStrategy (thin adapter, fail-closed wrappers)                │
+│                     │ plain Python calls                                │
+│   trading_system package (no Freqtrade imports)                         │
+│     data quality · features · regime · strategy registry + library      │
+│     selection · opportunity ranking · portfolio · RISK ENGINE · ledger  │
+└─────────────────────────────────────────────────────────────────────────┘
+          │ Freqtrade trade DB                  │ project ledger DB
+          └──────────── PostgreSQL (two databases) ────────────┘
+```
+
+## Components
+
+| # | Component | Responsibility | Where |
+|---|---|---|---|
+| 1 | Market data | Freqtrade downloads/refreshes OHLCV. Our data-quality module checks freshness, gaps, duplicates and timestamps, and labels data `OK / STALE / MISSING / INACTIVE`. Spread and order-book observations come from ccxt tickers in dry-run. | Freqtrade + `trading_system.data` |
+| 2 | Features | Small, documented feature set computed only from closed candles. | `trading_system.features` |
+| 2b | Fundamentals and context | Exchange events, token unlocks, security incidents, macro calendar, market-wide sentiment. Block-only at first; a ranking input only once validated. | `trading_system.intelligence.fundamentals` |
+| 3 | Regime | Classifies trend-up, trend-down, range, high-vol, low-vol, breakout, stress, illiquid; emits confidence, evidence, version; may **abstain**. | `trading_system.intelligence.regime` |
+| 4 | Strategy registry | Versioned definitions (YAML metadata + Python signal module) with supported regimes, parameters, validation status, enabled flag. | `trading_system.strategies` + `config/strategies/` |
+| 5 | Strategy selection | Picks one eligible, validated strategy per pair or returns NO_TRADE, with an explanation. | `trading_system.intelligence.strategy_selection` |
+| 6 | Opportunity ranking | Ranks pair+strategy candidates per candle; deduplicates. | `trading_system.intelligence.opportunity` |
+| 7 | Portfolio | Equity, exposure, sizing proposal, cost awareness. | `trading_system.intelligence.portfolio`, `trading_system.portfolio` |
+| 8 | **Risk engine** | Deterministic, final authority. Pure functions over an immutable snapshot + config. Returns APPROVED / REJECTED / DEFERRED / REQUIRES_REVIEW with reasons. | `trading_system.risk` |
+| 9 | Execution boundary | `ConductorStrategy` adapter + Freqtrade dry-run. No other code reaches exchange order endpoints. | `trading_system.integrations.freqtrade`, `user_data/strategies/` |
+| 10 | Ledger | Append-only records linking candle → features → regime → evaluation → proposal → risk decision → order/fill → P&L. | `trading_system.persistence` |
+| 11 | Monitoring | FreqUI + structured logs initially; health endpoint; later a read-only ledger API. | `trading_system.monitoring` |
+| 12 | Evaluation | Backtest orchestration, walk-forward, metrics, promotion gates. | `trading_system.backtesting` |
+
+## Mandatory decision flow
+
+Market data → quality check → technical features + fundamental assessment → regime → eligible strategies → selection → opportunity ranking → portfolio sizing → **risk engine** → Freqtrade dry-run order → ledger.
+
+No model, strategy or LLM may call an exchange order endpoint. A risk rejection is final for that proposal. Uncertain state means no new entry.
+
+## Core data models (Phase 3)
+
+TradingPair, Candle, MarketObservation, DataQualityStatus, FeatureSnapshot, RegimeClassification, StrategyDefinition, StrategyEvaluation, Opportunity, TradeProposal, RiskDecision, PortfolioSnapshot, Position, Order, Fill, PerformanceRecord, ModelVersion, ConfigVersion, SystemEvent.
+
+Every record has a UUID, a UTC timestamp, and the IDs of the records it was derived from. `ConfigVersion` stores a hash of risk and strategy config so any decision can be replayed.
+
+## Proposed repository layout
+
+```
+CLAUDE.md  README.md  pyproject.toml  uv.lock  Dockerfile  docker-compose.yml  .env.example
+config/            settings/  risk/  strategies/  freqtrade/ (config.dryrun.json, config.backtest.json)
+src/trading_system/
+  core/ config/ data/ features/
+  intelligence/{regime,opportunity,strategy_selection,portfolio}/
+  strategies/ risk/ portfolio/ backtesting/ persistence/ monitoring/
+  integrations/freqtrade/   (adapter helpers; the only package allowed to import freqtrade)
+user_data/strategies/ConductorStrategy.py   (thin; imports trading_system)
+tests/{unit,integration,backtesting,security,contract}/
+migrations/ (Alembic)   scripts/   deployment/   docs/
+```
+
+Change from the original proposal: `execution/` is dropped (Freqtrade is the executor); a `tests/contract/` suite pins Freqtrade callback behaviour; `user_data/` follows Freqtrade conventions.
 
 ## Reliability and auditability
-- Persist input data references, strategy version, parameters, signal rationale, risk decision and simulated execution.
-- Use idempotent event/order identifiers.
-- Handle stale data, missing candles, rate limits, network errors and clock drift safely.
-- Fail closed: uncertain state means no new order.
-- Provide process health checks, structured logs, metrics, restart recovery and an emergency stop.
 
-## Initial implementation preference
-Use a well-supported Python backend with typed interfaces, automated tests, configuration validation and a relational database. Choose concrete frameworks only after the repository audit and documented decision.
+Idempotent proposal keys; fail closed on stale data, missing candles, inconsistent balances, risk-engine errors or timeouts; structured JSON logs; health checks; restart recovery from the two databases; global emergency stop (file/DB flag checked by the risk engine, plus Freqtrade `stopentry`).

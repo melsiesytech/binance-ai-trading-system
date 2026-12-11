@@ -1,6 +1,6 @@
 # Binance AI Trading System
 
-A private, modular AI-assisted **Binance Spot** trading research and execution platform.
+A private, modular AI-assisted **Binance Spot** trading system for the owner's own use. [Freqtrade](https://www.freqtrade.io/) (2026.11) is the trading framework; this project adds the intelligence (market regime, strategy selection, opportunity ranking, portfolio sizing) and an independent deterministic risk engine. Goal: slow, steady, capital-preserving growth. No profit is promised.
 
 ## Current operating boundary
 - Current mode: development, historical backtesting and paper trading only.
@@ -19,12 +19,18 @@ A private, modular AI-assisted **Binance Spot** trading research and execution p
 
 ## Start here
 - [Project status](docs/PROJECT_STATUS.md)
+- [Repository audit (Phase 0)](docs/REPOSITORY_AUDIT_REPORT.md)
+- [ADR-0001: Freqtrade integration model](docs/ARCHITECTURE_DECISION_RECORDS/ADR-0001-freqtrade-integration-model.md)
+- [Freqtrade integration assessment](docs/FREQTRADE_INTEGRATION_ASSESSMENT.md)
+- [Technology stack](docs/TECHNOLOGY_STACK.md)
+- [AI intelligence](docs/AI_INTELLIGENCE_SPECIFICATION.md) · [Strategy engine](docs/STRATEGY_ENGINE_SPECIFICATION.md) · [Market data](docs/MARKET_DATA_SPECIFICATION.md) · [Portfolio](docs/PORTFOLIO_MANAGEMENT_SPECIFICATION.md) · [Backtesting and validation](docs/BACKTESTING_AND_VALIDATION.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Binance integration audit](docs/BINANCE_INTEGRATION_AUDIT.md)
 - [Security specification](docs/SECURITY_SPECIFICATION.md)
 - [Risk management specification](docs/RISK_MANAGEMENT_SPECIFICATION.md)
 - [Implementation roadmap](docs/IMPLEMENTATION_ROADMAP.md)
 - [Open decisions](docs/OPEN_TECHNICAL_DECISIONS.md)
+- [Changelog](docs/CHANGELOG.md)
 - [First Claude Code task](docs/CLAUDE_CODE_FIRST_TASK.md)
 
 ## Non-negotiable safety defaults

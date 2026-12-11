@@ -1,0 +1,21 @@
+# Technology Stack
+
+**Status:** Recommendation (Claude Code, 2026-12-11). Owner delegated technical calls; items marked *open* are in the [decision register](OPEN_TECHNICAL_DECISIONS.md).
+
+| Area | Choice | Why |
+|---|---|---|
+| Language | Python **3.12** (3.13 tested in CI) | Freqtrade 2026.11 requires ≥ 3.12. |
+| Trading framework | Freqtrade **2026.11**, exact pin | [ADR-0001](ARCHITECTURE_DECISION_RECORDS/ADR-0001-freqtrade-integration-model.md). |
+| Runtime packaging | Docker, based on `freqtradeorg/freqtrade:2026.11` | Ships TA-Lib and matching deps; reproducible. |
+| Dependency management | `uv` with lockfile for our package | Fast, reproducible; works with pyproject. |
+| Validation and config | pydantic v2 + pydantic-settings; YAML for risk/strategy config | Already a Freqtrade dependency. |
+| Persistence | SQLAlchemy 2 + Alembic | Already a Freqtrade dependency; migrations. |
+| Database | PostgreSQL 17 for runtime (Freqtrade DB + ledger DB); SQLite in-memory for unit tests | Durable ledger for 24/7 operation; *open*: could start on SQLite. |
+| API (later) | FastAPI, read-only, localhost/VPN only | Already a Freqtrade dependency. |
+| Data/maths | pandas 3, numpy 2, TA-Lib via Freqtrade | No new indicator libraries. |
+| ML (Phase 6+) | scikit-learn first; LightGBM/XGBoost only if walk-forward results justify | Via the `freqai` extra if used through FreqAI. |
+| Tests | pytest, hypothesis (risk maths), pytest-cov | |
+| Lint/format/types | ruff, mypy (strict on `risk/`, `core/`, `portfolio/`) | |
+| Logging | structlog JSON, secret redaction filter | |
+| CI | GitHub Actions: ruff, mypy, pytest, contract tests, `pip-audit` | |
+| Not now | Redis, message queues, microservices, Kubernetes | No demonstrated need. |

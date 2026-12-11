@@ -1,31 +1,25 @@
 # Project Status
 
-**Status:** Phase 0 — foundation and feasibility audit  
-**Repository:** melsiesytech/binance-ai-trading-system  
-**Default branch:** main  
-**Visibility:** private
+**Status:** Phase 0 deliverables drafted 2026-12-11, awaiting owner review. **Repository:** melsiesytech/binance-ai-trading-system (private, `main`). No code yet. Changes are uncommitted.
 
-## Verified
-- The private GitHub repository exists and is accessible to the connected account.
-- Repository was empty when inspected before this foundation commit.
-- Binance publishes an Agent OS / MCP server and documents Claude Code connectivity.
-- The documented MCP workflow requires user confirmation for each trade, cancellation and transfer. It therefore does not provide unattended execution as documented.
-- Binance Spot API is a separate technical integration surface; technical capability does not establish legal or account eligibility.
+## Owner decisions
+- Integration model: ADR-0001 option A (single Freqtrade bot + conductor adapter).
+- One wallet, one open trade at a time.
+- Paper wallet 100 USDT. Goal: slow, steady, capital-preserving growth.
+- Technical choices delegated to Claude Code, to be recorded as recommendations.
+
+## Verified (2026-12-11)
+- Freqtrade 2026.11 is the latest release; requires Python ≥ 3.12.
+- Strategy callbacks used by the design run in backtesting; Freqtrade's callback wrapper fails open (see assessment).
+- Binance publishes an Agent OS / MCP server whose documented flow requires user confirmation per trade (from the earlier audit; not re-checked).
 
 ## Not verified
-- Whether Binance Agent OS is enabled for this user's specific account and jurisdiction.
-- Whether the user's account can lawfully access and trade crypto from their place of residence.
-- Whether any API-based live execution is permitted for this user.
-- Any strategy profitability or performance.
+- Legal eligibility in Egypt and Binance account eligibility (blocking for live).
+- Binance minimum notional and fees for the chosen pairs (Phase 2).
+- Any strategy performance.
 
 ## Current constraints
-- Development, market-data research, historical backtesting and paper trading only.
-- No production API keys, live orders, deposits or withdrawals during foundation work.
-- Spot only; no Futures, Margin, leverage, borrowing or withdrawals.
-- Live execution is disabled and must not be implemented in this phase.
-
-## Critical legal gate
-The user is estimated to be in Egypt. Egyptian cryptocurrency regulation presents a material legal concern, including Central Bank of Egypt Law No. 194 of 2020, Article 206. This document is not a legal opinion. Obtain written advice from qualified Egyptian counsel or authoritative confirmation of the user's specific eligibility before any live crypto activity. Do not assume using a foreign exchange, API, agent or offshore service removes the issue.
+Development, backtesting and dry-run only. No API keys, no live orders, Spot only.
 
 ## Next milestone
-Claude Code performs a read-only repository and dependency review, proposes an implementation plan, and identifies unresolved technical and legal questions. It must not implement live execution or request production credentials.
+Owner reviews the architecture and Freqtrade assessment, then approves Phase 1.
