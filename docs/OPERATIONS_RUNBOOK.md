@@ -27,9 +27,9 @@ If a step does not show the "Success looks like" result, stop and send the outpu
 ## 2. Download market data
 
 ```powershell
-docker compose run --rm freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 5m 1h 4h 1d --days 730
+docker compose run --rm freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100
 ```
-**Success looks like:** one line per pair and timeframe, ending without errors. The data is kept in the Docker volume `ftdata`, not in the project folder.
+**Success looks like:** one line per pair, ending without errors. The data is kept in the Docker volume `ftdata`, not in the project folder. Only 1h candles are needed: the system builds 4h candles from them. 1100 days covers the 1000-candle warm-up, about two years of in-sample history and the six-month holdout.
 
 Check the data quality:
 ```powershell
@@ -37,14 +37,25 @@ docker compose run --rm --entrypoint python freqtrade -m trading_system data-qua
 ```
 **Success looks like:** `"all_ok": true`, with all 8 pairs listed (a pair without data shows `UNAVAILABLE`). Send the output back either way.
 
-## 3. Backtest (expect zero trades)
+## 3. Validate each strategy (research backtests)
+
+Run once per strategy. Replace `20261210` with the last full day of your downloaded data. The reports are written to the `reports\validation` folder in this project.
 
 ```powershell
-docker compose run --rm freqtrade backtesting --config /freqtrade/config/freqtrade/config.json --strategy ConductorStrategy --timerange 20250101-20251201 --export none
+mkdir reports\validation -Force
+foreach ($s in "trend-pullback", "range-reversion", "vol-breakout") {
+  docker compose run --rm -v "${PWD}\reports:/freqtrade/user_data/reports" --entrypoint python freqtrade -m trading_system validate --strategy $s --datadir /freqtrade/user_data/data/binance --end 20261210 --user-data-dir /freqtrade/user_data --config /freqtrade/config/freqtrade/config.json --out /freqtrade/user_data/reports/validation
+}
 ```
-**Success looks like:** a results table with **0 trades**. This is correct: no strategy proposes trades yet (Phase 5), so the risk engine approves nothing and every entry is refused.
+**Success looks like:** for each strategy, a line such as `{"paths": [...], "holdout": null, "gate_passed": false}`, and files `<strategy>-1.0.0-<date>.md` and `.json` plus `evidence.json` in `reports\validation`. **Send all files in that folder back.** Each run takes several minutes (about ten backtests).
+
+- These are research backtests: the strategies are still DRAFT, so they may trade only here, never in dry-run. A good result is not evidence of future profit, and nothing is promoted automatically.
+- Do **not** add `--holdout` yet. The most recent six months are kept back and can be used only once per strategy version; we will decide together when to use them (D-32).
 
 ## 4. Start paper trading (dry-run)
+
+In dry-run only VALIDATED strategies may trade. All three are DRAFT, so the bot will make **no trades** until you approve a promotion.
+
 
 ```powershell
 docker compose up -d freqtrade

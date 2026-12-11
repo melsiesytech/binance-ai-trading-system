@@ -196,3 +196,34 @@ def test_default_or_weak_api_credentials_refused(username: str, password: str) -
 
 def test_strong_api_credentials_accepted() -> None:
     validate_freqtrade_config(_api("owner", "a-long-and-unique-password"), RISK, ALLOW)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "allowed"),
+    [
+        ({"runmode": "backtest", "dry_run": True}, True),
+        ({"runmode": "dry_run", "dry_run": True}, False),
+        ({"runmode": "live", "dry_run": True}, False),
+        ({"runmode": "webserver", "dry_run": True}, False),
+        ({"runmode": "hyperopt", "dry_run": True}, False),
+        ({"dry_run": True}, False),
+        ({"runmode": "backtest", "dry_run": False}, False),
+        ({"runmode": "backtest"}, False),
+        ({"runmode": "backtest", "dry_run": "true"}, False),
+    ],
+)
+def test_research_allowed_only_in_backtest(cfg: dict[str, Any], allowed: bool) -> None:
+    from trading_system.integrations.freqtrade.guard import research_allowed
+
+    assert research_allowed(cfg) is allowed
+
+
+def test_research_allowed_reads_runmode_enum() -> None:
+    from enum import Enum
+
+    from trading_system.integrations.freqtrade.guard import research_allowed
+
+    class RunMode(Enum):
+        BACKTEST = "backtest"
+
+    assert research_allowed({"runmode": RunMode.BACKTEST, "dry_run": True}) is True

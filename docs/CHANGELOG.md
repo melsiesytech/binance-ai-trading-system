@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-11 — Phase 5 research and simulation workflow (uncommitted, branch feat/phase-5-simulation)
+- Risk engine 1.1.0: research mode (DRAFT/BACKTESTED strategies eligible only in a dry-run backtest); `RiskGate.research`.
+- `trading_system.features` (indicators, feature set 1.0.0), `intelligence.regime` (rule set 1.0.0, provisional thresholds in `config/intelligence/regime.yaml`), `intelligence.selection` (selection, ranking, evidence), `strategies` (three DRAFT baselines and the registry, `config/strategies/*.yaml`), `portfolio.snapshot`.
+- Breaker reset stores `peak_baseline` (owner decision D-27, "reset sets a new peak"); CLI prints it.
+- `ConductorStrategy` runs the pipeline: entries only through `RiskGate.assess`, custom stop and exits independent of the ledger, fills mirrored into the ledger; stoploss backstop −5% (was an unreachable placeholder).
+- `ProposalSource.decision_for` now receives the decision time.
+- `python -m trading_system validate` (report + evidence file + holdout log); `config/intelligence/research.yaml` (backtest spread and slippage assumptions).
+- CI: 95% branch coverage gate on the research modules; risk stays at 100%.
+- Runbook: download 1h only; validation commands.
+- Final review fixes: dry-run selection reads each strategy's current status from the ledger (a VALIDATED strategy can now be selected); research ranking sees every pair at a candle (no pair-order bias in backtests); a portfolio snapshot every candle (daily/weekly loss and peak); Sharpe/Sortino when data starts mid-day; `validate` refuses to report without a research ledger.
+- No change to risk limits, pairs or owner decisions. Strategy statuses unchanged (all DRAFT).
+
 ## 2026-12-11 — Phase 4 risk engine (uncommitted, branch feat/phase-4-risk-engine)
 - `trading_system.risk`: check catalogue, position sizing, pure deterministic evaluator (engine 1.0.0), emergency stop and drawdown breaker controls, `RiskGate` with ledger audit and fail-closed behaviour.
 - Risk config: new provisional keys `spread_limit`, `slippage_limit` (owner decision 0.1%), `round_trip_fee`, `consecutive_loss_limit`, `consecutive_loss_cooldown_hours`, `data_grace_seconds`; existing limits unchanged; config hash pinned in a test.

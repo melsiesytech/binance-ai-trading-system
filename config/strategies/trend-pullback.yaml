@@ -1,0 +1,15 @@
+# Provisional research candidate (docs/STRATEGY_BASELINES.md §1). Status changes need owner approval.
+strategy_key: trend-pullback
+name: Trend pullback
+version: 1.0.0
+category: trend-following
+description: Buy a closed-candle RSI dip inside a 4h uptrend; ATR stop, fixed-R target, time stop.
+timeframes: ["1h"]
+supported_regimes: [TREND_UP]
+status: DRAFT
+enabled: true
+parameters:
+  rsi_dip: {default: 40, min: 30, max: 45}
+  atr_mult: {default: 2.0, min: 1.5, max: 3.0}
+  target_r: {default: 2.0, min: 1.5, max: 3.0}
+  max_hours: {default: 72, min: 24, max: 120}

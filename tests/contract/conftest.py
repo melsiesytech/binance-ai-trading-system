@@ -67,7 +67,7 @@ def offline_markets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Exchange, "reload_markets", _reload)
 
 
-def _ohlcv(pair: str, n: int = 600, seed: int = 42) -> pd.DataFrame:
+def _ohlcv(pair: str, n: int = 1700, seed: int = 42) -> pd.DataFrame:
     rng = np.random.default_rng(seed + len(pair))
     dates = pd.date_range("2025-01-01", periods=n, freq="1h", tz="UTC")
     close = START_PRICE[pair] * np.exp(np.cumsum(rng.normal(0, 0.005, n)))
@@ -112,7 +112,7 @@ def offline_backtest_config(tmp_path: Path, offline_markets: None) -> dict[str, 
             "strategy_path": str(ROOT / "user_data" / "strategies"),
             "export": "none",
             "backtest_cache": "none",
-            "timerange": "20250110-20250120",
+            "timerange": "20250215-20250301",  # after 1000 startup candles
             "dataformat_ohlcv": "feather",
         }
     )

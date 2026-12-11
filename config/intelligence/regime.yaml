@@ -1,0 +1,10 @@
+# Regime ruleset regime-rules 1.0.0 thresholds (AI_INTELLIGENCE_SPECIFICATION.md).
+# All values are PROVISIONAL (Claude Code recommendation, Phase 5); calibrate with the
+# validation reports. Changes need owner review and bump the ruleset version.
+min_confidence: "0.6"
+trend_adx_min: "25"
+range_adx_max: "20"
+trend_ema_separation_full: "0.02"   # |EMA50/EMA200 - 1| that gives full confidence
+stress_ref_return_z: "3"            # BTC 1h return beyond 3 standard deviations
+stress_own_return_z: "4"            # the pair's own 1h return beyond 4 standard deviations
+min_quote_volume_24h: "5000000"     # USDT traded in the last 24 candles

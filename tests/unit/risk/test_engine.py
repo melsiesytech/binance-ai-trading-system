@@ -21,10 +21,6 @@ def failed(decision: RiskDecision) -> dict[str, Any]:
     return {c.code: c for c in decision.checks if not c.passed}
 
 
-def test_engine_version() -> None:
-    assert engine.ENGINE_VERSION == "1.0.0"
-
-
 def test_valid_input_is_approved(scenario: Any) -> None:
     d = scenario.run()
     assert d.outcome is RiskOutcome.APPROVED
@@ -42,7 +38,7 @@ def test_valid_input_is_approved(scenario: Any) -> None:
     assert d.approved_notional == s.amount * D("100")
     assert d.approved_notional == D("11.363")
     assert d.proposal_id == scenario.proposal.id
-    assert d.engine_version == "1.0.0"
+    assert d.engine_version == "1.1.0"
     assert d.recorded_at == scenario.now
     assert d.inputs["sizing_binding"] == "risk_budget"
 
@@ -379,3 +375,37 @@ def test_context_requires_newest_first_results(scenario: Any) -> None:
 def test_market_requires_ask_not_below_bid(scenario: Any) -> None:
     with pytest.raises(ValidationError):
         scenario.market_with(bid="100.02", ask="100.01")
+
+
+# --- research mode (Phase 5, owner decision: historical backtests only) ---------------
+
+
+@pytest.mark.parametrize("status", [StrategyStatus.DRAFT, StrategyStatus.BACKTESTED])
+def test_research_admits_untested_enabled_strategy(scenario: Any, status: StrategyStatus) -> None:
+    s = scenario.strategy.model_copy(update={"status": status})
+    plain = scenario.context_with(strategy=s).run()
+    assert set(failed(plain)) == {"STRATEGY_ELIGIBLE"}
+    assert plain.inputs["research"] == "false"
+    research = scenario.context_with(strategy=s, research=True).run()
+    assert research.outcome is RiskOutcome.APPROVED
+    assert research.inputs["research"] == "true"
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"status": StrategyStatus.SUSPENDED},
+        {"status": StrategyStatus.RETIRED},
+        {"status": StrategyStatus.DRAFT, "enabled": False},
+    ],
+)
+def test_research_still_refuses_suspended_retired_or_disabled(
+    scenario: Any, update: dict[str, Any]
+) -> None:
+    s = scenario.strategy.model_copy(update=update)
+    d = scenario.context_with(strategy=s, research=True).run()
+    assert "STRATEGY_ELIGIBLE" in failed(d)
+
+
+def test_engine_version_bumped_for_research() -> None:
+    assert engine.ENGINE_VERSION == "1.1.0"

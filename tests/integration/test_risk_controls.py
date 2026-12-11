@@ -1,12 +1,15 @@
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine, create_engine
 
 from trading_system.__main__ import main
+from trading_system.domain.events import SystemEvent
+from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
 from trading_system.risk import controls
@@ -59,15 +62,69 @@ def test_reason_required(ledger_url: str, reason: str) -> None:
         controls.reset_breaker(ledger, reason, T0)
 
 
+def _snapshot(ledger: Ledger, at: datetime, equity: str) -> PortfolioSnapshot:
+    return ledger.record(
+        PortfolioSnapshot(
+            recorded_at=at,
+            as_of=at,
+            cash=equity,
+            positions_value="0",
+            equity=equity,
+            available_cash=equity,
+            realised_pnl="0",
+            unrealised_pnl="0",
+            fees_paid="0",
+            peak_equity="100",
+            day_start_equity="100",
+            week_start_equity="100",
+            open_positions=0,
+            state_consistent=True,
+        )
+    )
+
+
 def test_breaker_trip_and_reset(ledger_url: str) -> None:
     ledger = _ledger(ledger_url)
+    _snapshot(ledger, T0 - timedelta(hours=2), "95")
+    _snapshot(ledger, T0 - timedelta(hours=1), "94.5")
     ev = controls.trip_breaker(ledger, "drawdown 6%", T0, {"drawdown": "0.06"})
     assert ev.kind == "risk.breaker.tripped"
     assert ev.payload["drawdown"] == "0.06"
     assert controls.breaker_latched(_ledger(ledger_url)) is True
     reset = controls.reset_breaker(ledger, "reviewed losses", T0 + timedelta(hours=1))
     assert reset.payload["reason"] == "reviewed losses"
+    assert reset.payload["peak_baseline"] == "94.5"  # D-27: newest snapshot's equity
     assert controls.breaker_latched(ledger) is False
+    assert controls.peak_baseline_after(ledger, None) == Decimal("94.5")
+    assert controls.peak_baseline_after(ledger, T0) == Decimal("94.5")
+    assert controls.peak_baseline_after(ledger, T0 + timedelta(hours=1)) is None
+
+
+def test_reset_without_snapshot_refused(ledger_url: str) -> None:
+    ledger = _ledger(ledger_url)
+    controls.trip_breaker(ledger, "drawdown 6%", T0, {"drawdown": "0.06"})
+    with pytest.raises(controls.ControlError, match="snapshot"):
+        controls.reset_breaker(ledger, "reviewed", T0 + timedelta(hours=1))
+    assert controls.breaker_latched(ledger) is True
+
+
+def test_no_reset_means_no_baseline(ledger_url: str) -> None:
+    ledger = _ledger(ledger_url)
+    assert controls.peak_baseline_after(ledger, None) is None
+    ledger.record(
+        SystemEvent(recorded_at=T0, kind=controls.BREAKER_RESET, payload={"reason": "before D-27"})
+    )
+    assert controls.peak_baseline_after(ledger, None) is None
+
+
+def test_baseline_is_canonical(ledger_url: str) -> None:
+    ledger = _ledger(ledger_url)
+    _snapshot(ledger, T0 - timedelta(hours=1), "100")
+    controls.trip_breaker(ledger, "drawdown", T0, {"drawdown": "0.06"})
+    assert (
+        controls.reset_breaker(ledger, "ok", T0 + timedelta(seconds=1)).payload["peak_baseline"]
+        == "100"
+    )
 
 
 def test_reset_without_trip_refused(ledger_url: str) -> None:
@@ -113,6 +170,22 @@ def test_cli(
     with pytest.raises(SystemExit) as exc:
         _cli(monkeypatch, tmp_path, ledger_url, "emergency-stop", "off")
     assert exc.value.code == 2
+
+
+def test_cli_reset_reports_the_new_peak(
+    ledger_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ledger = _ledger(ledger_url)
+    controls.trip_breaker(ledger, "drawdown", T0, {"drawdown": "0.06"})
+    assert _cli(monkeypatch, tmp_path, ledger_url, "breaker-reset", "--reason", "x") == 1
+    assert "snapshot" in json.loads(capsys.readouterr().out)["error"]
+    _snapshot(ledger, T0, "93.25")
+    assert _cli(monkeypatch, tmp_path, ledger_url, "breaker-reset", "--reason", "x") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["event"] == "risk.breaker.reset" and out["peak_baseline"] == "93.25"
 
 
 def test_cli_status_unreadable(

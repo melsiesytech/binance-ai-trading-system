@@ -1,0 +1,16 @@
+# Provisional research candidate (docs/STRATEGY_BASELINES.md §2). Status changes need owner approval.
+strategy_key: range-reversion
+name: Range mean-reversion
+version: 1.0.0
+category: mean-reversion
+description: Buy a close back inside the lower Bollinger band when RSI is oversold in a range; exit at the middle band.
+timeframes: ["1h"]
+supported_regimes: [RANGE]
+status: DRAFT
+enabled: true
+parameters:
+  bb_period: {default: 20, min: 15, max: 30}
+  bb_std: {default: 2.0, min: 1.8, max: 2.5}
+  rsi_oversold: {default: 30, min: 20, max: 35}
+  swing: {default: 10, min: 5, max: 20}
+  max_hours: {default: 48, min: 24, max: 96}

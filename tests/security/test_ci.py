@@ -88,3 +88,18 @@ def test_risk_package_needs_full_branch_coverage() -> None:
     assert "--cov-branch" in gate[0]
     assert "--cov-fail-under=100" in gate[0]
     assert "tests/unit" in gate[0] and "tests/integration" in gate[0]
+
+
+def test_research_modules_need_95_percent_branch_coverage() -> None:
+    steps = _ci()["jobs"]["test"]["steps"]
+    runs = [str(s.get("run", "")) for s in steps if "--cov-fail-under=95" in str(s.get("run", ""))]  # type: ignore[union-attr]
+    assert runs, "no 95% coverage step for the Phase 5 research modules"
+    for module in (
+        "trading_system.features",
+        "trading_system.intelligence",
+        "trading_system.strategies",
+        "trading_system.portfolio",
+        "trading_system.integrations.freqtrade.pipeline",
+    ):
+        assert f"--cov={module}" in runs[0], module
+    assert "--cov-branch" in runs[0]

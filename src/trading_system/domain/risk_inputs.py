@@ -70,6 +70,9 @@ class RiskContext(Value):
     """Newest first."""
     correlations: dict[str, Correlation]
     """Correlation of each other pair with the proposal's pair."""
+    research: bool = False
+    """Historical backtest only (owner decision 2026-12-11): DRAFT and BACKTESTED
+    strategies may pass STRATEGY_ELIGIBLE. Never set outside a backtest."""
 
     @model_validator(mode="after")
     def _newest_first(self) -> RiskContext:

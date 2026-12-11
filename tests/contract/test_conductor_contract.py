@@ -51,7 +51,17 @@ def _instance(strategy: type[IStrategy], config: dict[str, Any]) -> IStrategy:
 
 
 def _conductor(config: dict[str, Any]) -> type[IStrategy]:
-    return type(StrategyResolver.load_strategy(copy.deepcopy(config)))
+    """ConductorStrategy with its Phase 5 pipeline left unstarted: these tests pin the
+    adapter's own fail-closed behaviour when nothing approves (test_pipeline_contract.py
+    covers the pipeline)."""
+    base = type(StrategyResolver.load_strategy(copy.deepcopy(config)))
+
+    class NoPipeline(base):  # type: ignore[valid-type,misc]
+        def _start_pipeline(self) -> None:
+            return None
+
+    NoPipeline.__name__ = base.__name__
+    return NoPipeline
 
 
 def test_strategy_loads(offline_backtest_config: dict[str, Any]) -> None:

@@ -7,7 +7,7 @@ candle, at no more than the approved notional — even when it bumps the stake i
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -24,11 +24,15 @@ from trading_system.domain.decisions import RiskCheckResult, RiskDecision  # noq
 from trading_system.domain.enums import RiskOutcome  # noqa: E402
 from trading_system.integrations.freqtrade.risk_bridge import RiskBridge  # noqa: E402
 
+from .conftest import _ohlcv  # noqa: E402
 from .test_conductor_contract import _conductor, _instance  # noqa: E402
 
 pytestmark = pytest.mark.contract
 
-SIGNAL = datetime(2025, 1, 12, 5, tzinfo=UTC)  # BTC signal candle; entry at 06:00
+SIGNAL = datetime(2025, 2, 20, 5, tzinfo=UTC)  # BTC signal candle; entry at 06:00
+_BTC = _ohlcv("BTC/USDT")
+# Freqtrade's backtest entry rate is the 06:00 open; one cent above it is the sized entry
+ENTRY = f"{_BTC.loc[_BTC['date'] == SIGNAL + timedelta(hours=1), 'open'].iloc[0] + 0.01:.2f}"
 
 
 def _approved(notional: str) -> RiskDecision:
@@ -40,8 +44,7 @@ def _approved(notional: str) -> RiskDecision:
         outcome=RiskOutcome.APPROVED,
         checks=[RiskCheckResult(code="MIN_NOTIONAL", passed=True, measured=notional, limit="5")],
         approved_notional=Decimal(notional),
-        # the 06:00 BTC open in the fixture data is ≈ 65401.52: Freqtrade's entry rate
-        inputs={"entry_price": "65401.53", "slippage_limit": "0.001"},
+        inputs={"entry_price": ENTRY, "slippage_limit": "0.001"},
     )
 
 
@@ -49,7 +52,7 @@ class Injected:
     def __init__(self, decision: RiskDecision | None, raises: bool = False) -> None:
         self.decision, self.raises, self.asked = decision, raises, 0
 
-    def decision_for(self, pair: str, candle_open: datetime) -> RiskDecision | None:
+    def decision_for(self, pair: str, candle_open: datetime, now: datetime) -> RiskDecision | None:
         self.asked += 1
         if self.raises:
             raise RuntimeError("source crashed")
@@ -115,7 +118,7 @@ def test_approved_decision_enters_once_within_notional(
     assert len(trades) == 1
     t = trades[0]
     assert t["pair"] == "BTC/USDT"
-    assert str(t["open_date"]).startswith("2025-01-12 06:00")
+    assert str(t["open_date"]).startswith(str(SIGNAL + timedelta(hours=1))[:16])
     assert t["stake_amount"] <= 10.8 * 1.0001
     assert t["amount"] * t["open_rate"] <= 10.8 * 1.0001
 
@@ -133,9 +136,9 @@ def test_freqtrade_min_stake_bump_refused(
     offline_backtest_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Freqtrade's minimum stake here is about 5.53 USDT (min cost 5 plus its reserve).
-    A stake of 5.20 is bumped up to it; the order (0.00008 BTC ≈ 5.23 USDT) is above the
-    5.20 approval, so confirm_trade_entry refuses it. Without the bump it would pass the
-    5 USDT minimum, so only the re-check stops it."""
+    A 5.20 stake is bumped up to it (above the 5.20 approval) or rounded down below the
+    5 USDT exchange minimum; confirm_trade_entry refuses both, and nothing it saw would
+    have fitted inside the approval."""
     seen: list[float] = []
     base = _signalling(
         _conductor(offline_backtest_config), Injected(_approved("5.2")), raw_stake=5.2
@@ -147,7 +150,8 @@ def test_freqtrade_min_stake_bump_refused(
             return super()._decide_entry(**kw)  # type: ignore[no-any-return]
 
     assert _trades(offline_backtest_config, Watch, monkeypatch) == []
-    assert seen and all(v > 5.2 for v in seen)  # Freqtrade bumped every order
+    assert seen and any(v > 5.2 * 1.0001 for v in seen)  # Freqtrade bumped the stake
+    assert not any(5 <= v <= 5.2 * 1.0001 for v in seen)
     cls2 = _signalling(_conductor(offline_backtest_config), Injected(_approved("5.2")))
     assert _trades(offline_backtest_config, cls2, monkeypatch) == []  # bridge says 0 itself
 

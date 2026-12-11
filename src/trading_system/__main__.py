@@ -78,9 +78,10 @@ def _risk(args: argparse.Namespace) -> int:
         return 1
     finally:
         engine.dispose()
-    print(
-        json.dumps({"event": event.kind, "id": str(event.id), "at": event.recorded_at.isoformat()})
-    )
+    out = {"event": event.kind, "id": str(event.id), "at": event.recorded_at.isoformat()}
+    if "peak_baseline" in event.payload:
+        out["peak_baseline"] = event.payload["peak_baseline"]
+    print(json.dumps(out))
     return 0
 
 
@@ -101,9 +102,26 @@ def main(argv: list[str] | None = None) -> int:
     stop = risk_sub.add_parser("emergency-stop", help="set or clear the global emergency stop")
     stop.add_argument("state", choices=["on", "off"])
     stop.add_argument("--reason", required=True)
-    reset = risk_sub.add_parser("breaker-reset", help="reset a tripped drawdown breaker")
+    reset = risk_sub.add_parser(
+        "breaker-reset",
+        help="reset a tripped drawdown breaker; current equity becomes the new peak (D-27)",
+    )
     reset.add_argument("--reason", required=True)
+    val = sub.add_parser(
+        "validate", help="research backtests and a validation report for one strategy"
+    )
+    val.add_argument("--strategy", required=True, help="strategy key, e.g. trend-pullback")
+    val.add_argument("--datadir", required=True, help="downloaded Binance 1h data (feather)")
+    val.add_argument("--end", required=True, help="last day of data, YYYYMMDD")
+    val.add_argument("--holdout", action="store_true", help="also run the locked holdout")
+    val.add_argument("--user-data-dir", default="user_data")
+    val.add_argument("--config", default="config/freqtrade/config.json")
+    val.add_argument("--out", default="reports/validation")
     args = parser.parse_args(argv)
+    if args.command == "validate":
+        from trading_system.integrations.freqtrade import validation
+
+        return validation.main(args)
     if args.command == "health":
         return _health()
     if args.command == "data-quality":

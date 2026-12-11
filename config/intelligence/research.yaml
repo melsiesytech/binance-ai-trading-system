@@ -1,0 +1,7 @@
+# Backtest market assumptions for research runs (Phase 5). Provisional; recorded with every
+# decision through the market snapshot. Dry-run uses the live ticker instead of half_spread.
+# half_spread 0.02% ⇒ 0.04% spread (below the 0.15% risk limit); est_slippage 0.05% matches
+# docs/STRATEGY_BASELINES.md "Rules common to all".
+half_spread: 0.0002
+est_slippage: 0.0005
+evidence_file: null

@@ -1,0 +1,293 @@
+"""Contract tests: the Phase 5 pipeline inside the real Freqtrade 2026.11 backtester.
+
+Synthetic data: a steady uptrend with 48-hour pullbacks, so the trend and breakout
+baselines fire. The research ledger each run writes is read back to prove that every
+trade traces to an APPROVED decision."""
+
+from __future__ import annotations
+
+import copy
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+pytest.importorskip("freqtrade")
+
+from freqtrade.enums import RunMode  # noqa: E402
+from freqtrade.optimize.backtesting import Backtesting  # noqa: E402
+from freqtrade.resolvers import StrategyResolver  # noqa: E402
+from freqtrade.strategy import IStrategy  # noqa: E402
+
+from trading_system.domain.decisions import RiskDecision, TradeProposal  # noqa: E402
+from trading_system.domain.enums import PositionStatus, RiskOutcome  # noqa: E402
+from trading_system.domain.execution import Position  # noqa: E402
+from trading_system.domain.portfolio import PortfolioSnapshot  # noqa: E402
+from trading_system.integrations.freqtrade.guard import research_allowed  # noqa: E402
+from trading_system.persistence.db import make_engine, run_migrations  # noqa: E402
+from trading_system.persistence.ledger import Ledger  # noqa: E402
+from trading_system.risk import controls  # noqa: E402
+
+from .conftest import PAIRS  # noqa: E402
+from .test_conductor_contract import _instance  # noqa: E402
+
+pytestmark = pytest.mark.contract
+
+SHOCK_EVERY = 13  # hours; not a divisor of the 48 h cycle, so shocks hit every phase
+STARTS = {"BTC/USDT": 60000.0, "ETH/USDT": 3000.0}
+EXITS = {
+    "target",
+    "trend_break",
+    "time_stop",
+    "middle_band",
+    "donchian_exit",
+    "stop_loss",
+    "trailing_stop_loss",
+    "time_stop_fallback",
+}
+
+
+def _uptrend(pair: str, n: int = 1700, shocks: int = 0, same_phase: bool = False) -> pd.DataFrame:
+    rng = np.random.default_rng(7 + len(pair))
+    t = np.arange(n)
+    phase = 0.0 if pair.startswith("BTC") or same_phase else 1.0
+    log = 0.0008 * t + 0.02 * np.sin(2 * np.pi * t / 48 + phase) + rng.normal(0, 0.0005, n)
+    if shocks:  # a −1% candle three hours running, every `shocks` hours: gap-free stop-outs
+        step = np.zeros(n)
+        for start in range(1081, n, shocks):
+            step[start : start + 3] = -0.01
+        log = log + np.cumsum(step)
+    close = STARTS[pair] * np.exp(log)
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    return pd.DataFrame(
+        {
+            "date": pd.date_range("2025-01-01", periods=n, freq="1h", tz="UTC"),
+            "open": open_,
+            "high": np.maximum(open_, close) * 1.002,
+            "low": np.minimum(open_, close) * 0.998,
+            "close": close,
+            "volume": rng.uniform(400, 600, n),
+        }
+    )
+
+
+@pytest.fixture
+def research_config(offline_backtest_config: dict[str, Any]) -> dict[str, Any]:
+    cfg = copy.deepcopy(offline_backtest_config)
+    for pair in PAIRS:
+        _uptrend(pair).to_feather(Path(cfg["datadir"]) / f"{pair.replace('/', '_')}-1h.feather")
+    cfg["fee"] = 0.001
+    return cfg
+
+
+@pytest.fixture
+def shock_config(research_config: dict[str, Any]) -> dict[str, Any]:
+    for pair in PAIRS:
+        _uptrend(pair, shocks=SHOCK_EVERY).to_feather(
+            Path(research_config["datadir"]) / f"{pair.replace('/', '_')}-1h.feather"
+        )
+    return research_config
+
+
+def _conductor(config: dict[str, Any]) -> type[IStrategy]:
+    return type(StrategyResolver.load_strategy(copy.deepcopy(config)))
+
+
+def _run(
+    config: dict[str, Any], cls: type[IStrategy], monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[dict[str, Any]], Any]:
+    cfg = copy.deepcopy(config)
+    cfg["strategy"] = cls.__name__
+    monkeypatch.setattr(
+        StrategyResolver,
+        "_load_strategy",
+        staticmethod(lambda strategy_name, config, extra_dir=None: _instance(cls, config)),
+    )
+    bt = Backtesting(cfg)
+    bt.start()
+    return list(bt.results["strategy"][cls.__name__]["trades"]), bt.strategylist[0]
+
+
+def _decision_for(ledger: Ledger, trade: dict[str, Any]) -> RiskDecision:
+    opened = pd.Timestamp(trade["open_date"]).to_pydatetime()
+    key = TradeProposal.key_for(
+        trade["enter_tag"], "1.0.0", trade["pair"], "1h", opened - timedelta(hours=1)
+    )
+    proposal = ledger.latest(TradeProposal, idempotency_key=key)
+    assert proposal is not None, trade
+    decision = ledger.latest(RiskDecision, proposal_id=proposal.id)
+    assert decision is not None
+    return decision
+
+
+def test_research_backtest_trades_only_on_approved_decisions(
+    research_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trades, strat = _run(research_config, _conductor(research_config), monkeypatch)
+    assert strat.research is True
+    assert len(trades) >= 1
+    ledger = strat.ledger
+    for t in trades:
+        assert t["enter_tag"] in strat.registry
+        d = _decision_for(ledger, t)
+        assert d.outcome is RiskOutcome.APPROVED
+        lineage = ledger.lineage(d.id)  # raises if any link is missing
+        assert lineage.strategy.strategy_key == t["enter_tag"]
+        assert lineage.observation.pair == t["pair"]
+        # the stop is respected: a loss never exceeds the 0.25% risk budget plus costs
+        assert t["profit_abs"] >= -0.30, t
+    closed = [p for p in ledger.current_positions() if p.status is PositionStatus.CLOSED]
+    assert len(closed) == len(trades)  # every fill mirrored, entry and exit
+    assert Path(strat.ledger_url.removeprefix("sqlite:///")).parent.name == "research"
+    snaps = ledger.recorded_since(PortfolioSnapshot, pd.Timestamp("2025-01-01", tz="UTC"))
+    assert len(snaps) >= 14 * 24 - 1  # one per candle over the 14-day backtest
+
+
+def test_stops_cap_each_loss_at_the_risk_budget(
+    shock_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trades, _ = _run(shock_config, _conductor(shock_config), monkeypatch)
+    stopped = [t for t in trades if t["exit_reason"] in {"stop_loss", "trailing_stop_loss"}]
+    assert stopped, [t["exit_reason"] for t in trades]
+    for t in stopped:
+        # 0.25% of ~100 USDT equity; sizing already includes the round-trip fee
+        assert -0.30 <= t["profit_abs"] < 0, t
+
+
+def test_dry_run_mode_is_strict_and_makes_no_trades(
+    research_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = copy.deepcopy(research_config) | {"runmode": RunMode.DRY_RUN}
+    assert research_allowed(cfg) is False
+    url = f"sqlite:///{tmp_path / 'dry.sqlite'}"
+    run_migrations(url)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", url)
+    trades, strat = _run(cfg, _conductor(cfg), monkeypatch)
+    assert strat.research is False and strat.ledger_url == url
+    assert trades == []  # DRAFT strategies are never selected outside research
+
+
+def test_emergency_stop_in_the_research_ledger_blocks_every_entry(
+    research_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = _conductor(research_config)
+    asked: list[int] = []
+
+    class Stopped(base):  # type: ignore[valid-type,misc]
+        def _start_pipeline(self) -> None:
+            super()._start_pipeline()
+            first = pd.Timestamp("2025-01-01", tz="UTC").to_pydatetime()
+            controls.set_emergency_stop(self.ledger, True, "contract test", first)
+
+        def _decide_stake(self, **kw: Any) -> float:
+            asked.append(1)
+            return super()._decide_stake(**kw)  # type: ignore[no-any-return]
+
+    trades, strat = _run(research_config, Stopped, monkeypatch)
+    assert trades == [] and asked
+    decisions = [
+        d
+        for d in strat.ledger.recorded_since(
+            RiskDecision, pd.Timestamp("2025-01-01", tz="UTC").to_pydatetime()
+        )
+    ]
+    assert decisions and all(d.outcome is not RiskOutcome.APPROVED for d in decisions)
+
+
+def test_exits_fire_when_the_ledger_is_unreadable(
+    research_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = _conductor(research_config)
+
+    class Broken(base):  # type: ignore[valid-type,misc]
+        def order_filled(
+            self, pair: str, trade: Any, order: Any, current_time: Any, **kw: Any
+        ) -> None:
+            super().order_filled(pair, trade, order, current_time, **kw)
+            if order.ft_order_side == trade.entry_side:  # break it right after the entry
+                broken = Ledger(make_engine(f"sqlite:///{tmp_path / 'gone' / 'x.sqlite'}"))
+                self.ledger = broken
+                self.source._ledger = broken
+
+    trades, _ = _run(research_config, Broken, monkeypatch)
+    assert len(trades) == 1  # the gate fails closed afterwards: no second entry
+    assert trades[0]["exit_reason"] in EXITS  # closed by its own rule, not at backtest end
+
+
+def test_position_mirror_matches_freqtrade(
+    research_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trades, strat = _run(research_config, _conductor(research_config), monkeypatch)
+    positions = strat.ledger.current_positions()
+    assert len({p.freqtrade_trade_id for p in positions}) == len(trades) >= 1
+    for p in positions:
+        latest = strat.ledger.latest(Position, freqtrade_trade_id=p.freqtrade_trade_id)
+        assert latest is not None and latest.status is PositionStatus.CLOSED
+
+
+def test_research_section_restricts_only_research_runs(
+    research_config: dict[str, Any],
+) -> None:
+    section = {"strategy": "vol-breakout", "params": {"donchian": 24.0}}
+    strat = _conductor(research_config)(research_config | {"trading_system_research": section})
+    assert set(strat.registry) == {"vol-breakout"}
+    assert strat.registry["vol-breakout"].params["donchian"] == 24.0
+    dry = research_config | {"runmode": RunMode.DRY_RUN, "trading_system_research": section}
+    assert set(_conductor(research_config)(dry).registry) == {
+        "trend-pullback",
+        "range-reversion",
+        "vol-breakout",
+    }
+    with pytest.raises(ValueError):
+        _conductor(research_config)(
+            research_config | {"trading_system_research": {"strategy": "grid-x"}}
+        )
+
+
+def test_ranking_in_backtests_sees_every_pair(
+    research_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both pairs signal on the same candles; the trade must go to the top-ranked pair,
+    not to whichever pair Freqtrade happens to process first."""
+    from trading_system.integrations.freqtrade import pipeline as pl
+    from trading_system.intelligence.selection import Candidate, Evidence, rank, top
+
+    for pair in PAIRS:
+        df = _uptrend(pair, same_phase=True)
+        if pair == "BTC/USDT":  # thin BTC: 24h quote volume ≈ 7M, liquidity factor ≈ 0.7
+            df["volume"] = 7e6 / 24 / df["close"] * np.linspace(0.95, 1.05, len(df))
+        df.to_feather(Path(research_config["datadir"]) / f"{pair.replace('/', '_')}-1h.feather")
+    trades, strat = _run(research_config, _conductor(research_config), monkeypatch)
+    frames = {p: strat.analysed[p] for p in PAIRS}
+    shared, winners = 0, set()
+    for t in trades:
+        candle = pd.Timestamp(t["open_date"]) - pd.Timedelta(hours=1)
+        rows = {p: f[f["date"] == candle].iloc[0] for p, f in frames.items()}
+        chosen = [p for p, r in rows.items() if r[pl.COL_SELECTED]]
+        if len(chosen) < 2:
+            continue
+        shared += 1
+        cands = [
+            Candidate(
+                pair=p,
+                strategy_key=rows[p][pl.COL_SELECTED],
+                regime=rows[p]["regime_label"],
+                regime_confidence=float(rows[p]["regime_confidence"]),
+                quote_vol_24h=float(rows[p]["quote_vol_24h"]),
+                entry_price=float(rows[p]["close"]),
+                stop=float(rows[p][pl.COL_STOP]),
+                min_quote_volume_24h=5e6,
+            )
+            for p in chosen
+        ]
+        best = top(rank(cands, Evidence(), research=True), research=True)
+        assert best is not None and t["pair"] == best.candidate.pair, (t, cands)
+        winners.add(t["pair"])
+    assert shared >= 1
+    assert "ETH/USDT" in winners  # processed second, yet it wins when it ranks higher

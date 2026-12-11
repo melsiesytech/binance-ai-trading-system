@@ -1,0 +1,681 @@
+"""``python -m trading_system validate``: research backtests and the validation report
+(BACKTESTING_AND_VALIDATION.md).
+
+For one strategy: an in-sample run (everything before the holdout), its trades split into
+rolling 3-month windows, fee ×2 and slippage ×3 stress, ±20% on each parameter, and — only
+with ``--holdout`` — the locked holdout, logged per strategy version. The report is not
+evidence of future profit, and every promotion-gate threshold is provisional until the
+owner approves it. It never changes a strategy's status.
+
+Metrics, the gate and the report are plain functions over ``TradeResult`` values; only
+``run_backtest`` touches Freqtrade.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import json
+import math
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from trading_system.domain.enums import RegimeLabel
+from trading_system.intelligence.selection import Evidence, EvidenceEntry
+
+BASE_FEE = 0.001  # Binance taker, per side (STRATEGY_BASELINES.md)
+BASE_SLIPPAGE = 0.0005  # per side
+FEE_STRESS = 2.0
+SLIPPAGE_STRESS = 3.0
+SENSITIVITY = 0.20
+HOLDOUT = timedelta(days=182)  # "the most recent 6 months, locked"
+MONTE_CARLO_RUNS = 1000
+DISCLAIMER = (
+    "This report is research output. A backtest is not evidence of future profit. "
+    "Gate thresholds are provisional, owner to approve; promotion is a manual, logged "
+    "owner decision."
+)
+PROVISIONAL = "provisional, owner to approve"
+REQUIRED_METRICS = (
+    "trades",
+    "net_return",
+    "max_drawdown",
+    "profit_factor",
+    "expectancy_r",
+    "expectancy_usdt",
+    "sharpe",
+    "sortino",
+    "win_loss",
+    "avg_duration_hours",
+    "trades_per_month",
+    "exposure",
+    "turnover",
+    "fees",
+    "slippage",
+    "share_positive_months",
+    "per_regime",
+    "rejected_by_check",
+    "monte_carlo_drawdown",
+    "max_trade_share",
+    "benchmarks",
+)
+
+
+@dataclass(frozen=True)
+class TradeResult:
+    pair: str
+    strategy_key: str
+    regime: str
+    opened: datetime
+    closed: datetime
+    profit_abs: float  # net of fees and of any slippage applied
+    stake: float
+    fees: float
+    risk_usdt: float | None  # amount × (entry − stop) at entry: 1 R
+    exit_reason: str
+    slippage: float = 0.0
+
+    @property
+    def r_multiple(self) -> float | None:
+        if self.risk_usdt is None or self.risk_usdt <= 0:
+            return None
+        return self.profit_abs / self.risk_usdt
+
+
+def apply_slippage(trades: Iterable[TradeResult], per_side: float) -> list[TradeResult]:
+    """Freqtrade fills at the candle price; charge ``per_side`` of the stake on entry and
+    again on exit."""
+    out = []
+    for t in trades:
+        cost = 2 * per_side * t.stake
+        out.append(
+            dataclasses.replace(t, profit_abs=t.profit_abs - cost, slippage=t.slippage + cost)
+        )
+    return out
+
+
+def _max_drawdown(profits: Sequence[float], start_equity: float) -> float:
+    equity = start_equity + np.cumsum(np.asarray(profits, dtype=float))
+    peaks = np.maximum.accumulate(np.concatenate([[start_equity], equity]))[1:]
+    return float(np.max((peaks - equity) / peaks)) if len(equity) else 0.0
+
+
+def _ratio(mean: float, spread: float) -> float | None:
+    return None if spread <= 0 or not math.isfinite(spread) else mean / spread * math.sqrt(365)
+
+
+def _daily_returns(
+    trades: Sequence[TradeResult], start_equity: float, start: datetime, end: datetime
+) -> pd.Series:
+    # midnight-aligned: trades are bucketed by UTC day, and data may start mid-day
+    first = pd.Timestamp(start).floor("1D")
+    last = pd.Timestamp(end).ceil("1D")
+    days = pd.date_range(first, last, freq="1D", inclusive="left")
+    pnl = pd.Series(0.0, index=days)
+    for t in trades:
+        day = pd.Timestamp(t.closed).floor("1D")
+        if day in pnl.index:
+            pnl[day] += t.profit_abs
+    equity = start_equity + pnl.cumsum()
+    previous = equity.shift(1).fillna(start_equity)
+    return pnl / previous
+
+
+def compute_metrics(
+    trades: Sequence[TradeResult],
+    start_equity: float,
+    start: datetime,
+    end: datetime,
+    btc: tuple[float, float] | None,
+    rejected: Counter[str],
+    seed: int = 0,
+) -> dict[str, Any]:
+    ordered = sorted(trades, key=lambda t: (t.closed, t.opened))
+    profits = [t.profit_abs for t in ordered]
+    wins = [p for p in profits if p > 0]
+    losses = [p for p in profits if p <= 0]
+    gross_win, gross_loss = sum(wins), -sum(losses)
+    net = sum(profits)
+    rs = [t.r_multiple for t in ordered if t.r_multiple is not None]
+    hours = max((end - start).total_seconds() / 3600, 1.0)
+    months = max(hours / (24 * 30.44), 1e-9)
+    daily = _daily_returns(ordered, start_equity, start, end)
+    downside = daily[daily < 0]
+    month_index = pd.period_range(start, end - timedelta(seconds=1), freq="M")
+    by_month = {m: 0.0 for m in month_index}
+    for t in ordered:
+        m = pd.Period(t.closed.replace(tzinfo=None), freq="M")
+        if m in by_month:
+            by_month[m] += t.profit_abs
+    rng = np.random.default_rng(seed)
+    mc = (
+        [
+            _max_drawdown(rng.permutation(profits).tolist(), start_equity)
+            for _ in range(MONTE_CARLO_RUNS)
+        ]
+        if profits
+        else [0.0]
+    )
+    per_regime: dict[str, dict[str, Any]] = {}
+    for regime in sorted({t.regime for t in ordered}):
+        group = [t for t in ordered if t.regime == regime]
+        group_r = [t.r_multiple for t in group if t.r_multiple is not None]
+        per_regime[regime] = {
+            "trades": len(group),
+            "net": sum(t.profit_abs for t in group),
+            "expectancy_r": float(np.mean(group_r)) if group_r else None,
+        }
+    return {
+        "trades": len(ordered),
+        "net_return": net / start_equity,
+        "max_drawdown": _max_drawdown(profits, start_equity),
+        "profit_factor": gross_win / gross_loss if gross_loss > 0 else None,
+        "expectancy_r": float(np.mean(rs)) if rs else None,
+        "expectancy_usdt": net / len(ordered) if ordered else None,
+        "sharpe": _ratio(float(daily.mean()), float(daily.std(ddof=1))) if len(daily) > 1 else None,
+        "sortino": _ratio(float(daily.mean()), float(np.sqrt((downside**2).mean())))
+        if len(downside)
+        else None,
+        "win_loss": {
+            "wins": len(wins),
+            "losses": len(losses),
+            "avg_win": float(np.mean(wins)) if wins else None,
+            "avg_loss": float(np.mean(losses)) if losses else None,
+            "largest_win": max(wins) if wins else None,
+            "largest_loss": min(losses) if losses else None,
+        },
+        "avg_duration_hours": float(
+            np.mean([(t.closed - t.opened).total_seconds() / 3600 for t in ordered])
+        )
+        if ordered
+        else None,
+        "trades_per_month": len(ordered) / months,
+        "exposure": sum((t.closed - t.opened).total_seconds() / 3600 for t in ordered) / hours,
+        "turnover": sum(2 * t.stake for t in ordered) / start_equity,
+        "fees": sum(t.fees for t in ordered),
+        "slippage": sum(t.slippage for t in ordered),
+        "share_positive_months": (
+            sum(1 for v in by_month.values() if v > 0) / len(by_month) if by_month else None
+        ),
+        "per_regime": per_regime,
+        "rejected_by_check": dict(sorted(rejected.items())),
+        "monte_carlo_drawdown": {
+            "runs": MONTE_CARLO_RUNS,
+            "p50": float(np.percentile(mc, 50)),
+            "p95": float(np.percentile(mc, 95)),
+            "p99": float(np.percentile(mc, 99)),
+        },
+        "max_trade_share": max(wins) / net if wins and net > 0 else None,
+        "benchmarks": {
+            "cash": 0.0,
+            "buy_and_hold_btc": (btc[1] / btc[0] - 1) if btc else None,
+        },
+    }
+
+
+def windows(
+    trades: Sequence[TradeResult], start: datetime, end: datetime, months: int = 3
+) -> list[dict[str, Any]]:
+    """Consecutive calendar windows of ``months`` months. The baselines have no fitted
+    state, so each window is the out-of-sample test of rules fixed beforehand."""
+    out = []
+    lo = start
+    while lo < end:
+        hi = min((pd.Timestamp(lo) + pd.DateOffset(months=months)).to_pydatetime(), end)
+        group = [t for t in trades if lo <= t.closed < hi]
+        rs = [t.r_multiple for t in group if t.r_multiple is not None]
+        out.append(
+            {
+                "start": lo.isoformat(),
+                "end": hi.isoformat(),
+                "trades": len(group),
+                "net": sum(t.profit_abs for t in group),
+                "expectancy_r": float(np.mean(rs)) if rs else None,
+            }
+        )
+        lo = hi
+    return out
+
+
+def gate(
+    base: dict[str, Any], stressed: dict[str, Any], periods: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The promotion gate of BACKTESTING_AND_VALIDATION.md. Reported, never applied."""
+    positive = sum(1 for w in periods if (w["expectancy_r"] or 0) > 0)
+    pf, dd, share = stressed["profit_factor"], stressed["max_drawdown"], base["max_trade_share"]
+    rows = [
+        ("profit_factor_stressed", "> 1.2", pf, pf is not None and pf > 1.2),
+        ("max_drawdown", "< 5%", dd, dd < 0.05),
+        ("min_trades", ">= 50", base["trades"], base["trades"] >= 50),
+        ("positive_periods", ">= 2 windows with positive expectancy", positive, positive >= 2),
+        ("max_trade_share", "<= 25% of net profit", share, share is not None and share <= 0.25),
+    ]
+    return [
+        {"check": c, "threshold": t, "measured": m, "passed": bool(p), "status": PROVISIONAL}
+        for c, t, m, p in rows
+    ]
+
+
+def write_evidence(path: Path, trades: Sequence[TradeResult], basis: str) -> Evidence:
+    """Per strategy and regime expectancy in R, merged into ``path``: entries for the
+    strategies in ``trades`` are replaced, others kept."""
+    trades = [t for t in trades if t.regime in RegimeLabel.__members__]  # no lineage: skip
+    keys = {t.strategy_key for t in trades}
+    kept: list[EvidenceEntry] = []
+    if path.is_file():
+        kept = [
+            e
+            for e in Evidence.model_validate_json(path.read_text()).entries
+            if e.strategy_key not in keys
+        ]
+    fresh = []
+    for key, regime in sorted({(t.strategy_key, t.regime) for t in trades}):
+        rs = [
+            t.r_multiple
+            for t in trades
+            if t.strategy_key == key and t.regime == regime and t.r_multiple is not None
+        ]
+        if rs:
+            fresh.append(
+                EvidenceEntry(
+                    strategy_key=key,
+                    regime=regime,  # type: ignore[arg-type]
+                    expectancy_r=float(np.mean(rs)),
+                    trades=len(rs),
+                )
+            )
+    evidence = Evidence(
+        entries=tuple(kept + fresh), basis=basis, generated_at=datetime.now(UTC).isoformat()
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(evidence.model_dump_json(indent=2))
+    return evidence
+
+
+class HoldoutLog:
+    """Append-only record of holdout use (one line per run). The holdout is used once per
+    strategy version and config; any later run on it is labelled in-sample."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def _uses(self) -> list[dict[str, Any]]:
+        if not self._path.is_file():
+            return []
+        return [json.loads(line) for line in self._path.read_text().splitlines() if line]
+
+    def label(self, key: str, version: str, config_hash: str) -> str:
+        for u in self._uses():
+            if (u["strategy"], u["version"], u["config_hash"]) == (key, version, config_hash):
+                return f"in-sample (holdout used {u['at']})"
+        return "holdout (first use)"
+
+    def record(self, key: str, version: str, config_hash: str, at: datetime) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        line = {
+            "strategy": key,
+            "version": version,
+            "config_hash": config_hash,
+            "at": at.isoformat(),
+        }
+        with self._path.open("a") as fh:
+            fh.write(json.dumps(line) + "\n")
+
+
+def _fmt(value: Any) -> str:
+    if isinstance(value, float):
+        return f"{value:.4f}"
+    return "n/a" if value is None else str(value)
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    base, stressed = report["base"], report["stressed"]
+    lines = [
+        f"# Validation report: {report['strategy']} {report['version']}",
+        "",
+        f"> {DISCLAIMER}",
+        "",
+        f"Generated {report['generated_at']}. Costs: fee {BASE_FEE:.2%} and slippage "
+        f"{BASE_SLIPPAGE:.2%} per side; stress: fee ×{FEE_STRESS:g}, "
+        f"slippage ×{SLIPPAGE_STRESS:g}.",
+        "",
+        "## Promotion gate (provisional, owner to approve)",
+        "",
+        "| Check | Threshold | Measured | Passed | Status |",
+        "|---|---|---|---|---|",
+    ]
+    lines += [
+        f"| {g['check']} | {g['threshold']} | {_fmt(g['measured'])} | {g['passed']} | "
+        f"{g['status']} |"
+        for g in report["gate"]
+    ]
+    lines += [
+        "",
+        "## Metrics (base costs | stressed costs)",
+        "",
+        "| Metric | Base | Stressed |",
+        "|---|---|---|",
+    ]
+    for key in REQUIRED_METRICS:
+        if isinstance(base.get(key), dict):
+            continue
+        lines.append(f"| {key} | {_fmt(base.get(key))} | {_fmt(stressed.get(key))} |")
+    for key in (
+        "win_loss",
+        "per_regime",
+        "rejected_by_check",
+        "monte_carlo_drawdown",
+        "benchmarks",
+    ):
+        lines += [
+            "",
+            f"### {key}",
+            "",
+            "```json",
+            json.dumps(base[key], indent=2, default=str),
+            "```",
+        ]
+    lines += [
+        "",
+        "## Rolling windows",
+        "",
+        "| Start | End | Trades | Net USDT | Expectancy R |",
+        "|---|---|---|---|---|",
+    ]
+    lines += [
+        f"| {w['start'][:10]} | {w['end'][:10]} | {w['trades']} | {_fmt(w['net'])} | "
+        f"{_fmt(w['expectancy_r'])} |"
+        for w in report["windows"]
+    ]
+    lines += [
+        "",
+        "## Parameter sensitivity (±20%)",
+        "",
+        "| Parameter | Value | Trades | Net return | Profit factor |",
+        "|---|---|---|---|---|",
+    ]
+    lines += [
+        f"| {s['parameter']} | {_fmt(s['value'])} | {s['trades']} | {_fmt(s['net_return'])} | "
+        f"{_fmt(s['profit_factor'])} |"
+        for s in report["sensitivity"]
+    ]
+    holdout = report.get("holdout")
+    lines += ["", "## Holdout", ""]
+    if holdout is None:
+        lines.append("Not run (use `--holdout`; it is used once per strategy version).")
+    else:
+        lines += [
+            f"Label: **{holdout['label']}**",
+            "",
+            "```json",
+            json.dumps(holdout["metrics"], indent=2, default=str),
+            "```",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+# --- Freqtrade runs -----------------------------------------------------------------------
+
+
+def require_ledger(ledger: Any) -> Any:
+    """A research run without its ledger (pipeline failed to start) would report zero
+    trades as if that were a result: refuse instead."""
+    if ledger is None:
+        raise RuntimeError("the research pipeline did not start: no ledger, no report")
+    return ledger
+
+
+@dataclass(frozen=True)
+class RunOutput:
+    trades: list[TradeResult]
+    rejected: Counter[str]
+    ledger_url: str | None
+
+
+def run_backtest(
+    base_config: dict[str, Any],
+    strategy_key: str,
+    timerange: str,
+    *,
+    params: dict[str, float] | None = None,
+    fee: float = BASE_FEE,
+) -> RunOutput:
+    """One research backtest of ConductorStrategy restricted to ``strategy_key``."""
+    from freqtrade.enums import RunMode
+    from freqtrade.optimize.backtesting import Backtesting
+
+    from trading_system.domain.decisions import RiskDecision, TradeProposal
+    from trading_system.domain.enums import RiskOutcome
+
+    cfg = copy.deepcopy(base_config)
+    cfg.update(
+        {
+            "runmode": RunMode.BACKTEST,
+            "strategy": "ConductorStrategy",
+            "timerange": timerange,
+            "fee": fee,
+            "export": "none",
+            "backtest_cache": "none",
+            "trading_system_research": {"strategy": strategy_key, "params": params or {}},
+        }
+    )
+    from freqtrade.configuration import TimeRange
+
+    cfg["timerange"] = timerange
+    TimeRange.parse_timerange(timerange)  # fail early on a bad range
+    bt = Backtesting(cfg)
+    bt.start()
+    strat = bt.strategylist[0]
+    raw = bt.results["strategy"]["ConductorStrategy"]["trades"]
+    ledger = require_ledger(strat.ledger)
+    trades: list[TradeResult] = []
+    for t in raw:
+        opened = pd.Timestamp(t["open_date"]).to_pydatetime()
+        closed = pd.Timestamp(t["close_date"]).to_pydatetime()
+        regime, risk = "UNKNOWN", None
+        key = TradeProposal.key_for(
+            t["enter_tag"],
+            strat.registry[t["enter_tag"]].definition.version,
+            t["pair"],
+            strat.timeframe,
+            strat.risk_bridge.signal_candle(opened),
+        )
+        proposal = ledger.latest(TradeProposal, idempotency_key=key)
+        if proposal is not None:
+            decision = ledger.latest(RiskDecision, proposal_id=proposal.id)
+            if decision is not None:
+                regime = ledger.lineage(decision.id).regime.label.value
+            risk = float(t["amount"]) * float(proposal.entry_price - proposal.stop_price)
+        fees = float(t.get("fee_open", 0) or 0) * float(t["stake_amount"]) + float(
+            t.get("fee_close", 0) or 0
+        ) * float(t["amount"]) * float(t["close_rate"])
+        trades.append(
+            TradeResult(
+                pair=t["pair"],
+                strategy_key=t["enter_tag"],
+                regime=regime,
+                opened=opened,
+                closed=closed,
+                profit_abs=float(t["profit_abs"]),
+                stake=float(t["stake_amount"]),
+                fees=fees,
+                risk_usdt=risk,
+                exit_reason=str(t["exit_reason"]),
+            )
+        )
+    rejected: Counter[str] = Counter()
+    for d in ledger.recorded_since(RiskDecision, datetime(1970, 1, 1, tzinfo=UTC)):
+        if d.outcome is not RiskOutcome.APPROVED:
+            rejected.update(c.code for c in d.checks if not c.passed)
+    return RunOutput(trades=trades, rejected=rejected, ledger_url=strat.ledger_url)
+
+
+def _range(lo: datetime, hi: datetime) -> str:
+    return f"{lo:%Y%m%d}-{hi:%Y%m%d}"
+
+
+def _btc(datadir: Path, lo: datetime, hi: datetime) -> tuple[float, float] | None:
+    path = datadir / "BTC_USDT-1h.feather"
+    if not path.is_file():
+        return None
+    df = pd.read_feather(path)
+    window = df[(df["date"] >= pd.Timestamp(lo)) & (df["date"] < pd.Timestamp(hi))]
+    if window.empty:
+        return None
+    return float(window["close"].iloc[0]), float(window["close"].iloc[-1])
+
+
+def _first_date(datadir: Path, pairs: Iterable[str]) -> datetime:
+    starts = []
+    for pair in pairs:
+        path = datadir / f"{pair.replace('/', '_')}-1h.feather"
+        if path.is_file():
+            starts.append(pd.read_feather(path, columns=["date"])["date"].min())
+    if not starts:
+        raise FileNotFoundError(f"no 1h feather data in {datadir}")
+    first: datetime = pd.Timestamp(max(starts)).to_pydatetime()
+    return first
+
+
+def run_validation(
+    base_config: dict[str, Any],
+    strategy_key: str,
+    end: datetime,
+    *,
+    holdout: bool,
+    out_dir: Path,
+    registry: dict[str, Any],
+    holdout_span: timedelta = HOLDOUT,
+    window_months: int = 3,
+    start_equity: float = 100.0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    at = now or datetime.now(UTC)
+    item = registry[strategy_key]
+    version = item.definition.version
+    config_hash = item.config_version.config_hash
+    datadir = Path(base_config["datadir"])
+    start = _first_date(datadir, base_config["exchange"]["pair_whitelist"])
+    split = end - holdout_span
+    if split <= start:
+        raise ValueError("not enough history before the holdout")
+
+    def metrics_for(run: RunOutput, lo: datetime, hi: datetime, slip: float) -> dict[str, Any]:
+        trades = apply_slippage(run.trades, slip)
+        return compute_metrics(trades, start_equity, lo, hi, _btc(datadir, lo, hi), run.rejected)
+
+    insample = _range(start, split)
+    base_run = run_backtest(base_config, strategy_key, insample)
+    stress_run = run_backtest(base_config, strategy_key, insample, fee=BASE_FEE * FEE_STRESS)
+    base = metrics_for(base_run, start, split, BASE_SLIPPAGE)
+    stressed = metrics_for(stress_run, start, split, BASE_SLIPPAGE * SLIPPAGE_STRESS)
+    periods = windows(apply_slippage(base_run.trades, BASE_SLIPPAGE), start, split, window_months)
+    sensitivity = []
+    for name, value in sorted(item.params.items()):
+        for factor in (1 - SENSITIVITY, 1 + SENSITIVITY):
+            run = run_backtest(base_config, strategy_key, insample, params={name: value * factor})
+            m = metrics_for(run, start, split, BASE_SLIPPAGE)
+            sensitivity.append(
+                {
+                    "parameter": name,
+                    "value": value * factor,
+                    "trades": m["trades"],
+                    "net_return": m["net_return"],
+                    "profit_factor": m["profit_factor"],
+                }
+            )
+    report: dict[str, Any] = {
+        "strategy": strategy_key,
+        "version": version,
+        "config_hash": config_hash,
+        "generated_at": at.isoformat(),
+        "disclaimer": DISCLAIMER,
+        "in_sample": insample,
+        "base": base,
+        "stressed": stressed,
+        "windows": periods,
+        "sensitivity": sensitivity,
+        "gate": gate(base, stressed, periods),
+        "holdout": None,
+    }
+    evidence_trades = apply_slippage(base_run.trades, BASE_SLIPPAGE)
+    basis = "in-sample"
+    if holdout:
+        log = HoldoutLog(out_dir / "holdout-log.jsonl")
+        label = log.label(strategy_key, version, config_hash)
+        log.record(strategy_key, version, config_hash, at)
+        hold_run = run_backtest(base_config, strategy_key, _range(split, end))
+        report["holdout"] = {
+            "label": label,
+            "range": _range(split, end),
+            "metrics": metrics_for(hold_run, split, end, BASE_SLIPPAGE),
+        }
+        if label == "holdout (first use)":
+            evidence_trades = apply_slippage(hold_run.trades, BASE_SLIPPAGE)
+            basis = "holdout"
+    write_evidence(out_dir / "evidence.json", evidence_trades, basis)
+    stem = f"{strategy_key}-{version}-{at:%Y%m%d}"  # not with_suffix: the version has dots
+    json_path, md_path = out_dir / f"{stem}.json", out_dir / f"{stem}.md"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(report, indent=2, default=str))
+    md_path.write_text(render_markdown(report))
+    report["paths"] = [str(json_path), str(md_path)]
+    return report
+
+
+# --- command line ---------------------------------------------------------------------------
+
+
+def _config_dir() -> Path:
+    from trading_system.integrations.freqtrade.launch import _config_dir as launch_config_dir
+
+    return launch_config_dir()  # /freqtrade/config in the image, <repo>/config in a checkout
+
+
+def base_config(datadir: Path, user_data_dir: Path, config_file: Path) -> dict[str, Any]:
+    """Freqtrade's merged config for a research backtest: the guarded dry-run config, the
+    API server off, local data. Exchange markets are public (no keys)."""
+    from freqtrade.configuration import Configuration
+
+    cfg: dict[str, Any] = Configuration.from_files([str(config_file)])
+    cfg["api_server"] = {**cfg.get("api_server", {}), "enabled": False}
+    cfg.update(
+        {
+            "datadir": datadir,
+            "user_data_dir": user_data_dir,
+            "strategy_path": str(_config_dir().parent / "user_data" / "strategies"),
+            "dataformat_ohlcv": "feather",
+        }
+    )
+    return cfg
+
+
+def main(args: Any) -> int:
+    from trading_system.strategies.registry import load_registry
+
+    registry = load_registry(_config_dir() / "strategies")
+    if args.strategy not in registry:
+        print(json.dumps({"error": f"unknown strategy {args.strategy!r}"}))
+        return 1
+    end = datetime.strptime(args.end, "%Y%m%d").replace(tzinfo=UTC)
+    cfg = base_config(Path(args.datadir), Path(args.user_data_dir), Path(args.config))
+    report = run_validation(
+        cfg, args.strategy, end, holdout=args.holdout, out_dir=Path(args.out), registry=registry
+    )
+    print(
+        json.dumps(
+            {
+                "paths": report["paths"],
+                "holdout": (report["holdout"] or {}).get("label"),
+                "gate_passed": all(g["passed"] for g in report["gate"]),
+            }
+        )
+    )
+    return 0
