@@ -24,4 +24,7 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 | D-19 | Freqtrade env overrides (`FREQTRADE__DRY_RUN`, `FREQTRADE__EXCHANGE__KEY`…) | Phase 2 startup guard must check Freqtrade's merged config, not only our env flags | Implemented in Phase 2 (guard runs on Freqtrade's merged config in a launcher before `freqtrade trade` starts, and again in the strategy constructor) |
 | D-20 | Missing safety flags | Default to the safe value; present flags must be exactly false-like (Claude Code call after owner review; owner may require explicit flags instead) | Decided by Claude Code; owner may override |
 | D-21 | Runtime Python | 3.14 (from Freqtrade 2026.11 image); CI tests 3.12–3.14 | Recommended |
+| D-22 | Ledger mutability | Append-only, enforced by database triggers; state changes are new rows (Phase 3, Claude Code call). Limit (verified fact): a role that owns the tables can drop or disable the triggers, so the guarantee holds against application code, not against a database owner | Implemented |
+| D-24 | Database roles for the ledger | Recommendation: a migration/owner role and a separate application role with only INSERT and SELECT on ledger tables, so the running system cannot disable triggers. Needed before Phase 7 continuous operation | Open |
+| D-23 | Decimal storage | `NUMERIC(38,18)` on PostgreSQL, exact text on SQLite (SQLite NUMERIC is a float) | Implemented; revisit if SQLite becomes the runtime DB (D-02) |
 | D-17 | Freqtrade upgrade policy | Exact pin; deliberate upgrades behind contract tests | Recommended |

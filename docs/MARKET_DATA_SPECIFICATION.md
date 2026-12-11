@@ -28,7 +28,7 @@ Only `OK` allows entries. All timestamps are UTC, candle open time, and only clo
 
 ## Storage
 
-Freqtrade's feather files hold raw OHLCV. The ledger stores observations and data-quality events, not duplicate candles, and references candles by `(pair, timeframe, open_time)`.
+Freqtrade's feather files hold raw OHLCV. The ledger stores observations and data-quality events, not duplicate candles, and references candles by `(pair, timeframe, open_time)`. Implemented in Phase 3 as `MarketObservation` (pair, timeframe, candle open time, quality status, detail, optional last price, spread and 24h quote volume).
 
 ## Connectivity note
 

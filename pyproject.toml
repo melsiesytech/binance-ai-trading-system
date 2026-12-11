@@ -65,4 +65,7 @@ strict = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers"
-markers = ["contract: tests that run against the pinned Freqtrade release (need the freqtrade dependency group)"]
+markers = [
+    "contract: tests that run against the pinned Freqtrade release (need the freqtrade dependency group)",
+    "postgres: ledger tests against PostgreSQL (need TEST_DATABASE_URL)",
+]

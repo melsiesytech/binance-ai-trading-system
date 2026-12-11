@@ -2,8 +2,8 @@
 never from alembic.ini, so credentials stay out of the repository."""
 
 from alembic import context
-from sqlalchemy import create_engine
 
+from trading_system.persistence.db import make_engine
 from trading_system.persistence.models import Base
 
 config = context.config
@@ -19,7 +19,7 @@ def _url() -> str:
 
 
 def run_migrations_online() -> None:
-    engine = create_engine(_url())
+    engine = make_engine(_url())
     with engine.connect() as connection:
         context.configure(connection=connection, target_metadata=Base.metadata)
         with context.begin_transaction():

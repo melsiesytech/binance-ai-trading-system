@@ -12,7 +12,7 @@ The deterministic risk engine is the final authority over every entry. AI models
 - **Ordering:** all checks run; the decision lists every failed check with its code, measured value and limit.
 - **Fail closed:** any exception, timeout, missing input or config validation failure produces `REJECTED` with reason `RISK_ENGINE_FAULT`. The Freqtrade adapter also catches errors around the call ([ADR-0001](ARCHITECTURE_DECISION_RECORDS/ADR-0001-freqtrade-integration-model.md)), because Freqtrade's own wrapper fails open.
 - **Two-step use:** `custom_stake_amount` asks for a size; `confirm_trade_entry` re-evaluates the **final** amount × rate, since Freqtrade may round or bump the stake.
-- **Audit:** every decision is written to the ledger with inputs, config hash and engine version before the adapter returns.
+- **Audit:** every decision is written to the ledger with inputs, config hash and engine version before the adapter returns. The record (`RiskDecision`, Phase 3) holds the proposal ID, the `ConfigVersion` ID (with the risk-config hash), engine version, outcome, every check with code, pass/fail, measured value and limit, and `approved_notional`. The record itself refuses an `APPROVED` outcome with any failed check or without a notional, and any other outcome without a failed check.
 
 ## Configured limits
 

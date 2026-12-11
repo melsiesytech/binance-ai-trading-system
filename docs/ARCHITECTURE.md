@@ -19,7 +19,7 @@ An independently running, modular Binance **Spot** system. Freqtrade is the trad
 
 ## Process view
 
-Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry-run config, the config guard (run by a launcher before Freqtrade starts and in the strategy constructor) and an empty `ConductorStrategy` (entries always refused) exist. Intelligence modules, risk engine and ledger do not exist yet.
+Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry-run config, the config guard (run by a launcher before Freqtrade starts and in the strategy constructor) and an empty `ConductorStrategy` (entries always refused) exist. As of Phase 3 the domain records and the append-only ledger exist (`trading_system.domain`, `trading_system.persistence.ledger`). Intelligence modules and the risk engine do not exist yet.
 
 ```
 ┌──────────────────────── one container / process ────────────────────────┐
@@ -65,6 +65,17 @@ No model, strategy or LLM may call an exchange order endpoint. A risk rejection 
 TradingPair, Candle, MarketObservation, DataQualityStatus, FeatureSnapshot, RegimeClassification, StrategyDefinition, StrategyEvaluation, Opportunity, TradeProposal, RiskDecision, PortfolioSnapshot, Position, Order, Fill, PerformanceRecord, ModelVersion, ConfigVersion, SystemEvent.
 
 Every record has a UUID, a UTC timestamp, and the IDs of the records it was derived from. `ConfigVersion` stores a hash of risk and strategy config so any decision can be replayed.
+
+**Implemented in Phase 3 (verified fact, tested on SQLite and PostgreSQL 17):**
+- Records are frozen pydantic models in `trading_system.domain` (no database or Freqtrade imports). Money, prices and ratios are `Decimal` from strings only; datetimes must be timezone-aware and are stored as UTC.
+- The ledger is append-only: database triggers refuse `UPDATE` and `DELETE` on every ledger table (and `TRUNCATE` on PostgreSQL). A change of state (order status, strategy status, position) is a new row; the newest row is the current state (`Ledger.latest`).
+- Foreign keys link each record to its parents; SQLite connections made by `make_engine` turn on foreign keys and recursive triggers (so `REPLACE` cannot bypass the append-only rule).
+- Limit: the database owner can drop or disable triggers; separate owner and application roles are open decision D-24.
+- `Ledger.record` re-validates every record before inserting it, and checks that a proposal's idempotency key matches its strategy, pair, timeframe and candle (UTC). A new order or strategy state must be strictly later than the current one, so `Ledger.latest` is unambiguous. Decimals are limited to 20 integer digits and 18 decimal places on both databases.
+- `Ledger.record` stores a trade proposal once per idempotency key (strategy, version, pair, timeframe, candle, side); a retry returns the stored proposal. A feature snapshot must be dated at its candle's close (no look-ahead).
+- `Ledger.lineage(decision_id)` returns decision → proposal → opportunity → evaluation → strategy, regime → model version, features → market observation, and config version, or raises `LineageBroken`.
+- `Candle` and `TradingPair` are value objects, not ledger rows: candles stay in Freqtrade's files.
+- `Order`, `Fill` and `Position` mirror Freqtrade's trade DB (the source of truth) and keep its IDs.
 
 ## Proposed repository layout
 

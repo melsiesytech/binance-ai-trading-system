@@ -3,6 +3,7 @@ the Python version the runtime image actually uses."""
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,3 +62,19 @@ def test_smoke_script_checks_strategy_and_dry_run() -> None:
     text = (ROOT / "scripts" / "docker_smoke.sh").read_text()
     assert "list-strategies" in text
     assert '"dry_run": true' in text
+
+
+def test_postgres_job_runs_ledger_tests_on_postgres() -> None:
+    job = _ci()["jobs"]["postgres"]
+    text = yaml.safe_dump(job)
+    assert job["services"]["postgres"]["image"] == "postgres:17"
+    assert "TEST_DATABASE_URL" in text
+    assert "-m postgres" in text
+    assert "skipped" in text  # fails if the PostgreSQL tests were skipped
+
+
+@pytest.mark.parametrize("name", ["contract", "postgres"])
+def test_piped_pytest_failures_are_not_masked(name: str) -> None:
+    # GitHub's default `bash -e` has no pipefail, so `pytest | tee` would hide failures.
+    text = yaml.safe_dump(_ci()["jobs"][name])
+    assert "set -o pipefail" in text

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-11 — Phase 3 core domain and ledger (uncommitted, branch feat/phase-3-domain-ledger)
+- `trading_system.domain`: frozen, validated records for the core models; strategy and order lifecycle rules.
+- Append-only ledger schema (migration 0002) with database triggers; `Ledger` API with idempotent proposals, no-look-ahead check and decision lineage.
+- CI: PostgreSQL 17 job; `pipefail` for piped pytest steps (the contract job could previously hide a failing test).
+- No change to risk limits, pairs, strategies or owner decisions.
+
 ## 2026-12-11 — Phase 2 Freqtrade dry-run foundation (uncommitted, branch feat/phase-2-freqtrade)
 - Freqtrade dry-run config and reviewed pair allowlist (D-15 proposal); `freqtrade` dependency group pinned to 2026.11.
 - Guard on Freqtrade's merged config (D-19 implemented); `ConductorStrategy` (no entries, fail-closed); contract tests on the real backtester with offline fixtures.
