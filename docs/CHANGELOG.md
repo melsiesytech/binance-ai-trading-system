@@ -1,7 +1,7 @@
 # Changelog
 
 ## 2026-12-11 — Runbook: extending existing market data
-- Runbook §2: `download-data` now runs with `--prepend` (older history) and then without it (newest candles). Verified fact: on Freqtrade 2026.11 the previous single command could not extend existing files backwards. Added `list-data --show-timerange` and `--no-deps` to the data commands. Documentation only.
+- Runbook §2: `download-data` now runs with `--prepend` (older history) and then without it (newest candles). Verified fact: on Freqtrade 2026.11 the previous single command could not extend existing files backwards. Added `list-data --show-timerange` and `--no-deps` to the data commands. Runbook §3: `--end` is the day after the last full day (example `20261211`), rebuild the image after a pull, `--no-deps`. Documentation only.
 
 ## 2026-12-11 — Phase 7 setup fix: app role password (uncommitted, awaiting owner approval)
 - Root cause: Phase 7 added the required variable `POSTGRES_APP_PASSWORD` (D-24), but an existing `.env` (created from the Phase 2 `.env.example`) has no way to gain it except a manual runbook step, and the bot's `DATABASE_URL` had to repeat the same password by hand. Without it `docker compose config` fails; with a stale `DATABASE_URL` the containers could have used a SQLite file instead of the ledger.
