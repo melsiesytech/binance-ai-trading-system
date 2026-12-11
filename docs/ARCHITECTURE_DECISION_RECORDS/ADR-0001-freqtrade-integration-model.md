@@ -1,6 +1,6 @@
 # ADR-0001 — Freqtrade integration model
 
-- **Status:** Accepted by owner on 2026-12-11 (thread message: "proceed with A").
+- **Status:** Accepted by owner on 2026-12-11 (thread message: "proceed with A"). Revised 2026-12-11 after owner review: exception handling narrowed from `BaseException` to `Exception`; safeguards marked as not yet implemented. The decision itself is unchanged.
 - **Deciders:** Owner (approval), Claude Code (analysis and recommendation).
 - **Context documents:** [Freqtrade integration assessment](../FREQTRADE_INTEGRATION_ASSESSMENT.md), [Architecture](../ARCHITECTURE.md).
 
@@ -48,9 +48,11 @@ Freqtrade's `strategy_safe_wrapper` **fails open** for the two hooks we depend o
 - If `custom_stake_amount` raises, Freqtrade falls back to the **proposed stake**.
 - `Wallets` silently **raises** a stake up to the exchange minimum when it is within 30% of it.
 
-Therefore the adapter must:
+Therefore the adapter must (**requirements for Phase 2/4 — not implemented yet**; see backlog items 6, 7 and 11):
 
-1. Wrap every call into our package in `try/except BaseException` and return `False` (entry) / `0` (stake) on any error. This is fail-closed behaviour and must be covered by tests that inject exceptions.
+1. Wrap every call into our package in `try/except Exception` and return `False` (entry) / `0` (stake) on any error, logging the exception. This is fail-closed behaviour and must be covered by tests that inject exceptions.
+   - Do **not** catch `BaseException`. `KeyboardInterrupt`, `SystemExit`, `GeneratorExit` and `asyncio.CancelledError` must propagate so that Freqtrade can shut down cleanly. This keeps the fail-closed guarantee: Freqtrade's own `strategy_safe_wrapper` also catches only `Exception`, so a propagating shutdown signal never reaches its `default_retval=True` path and the entry call never returns `True`; the bot stops instead of trading. A contract test must prove both halves: an injected `RuntimeError` produces no entry, and an injected `KeyboardInterrupt` propagates.
+   - Errors that indicate the process itself is unusable (`MemoryError`, `RecursionError`) are subclasses of `Exception` and are therefore also treated as "no entry".
 2. Re-validate the final `amount × rate` inside `confirm_trade_entry`, so a stake bumped up by Freqtrade is checked against risk limits again.
 3. Keep `force_entry_enable` false and the REST API bound to localhost, so no path creates an entry without passing `confirm_trade_entry`.
 

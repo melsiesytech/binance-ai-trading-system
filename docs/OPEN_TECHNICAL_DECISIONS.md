@@ -22,4 +22,6 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 | D-16 | Promotion gate thresholds | See backtesting doc | Open; owner to approve |
 | D-18 | Fundamental analysis | **Owner decision 2026-12-11: must be included.** Design: block-only flags first, scored input only after walk-forward validation. Open: which data sources (free vs paid) | Decided (scope); sources open |
 | D-19 | Freqtrade env overrides (`FREQTRADE__DRY_RUN`, `FREQTRADE__EXCHANGE__KEY`…) | Phase 2 startup guard must check Freqtrade's merged config, not only our env flags | Open; Phase 2 backlog item 6 |
+| D-20 | Missing safety flags | Default to the safe value; present flags must be exactly false-like (Claude Code call after owner review; owner may require explicit flags instead) | Decided by Claude Code; owner may override |
+| D-21 | Runtime Python | 3.14 (from Freqtrade 2026.11 image); CI tests 3.12–3.14 | Recommended |
 | D-17 | Freqtrade upgrade policy | Exact pin; deliberate upgrades behind contract tests | Recommended |

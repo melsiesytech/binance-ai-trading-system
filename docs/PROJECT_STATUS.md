@@ -21,10 +21,20 @@
 ## Current constraints
 Development, backtesting and dry-run only. No API keys, no live orders, Spot only.
 
-## Phase 1 (verified 2026-12-11)
-- 115 automated tests pass on Python 3.12 and 3.13; ruff and mypy clean; `pip-audit`: no known vulnerabilities.
-- Safety flags enforced at startup; provisional risk config validated and hashed; secret-redacting JSON logs; SQLite/PostgreSQL engine with Alembic baseline; `python -m trading_system health`.
-- `docker compose config` validated. **Not verified:** building the Docker image (no Docker daemon in the development sandbox) and the CI run on GitHub.
+## Phase 1 implementation status (verified 2026-12-11, after owner review findings)
+
+**Implemented and tested**
+- 119 automated tests pass on Python 3.12, 3.13 and 3.14; ruff and mypy clean; `pip-audit`: no known vulnerabilities.
+- Paper-only safety flags (missing → safe default; present → must be exactly false-like; conflicts refused), validated provisional risk config, secret-redacting JSON logs, SQLite/PostgreSQL engine with Alembic baseline, `python -m trading_system health`.
+- Docker image built from the repository Dockerfile and smoke-tested (`scripts/docker_smoke.sh`) on **linux/amd64** and **linux/arm64** (QEMU emulation): Python 3.14.10, Freqtrade 2026.11 intact, `pip check` clean, Freqtrade's dependency versions unchanged (only our 6 packages added), health check healthy after migration, unsafe flag refused.
+
+**Not implemented (required later)**
+- Freqtrade configuration, dry-run and credential checks, `FREQTRADE__*` override checks (Phase 2, D-19).
+- `ConductorStrategy` and its fail-closed wrappers; risk engine (Phase 2 and 4).
+
+**Verification limits**
+- Local Docker builds ran in the development sandbox with a temporary build file that only adds the sandbox's TLS proxy certificate; the repository Dockerfile itself is built unmodified by the new CI job, which has not run yet (changes uncommitted).
+- arm64 was tested under QEMU emulation, not on real ARM hardware.
 
 ## Next milestone
 Owner reviews Phase 1; then Phase 2 (Freqtrade dry-run foundation).

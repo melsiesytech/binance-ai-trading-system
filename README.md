@@ -47,7 +47,7 @@ uv run python -m trading_system health
 
 With Docker (Postgres + app, everything bound to 127.0.0.1): set `POSTGRES_PASSWORD` and the Postgres `DATABASE_URL` in `.env`, then `docker compose up --build`.
 
-The app refuses to start if any safety flag below is not explicitly false, or `TRADING_MODE` is not `paper`.
+**Safety flags (implemented, tested):** a flag that is missing defaults to its safe value (`paper` / `false`). A flag that is present must be exactly `false`, `False`, `FALSE` or `0` (and `TRADING_MODE` exactly `paper`); any other value, including `true`, `no`, an empty value, stray spaces, or two spellings of the same flag that disagree, makes the app refuse to start. This applies to the process environment and to `.env`, with the process environment taking precedence.
 
 ## Non-negotiable safety defaults
 ```env
@@ -59,4 +59,4 @@ ALLOW_MARGIN=false
 ALLOW_FUTURES=false
 ```
 
-These defaults must be enforced in code and tests, not merely documented.
+These defaults are enforced in code (`src/trading_system/config/safety.py`) and covered by tests. Freqtrade's own configuration is **not yet** checked; see the implementation status in [Project status](docs/PROJECT_STATUS.md).

@@ -4,7 +4,7 @@
 
 | Area | Choice | Why |
 |---|---|---|
-| Language | Python **3.12** (3.13 tested in CI) | Freqtrade 2026.11 requires ≥ 3.12. |
+| Language | Runtime: Python **3.14** (the version inside `freqtradeorg/freqtrade:2026.11`, verified 3.14.10 on amd64 and arm64). Supported and tested in CI: 3.12, 3.13, 3.14. Local dev default: `.python-version` = 3.14. | Freqtrade 2026.11 requires ≥ 3.12; the image decides the runtime. |
 | Trading framework | Freqtrade **2026.11**, exact pin | [ADR-0001](ARCHITECTURE_DECISION_RECORDS/ADR-0001-freqtrade-integration-model.md). |
 | Runtime packaging | Docker, based on `freqtradeorg/freqtrade:2026.11` | Ships TA-Lib and matching deps; reproducible. |
 | Dependency management | `uv` with lockfile for our package | Fast, reproducible; works with pyproject. |
@@ -17,5 +17,5 @@
 | Tests | pytest, hypothesis (risk maths), pytest-cov | |
 | Lint/format/types | ruff, mypy (strict on `risk/`, `core/`, `portfolio/`) | |
 | Logging | structlog JSON, secret redaction filter | |
-| CI | GitHub Actions: ruff, mypy, pytest, contract tests, `pip-audit` | |
+| CI | GitHub Actions: ruff, mypy, pytest on 3.12/3.13/3.14, `pip-audit`; Docker build + smoke test on linux/amd64 and linux/arm64 (QEMU) | |
 | Not now | Redis, message queues, microservices, Kubernetes | No demonstrated need. |

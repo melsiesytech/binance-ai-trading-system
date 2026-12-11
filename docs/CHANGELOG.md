@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-11 — Phase 1 review findings (uncommitted, branch feat/phase-1-foundation)
+- CI: Docker image build + smoke test on linux/amd64 and linux/arm64; Python matrix 3.12/3.13/3.14 (3.14 = runtime in the Freqtrade image). Added `.python-version`, `scripts/docker_smoke.sh`, `tests/security/test_ci.py`.
+- README: safety-flag behaviour described as implemented (missing → safe default, D-20).
+- ADR-0001 revised: adapter catches `Exception`, not `BaseException`; shutdown signals propagate. Safeguards marked as not yet implemented.
+- Security spec, architecture and project status now separate implemented controls from future requirements.
+- No change to owner decisions, risk limits, scope or objectives.
+
 ## 2026-12-11 — Phase 1 engineering foundation (branch feat/phase-1-foundation)
 - Python package `trading_system` (uv, src layout, ruff, mypy, pytest).
 - Paper-only safety settings enforced at startup (strict parsing; ambiguous values refused).

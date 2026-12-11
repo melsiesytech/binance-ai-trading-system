@@ -19,6 +19,8 @@ An independently running, modular Binance **Spot** system. Freqtrade is the trad
 
 ## Process view
 
+Target design. As of Phase 1 only the `trading_system` foundation (config, safety flags, risk config, logging, database, health check) exists; Freqtrade is not yet configured and `ConductorStrategy` does not exist.
+
 ```
 ┌──────────────────────── one container / process ────────────────────────┐
 │ Freqtrade 2026.11 (dry_run=true, spot, max_open_trades=1, no API keys)  │
