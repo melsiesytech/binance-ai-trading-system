@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-11 — Phase 1 engineering foundation (branch feat/phase-1-foundation)
+- Python package `trading_system` (uv, src layout, ruff, mypy, pytest).
+- Paper-only safety settings enforced at startup (strict parsing; ambiguous values refused).
+- Provisional risk config in `config/risk/provisional.yaml`, validated (bounds, ordering, no floats, no unknown keys), frozen and hashed. Values unchanged from the risk specification.
+- Structured JSON logging with secret redaction (keys, URLs, key=value text, tracebacks).
+- SQLAlchemy engine, Alembic baseline (`system_events`), health check CLI.
+- Dockerfile on `freqtradeorg/freqtrade:2026.11` (Freqtrade deps frozen as constraints); compose with Postgres bound to 127.0.0.1.
+- GitHub Actions CI on Python 3.12 and 3.13.
+- `.env.example` moved to the repo root; `.gitignore` keeps `data/.gitkeep` and `logs/.gitkeep`.
+- Migrations live in `src/trading_system/persistence/migrations` so they ship with the package.
+
 ## 2026-12-11 — Phase 0 audit and architecture (uncommitted)
 - Added ADR-0001 (Freqtrade integration model A, accepted by owner).
 - Added Freqtrade integration assessment, technology stack, AI intelligence, strategy engine, market data, portfolio management, backtesting and validation specs, repository audit report, CLAUDE.md.

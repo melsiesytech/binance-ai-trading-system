@@ -33,6 +33,22 @@ A private, modular AI-assisted **Binance Spot** trading system for the owner's o
 - [Changelog](docs/CHANGELOG.md)
 - [First Claude Code task](docs/CLAUDE_CODE_FIRST_TASK.md)
 
+## Setup (development)
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
+
+```bash
+uv sync                      # install locked dependencies
+cp .env.example .env         # local settings; never commit .env
+uv run pytest                # tests
+uv run ruff check . && uv run mypy
+uv run alembic upgrade head  # create/upgrade the database from DATABASE_URL
+uv run python -m trading_system health
+```
+
+With Docker (Postgres + app, everything bound to 127.0.0.1): set `POSTGRES_PASSWORD` and the Postgres `DATABASE_URL` in `.env`, then `docker compose up --build`.
+
+The app refuses to start if any safety flag below is not explicitly false, or `TRADING_MODE` is not `paper`.
+
 ## Non-negotiable safety defaults
 ```env
 TRADING_MODE=paper

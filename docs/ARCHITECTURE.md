@@ -76,7 +76,7 @@ src/trading_system/
   integrations/freqtrade/   (adapter helpers; the only package allowed to import freqtrade)
 user_data/strategies/ConductorStrategy.py   (thin; imports trading_system)
 tests/{unit,integration,backtesting,security,contract}/
-migrations/ (Alembic)   scripts/   deployment/   docs/
+scripts/   (Alembic migrations: src/trading_system/persistence/migrations/)   deployment/   docs/
 ```
 
 Change from the original proposal: `execution/` is dropped (Freqtrade is the executor); a `tests/contract/` suite pins Freqtrade callback behaviour; `user_data/` follows Freqtrade conventions.

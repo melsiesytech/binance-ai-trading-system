@@ -16,7 +16,9 @@ def test_upgrade_creates_system_events(tmp_path: Path) -> None:
     url = _url(tmp_path)
     run_migrations(url)
     run_migrations(url)  # second run is a no-op
-    cols = {c["name"] for c in inspect(make_engine(url)).get_columns("system_events")}
+    engine = make_engine(url)
+    cols = {c["name"] for c in inspect(engine).get_columns("system_events")}
+    engine.dispose()
     assert cols == {"id", "occurred_at", "kind", "payload"}
 
 
@@ -24,9 +26,17 @@ def test_downgrade_base_then_upgrade(tmp_path: Path) -> None:
     url = _url(tmp_path)
     run_migrations(url)
     downgrade_base(url)
-    assert "system_events" not in inspect(make_engine(url)).get_table_names()
+    assert "system_events" not in _tables(url)
     run_migrations(url)
-    assert "system_events" in inspect(make_engine(url)).get_table_names()
+    assert "system_events" in _tables(url)
+
+
+def _tables(url: str) -> list[str]:
+    engine = make_engine(url)
+    try:
+        return inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
 
 
 def _health(url: str) -> subprocess.CompletedProcess[str]:

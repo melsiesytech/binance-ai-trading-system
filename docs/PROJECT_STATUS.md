@@ -1,6 +1,6 @@
 # Project Status
 
-**Status:** Phase 0 deliverables drafted 2026-12-11, awaiting owner review. **Repository:** melsiesytech/binance-ai-trading-system (private, `main`). No code yet. Changes are uncommitted.
+**Status:** Phase 0 approved 2026-12-11. Phase 1 (engineering foundation) implemented on branch `feat/phase-1-foundation`, awaiting owner review. No trading logic exists. **Repository:** melsiesytech/binance-ai-trading-system (private).
 
 ## Owner decisions
 - Integration model: ADR-0001 option A (single Freqtrade bot + conductor adapter).
@@ -21,5 +21,10 @@
 ## Current constraints
 Development, backtesting and dry-run only. No API keys, no live orders, Spot only.
 
+## Phase 1 (verified 2026-12-11)
+- 93 automated tests pass on Python 3.12 and 3.13; ruff and mypy clean; `pip-audit`: no known vulnerabilities.
+- Safety flags enforced at startup; provisional risk config validated and hashed; secret-redacting JSON logs; SQLite/PostgreSQL engine with Alembic baseline; `python -m trading_system health`.
+- `docker compose config` validated. **Not verified:** building the Docker image (no Docker daemon in the development sandbox) and the CI run on GitHub.
+
 ## Next milestone
-Owner reviews the architecture and Freqtrade assessment, then approves Phase 1.
+Owner reviews Phase 1; then Phase 2 (Freqtrade dry-run foundation).
