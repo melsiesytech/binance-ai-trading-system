@@ -78,3 +78,13 @@ def test_piped_pytest_failures_are_not_masked(name: str) -> None:
     # GitHub's default `bash -e` has no pipefail, so `pytest | tee` would hide failures.
     text = yaml.safe_dump(_ci()["jobs"][name])
     assert "set -o pipefail" in text
+
+
+def test_risk_package_needs_full_branch_coverage() -> None:
+    """RISK_MANAGEMENT_SPECIFICATION.md: every branch of the risk engine is tested."""
+    runs = [str(s.get("run", "")) for s in _ci()["jobs"]["test"]["steps"]]  # type: ignore[union-attr]
+    gate = [r for r in runs if "--cov=trading_system.risk" in r]
+    assert gate, "no coverage step for trading_system.risk"
+    assert "--cov-branch" in gate[0]
+    assert "--cov-fail-under=100" in gate[0]
+    assert "tests/unit" in gate[0] and "tests/integration" in gate[0]

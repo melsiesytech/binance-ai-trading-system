@@ -10,7 +10,9 @@ refuses both (migration 0002).
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, TypeVar
 
 from sqlalchemy import JSON, Engine, Table, insert, select
@@ -19,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from trading_system.data.quality import timeframe_delta
 from trading_system.domain.decisions import Opportunity, RiskDecision, TradeProposal
 from trading_system.domain.events import SystemEvent
+from trading_system.domain.execution import Position
 from trading_system.domain.intelligence import (
     FeatureSnapshot,
     RegimeClassification,
@@ -121,14 +124,52 @@ class Ledger:
     def latest(self, model: type[R], **filters: Any) -> R | None:
         """Newest row (by recorded_at, then id) matching the filters: the current state of
         a versioned record such as an order or a strategy's status."""
+        return self._one(model, newest=True, **filters)
+
+    def recorded_since(self, model: type[R], since: datetime, **filters: Any) -> list[R]:
+        """Rows recorded at or after ``since`` matching the filters, newest first."""
+        table = _table(model)
+        query = select(table).where(table.c.recorded_at >= since)
+        for name, value in filters.items():
+            query = query.where(table.c[name] == value)
+        query = query.order_by(table.c.recorded_at.desc(), table.c.id.desc())
+        with self._engine.connect() as conn:
+            return [from_row(model, row) for row in conn.execute(query)]
+
+    def _one(self, model: type[R], *, newest: bool, **filters: Any) -> R | None:
         table = _table(model)
         query = select(table)
         for name, value in filters.items():
             query = query.where(table.c[name] == value)
-        query = query.order_by(table.c.recorded_at.desc(), table.c.id.desc()).limit(1)
+        order = [table.c.recorded_at, table.c.id]
+        query = query.order_by(*(c.desc() if newest else c.asc() for c in order)).limit(1)
         with self._engine.connect() as conn:
             row = conn.execute(query).first()
         return None if row is None else from_row(model, row)
+
+    def latest_event(self, kinds: Collection[str]) -> SystemEvent | None:
+        """Newest system event (by time, then id) whose kind is one of ``kinds``."""
+        table = _table(SystemEvent)
+        query = (
+            select(table)
+            .where(table.c.kind.in_(list(kinds)))
+            .order_by(table.c.occurred_at.desc(), table.c.id.desc())
+            .limit(1)
+        )
+        with self._engine.connect() as conn:
+            row = conn.execute(query).first()
+        return None if row is None else from_row(SystemEvent, row)
+
+    def current_positions(self) -> list[Position]:
+        """The newest row of every position (one per Freqtrade trade id), newest first."""
+        table = _table(Position)
+        query = select(table).order_by(table.c.recorded_at.desc(), table.c.id.desc())
+        newest: dict[int, Position] = {}
+        with self._engine.connect() as conn:
+            for row in conn.execute(query):
+                pos = from_row(Position, row)
+                newest.setdefault(pos.freqtrade_trade_id, pos)
+        return list(newest.values())
 
     def lineage(self, decision_id: uuid.UUID) -> Lineage:
         decision = self._need(RiskDecision, decision_id)

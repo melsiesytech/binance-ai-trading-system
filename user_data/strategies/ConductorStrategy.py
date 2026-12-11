@@ -1,12 +1,14 @@
 """ConductorStrategy — the single Freqtrade strategy of this project (ADR-0001).
 
-A thin adapter: all decisions belong to the ``trading_system`` package. Until the risk
-engine exists (Phase 4) the answer to every entry is "no":
-  * populate_entry_trend never signals,
-  * custom_stake_amount returns 0 (Freqtrade then skips the trade),
-  * confirm_trade_entry returns False.
-Every call into decision code is wrapped fail-closed. The constructor refuses to run
-with an unsafe merged Freqtrade configuration.
+A thin adapter: all decisions belong to the ``trading_system`` package.
+  * populate_entry_trend never signals (strategies arrive in Phase 5),
+  * custom_stake_amount returns the risk engine's approved notional for this pair and
+    signal candle, else 0 (Freqtrade then skips the trade),
+  * confirm_trade_entry re-checks the final amount × rate against that approval.
+Proposals come from a ``ProposalSource``; until Phase 5 it proposes nothing, so the
+answer to every entry is still "no". Every call into decision code is wrapped
+fail-closed. The constructor refuses to run with an unsafe merged Freqtrade
+configuration.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from pandas import DataFrame
 from trading_system.config.risk import load_risk_config
 from trading_system.integrations.freqtrade.fail_closed import fail_closed
 from trading_system.integrations.freqtrade.guard import load_allowlist, validate_freqtrade_config
+from trading_system.integrations.freqtrade.risk_bridge import NoProposals, RiskBridge
 
 # <root>/user_data/strategies/ConductorStrategy.py -> <root>/config
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
@@ -43,6 +46,7 @@ class ConductorStrategy(IStrategy):
             load_risk_config(CONFIG_DIR / "risk" / "provisional.yaml"),
             load_allowlist(CONFIG_DIR / "freqtrade" / "pairs.json"),
         )
+        self.risk_bridge = RiskBridge(NoProposals(), self.timeframe)
 
     # --- signals (vectorised) -------------------------------------------------------
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
@@ -57,11 +61,13 @@ class ConductorStrategy(IStrategy):
         return dataframe
 
     # --- decision points (per entry attempt) ---------------------------------------
-    def _decide_stake(self, **_: Any) -> float:
-        return 0.0  # no portfolio/risk engine yet -> no position
+    def _decide_stake(self, **kw: Any) -> float:
+        return self.risk_bridge.stake(
+            kw["pair"], kw["current_time"], kw["proposed_stake"], kw["min_stake"], kw["max_stake"]
+        )
 
-    def _decide_entry(self, **_: Any) -> bool:
-        return False  # no risk engine yet -> never approved
+    def _decide_entry(self, **kw: Any) -> bool:
+        return self.risk_bridge.confirm(kw["pair"], kw["amount"], kw["rate"], kw["current_time"])
 
     def custom_stake_amount(
         self,

@@ -46,17 +46,19 @@ No production credentials are required or permitted for foundation work. Use pub
 | Fail-closed wrapper (`except Exception`, shutdown signals propagate) | **Implemented** (Phase 2) | `integrations/freqtrade/fail_closed.py`; `tests/unit/integrations/test_fail_closed.py` |
 | Freqtrade's fail-open behaviour pinned by a test | **Implemented** (Phase 2) | `test_freqtrade_fail_open_is_pinned` |
 | **Limits of the guard** (verified fact): it protects the supported start paths only — `docker compose` (launcher + strategy) and any command that loads `ConductorStrategy`. Running `freqtrade` directly with another strategy, or `docker run` with `--entrypoint freqtrade`, bypasses it. The 127.0.0.1-only exposure of FreqUI comes from the compose port mapping, not from the guard: inside the image the guard accepts 0.0.0.0, so `docker run -p 8080:8080` would expose the API on every interface. Use the compose commands in `docs/OPERATIONS_RUNBOOK.md` only | Documented limitation | `docker-compose.yml`; `tests/security/test_compose.py` |
-| Risk engine behind `confirm_trade_entry` / `custom_stake_amount`; re-check of final notional | **Not implemented** (Phase 4) | Backlog items 10, 11 |
+| Risk engine behind `confirm_trade_entry` / `custom_stake_amount`; re-check of final notional (≤ approved × 1.0001), Freqtrade's stake bump refused | **Implemented** (Phase 4; nothing proposes trades until Phase 5) | `integrations/freqtrade/risk_bridge.py`; `tests/unit/integrations/test_risk_bridge.py`; `tests/contract/test_risk_bridge_contract.py` |
+| Emergency stop and latched drawdown breaker, stored as ledger events (survive restarts; unreadable ledger = stop set), changed only by owner commands with a reason; a stored approval is revoked on retry while either is set | **Implemented** (Phase 4), **preparatory**: the running bot does not read the ledger until Phase 5, so use FreqUI "Stop buying" (`/stopentry`) today | `risk/controls.py`; `tests/integration/test_risk_controls.py` |
+| Risk decision audited in the ledger before the adapter acts; any fault = `REJECTED` | **Implemented** (Phase 4) | `risk/service.py`; `tests/integration/test_risk_gate.py` |
 | Verified on the owner's machine with real Binance data | **Not yet** (Phase 2 task 7) | `docs/OPERATIONS_RUNBOOK.md` |
 
 ## Freqtrade-specific boundaries (see ADR-0001)
-Status of each item is in the table above. Everything except the risk engine wiring is implemented and tested as of Phase 2 (offline: unit, contract and Docker smoke tests). Behaviour against the live Binance public API has not yet been verified on the owner's machine.
+Status of each item is in the table above. Everything is implemented and tested as of Phase 4; the ledger-based emergency stop takes effect on the running bot from Phase 5 (offline: unit, contract and Docker smoke tests). Behaviour against the live Binance public API has not yet been verified on the owner's machine.
 - `dry_run: true`, empty `exchange.key` / `exchange.secret` (and every other credential field); the launcher refuses to start `freqtrade trade` if keys are present or `dry_run` is false, including values injected via `FREQTRADE__*` environment variables (D-19). The strategy constructor repeats the check for other commands.
 - `trading_mode: spot`, `margin_mode` unset; a config test fails if `futures` or `margin` appears.
 - `force_entry_enable: false`, so no REST/Telegram path bypasses `confirm_trade_entry`.
 - Freqtrade REST API and FreqUI bound to `127.0.0.1`; remote access only through SSH tunnel or VPN, with a strong JWT secret and password from the environment.
 - `ConductorStrategy` must wrap every call into our package in `except Exception` and fail closed, because Freqtrade's callback wrapper fails open; shutdown signals (`BaseException` subclasses) must propagate.
-- Emergency stop: a flag checked by the risk engine on every proposal, plus Freqtrade `/stopentry`. Exits and stop-losses keep working.
+- Emergency stop: a ledger event checked by the risk engine on every proposal (`python -m trading_system risk emergency-stop on --reason …`), plus Freqtrade `/stopentry` for the running bot. Exits and stop-losses keep working.
 
 ## Threat model (summary)
 | Threat | Control |

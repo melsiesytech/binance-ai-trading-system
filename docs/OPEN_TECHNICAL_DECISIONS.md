@@ -15,7 +15,7 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 | D-09 | Egypt legal eligibility | Qualified written advice required | **Blocking for live** |
 | D-10 | Binance account eligibility | Unknown | **Blocking for live** |
 | D-11 | Execution model | ADR-0001 option A, dry-run only | **Decided by owner 2026-12-11** |
-| D-12 | Risk limits | Provisional values kept; max concurrent positions = 1 decided by owner. Open: 25% per-asset cap leaves 75% idle with one slot; 0.25% risk rejects stops ≳ 4.8% at 100 USDT | Open; calibrate in Phase 5 |
+| D-12 | Risk limits | Provisional values kept; max concurrent positions = 1 decided by owner. Open: 25% per-asset cap leaves 75% idle with one slot; 0.25% risk rejects stops ≳ 4.8% at 100 USDT | Open; calibrate in Phase 5. Phase 4 implements these values unchanged; new keys (spread, slippage, fee, cooldown, grace) added as provisional |
 | D-13 | Paper wallet size | 100 USDT | **Decided by owner 2026-12-11** |
 | D-14 | Holding period / timeframes | Hours–days; 1h decisions, 4h/1d context | Owner delegated; Claude Code call |
 | D-15 | Pair allowlist | Proposed: BTC, ETH, BNB, SOL, XRP, ADA, LINK, AVAX against USDT (`config/freqtrade/pairs.json`) | Proposed in Phase 2; owner may change |
@@ -25,6 +25,9 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 | D-20 | Missing safety flags | Default to the safe value; present flags must be exactly false-like (Claude Code call after owner review; owner may require explicit flags instead) | Decided by Claude Code; owner may override |
 | D-21 | Runtime Python | 3.14 (from Freqtrade 2026.11 image); CI tests 3.12–3.14 | Recommended |
 | D-22 | Ledger mutability | Append-only, enforced by database triggers; state changes are new rows (Phase 3, Claude Code call). Limit (verified fact): a role that owns the tables can drop or disable the triggers, so the guarantee holds against application code, not against a database owner | Implemented |
+| D-25 | Correlated-exposure threshold | 0.8 as a provisional constant in `risk/engine.py` (Phase 4, Claude Code call); no correlation source until Phase 6, and it cannot bind while max positions = 1. Make it a config key with owner approval before it can bind | Open |
+| D-26 | Slippage limit | 0.1% approved by the owner on 2026-12-11 as a provisional value; calibrate with dry-run fills (Phase 5/7) | Decided (provisional) |
+| D-27 | Drawdown breaker reset | Verified fact (Phase 4 tests): a reset while equity is still ≥ 5% below its peak trips again on the next proposal, because nothing re-baselines the peak; with no trading, equity cannot recover, so the breaker is effectively a permanent halt. Options: (a) the reset records a new peak baseline; (b) the reset allows one proposal; (c) keep the permanent halt. Current behaviour = (c) | **Owner decision needed** before Phase 5 |
 | D-24 | Database roles for the ledger | Recommendation: a migration/owner role and a separate application role with only INSERT and SELECT on ledger tables, so the running system cannot disable triggers. Needed before Phase 7 continuous operation | Open |
 | D-23 | Decimal storage | `NUMERIC(38,18)` on PostgreSQL, exact text on SQLite (SQLite NUMERIC is a float) | Implemented; revisit if SQLite becomes the runtime DB (D-02) |
 | D-17 | Freqtrade upgrade policy | Exact pin; deliberate upgrades behind contract tests | Recommended |

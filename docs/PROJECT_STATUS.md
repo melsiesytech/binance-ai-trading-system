@@ -60,5 +60,17 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 **Not yet**
 - Nothing writes to the ledger at runtime yet: the risk engine (Phase 4) and the pipeline (Phase 5) will.
 
+## Phase 4 implementation status (2026-12-11, branch feat/phase-4-risk-engine, uncommitted)
+
+**Implemented and tested**
+- Deterministic risk engine (`trading_system.risk`): position sizing, all 24 mandatory checks plus `RISK_ENGINE_FAULT`, outcomes APPROVED / REJECTED / DEFERRED / REQUIRES_REVIEW (worst failed check wins). 100% branch coverage, enforced in CI.
+- Emergency stop and latched drawdown breaker as ledger events, owner CLI commands with a required reason.
+- `RiskGate`: context from the ledger, decision recorded before returning, retries get the stored decision, any fault rejects.
+- Freqtrade wiring: stake = approved notional; final amount × rate re-checked; Freqtrade's own stake bump refused (contract tests on the real backtester).
+- New provisional risk keys: spread 0.15%, slippage 0.1% (owner decision), fee 0.2%, 3-loss / 24 h cooldown, 120 s data grace. Existing limits unchanged.
+
+**Not yet**
+- Nothing proposes trades (Phase 5), so the bot still makes zero trades; correlation data (Phase 6).
+
 ## Next milestone
-Owner reviews Phase 3; then Phase 4 (risk engine).
+Owner reviews Phase 4; then Phase 5 (research and simulation workflow).

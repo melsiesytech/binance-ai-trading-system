@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-11 — Phase 4 risk engine (uncommitted, branch feat/phase-4-risk-engine)
+- `trading_system.risk`: check catalogue, position sizing, pure deterministic evaluator (engine 1.0.0), emergency stop and drawdown breaker controls, `RiskGate` with ledger audit and fail-closed behaviour.
+- Risk config: new provisional keys `spread_limit`, `slippage_limit` (owner decision 0.1%), `round_trip_fee`, `consecutive_loss_limit`, `consecutive_loss_cooldown_hours`, `data_grace_seconds`; existing limits unchanged; config hash pinned in a test.
+- Ledger: `latest_event`, `earliest`, `current_positions` queries.
+- CLI: `python -m trading_system risk status | emergency-stop | breaker-reset`.
+- `ConductorStrategy` asks the risk bridge for stake and entry; still zero trades (no proposals until Phase 5).
+- CI: 100% branch coverage gate on `trading_system.risk`.
+- No change to existing risk limits, pairs, strategies or owner decisions.
+
 ## 2026-12-11 — Phase 3 core domain and ledger (uncommitted, branch feat/phase-3-domain-ledger)
 - `trading_system.domain`: frozen, validated records for the core models; strategy and order lifecycle rules.
 - Append-only ledger schema (migration 0002) with database triggers; `Ledger` API with idempotent proposals, no-look-ahead check and decision lineage.
