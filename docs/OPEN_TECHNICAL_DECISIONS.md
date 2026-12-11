@@ -6,7 +6,7 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 |---|---|---|---|
 | D-01 | Backend language | Python 3.12 (Freqtrade requires ≥ 3.12) | Recommended |
 | D-02 | Database | PostgreSQL runtime, SQLite for tests; could start SQLite-only | Recommended, open |
-| D-03 | Deployment target | Small Linux VPS or always-on home machine with Docker | Open; needed by Phase 7 |
+| D-03 | Deployment target | Phase 2: owner's Windows computer with Docker Desktop (owner decision 2026-12-11). 24/7 host for Phase 7 still open | Decided for Phase 2 |
 | D-04 | Dashboard | FreqUI for now; read-only ledger API later | Recommended |
 | D-05 | Market data source | Binance public endpoints via Freqtrade/ccxt | Recommended; verify limits in Phase 2 |
 | D-06 | Strategy set | Three long-only baselines as research candidates | Proposed; specs need owner review |
@@ -18,10 +18,10 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 | D-12 | Risk limits | Provisional values kept; max concurrent positions = 1 decided by owner. Open: 25% per-asset cap leaves 75% idle with one slot; 0.25% risk rejects stops ≳ 4.8% at 100 USDT | Open; calibrate in Phase 5 |
 | D-13 | Paper wallet size | 100 USDT | **Decided by owner 2026-12-11** |
 | D-14 | Holding period / timeframes | Hours–days; 1h decisions, 4h/1d context | Owner delegated; Claude Code call |
-| D-15 | Pair allowlist | 8–12 large USDT pairs | Open; propose list in Phase 2 |
+| D-15 | Pair allowlist | Proposed: BTC, ETH, BNB, SOL, XRP, ADA, LINK, AVAX against USDT (`config/freqtrade/pairs.json`) | Proposed in Phase 2; owner may change |
 | D-16 | Promotion gate thresholds | See backtesting doc | Open; owner to approve |
 | D-18 | Fundamental analysis | **Owner decision 2026-12-11: must be included.** Design: block-only flags first, scored input only after walk-forward validation. Open: which data sources (free vs paid) | Decided (scope); sources open |
-| D-19 | Freqtrade env overrides (`FREQTRADE__DRY_RUN`, `FREQTRADE__EXCHANGE__KEY`…) | Phase 2 startup guard must check Freqtrade's merged config, not only our env flags | Open; Phase 2 backlog item 6 |
+| D-19 | Freqtrade env overrides (`FREQTRADE__DRY_RUN`, `FREQTRADE__EXCHANGE__KEY`…) | Phase 2 startup guard must check Freqtrade's merged config, not only our env flags | Implemented in Phase 2 (guard runs on Freqtrade's merged config in a launcher before `freqtrade trade` starts, and again in the strategy constructor) |
 | D-20 | Missing safety flags | Default to the safe value; present flags must be exactly false-like (Claude Code call after owner review; owner may require explicit flags instead) | Decided by Claude Code; owner may override |
 | D-21 | Runtime Python | 3.14 (from Freqtrade 2026.11 image); CI tests 3.12–3.14 | Recommended |
 | D-17 | Freqtrade upgrade policy | Exact pin; deliberate upgrades behind contract tests | Recommended |

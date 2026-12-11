@@ -36,5 +36,18 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 - Local Docker builds ran in the development sandbox with a temporary build file that only adds the sandbox's TLS proxy certificate; the repository Dockerfile itself is built unmodified by the new CI job, which has not run yet (changes uncommitted).
 - arm64 was tested under QEMU emulation, not on real ARM hardware.
 
+## Phase 2 implementation status (2026-12-11, branch feat/phase-2-freqtrade, uncommitted)
+
+**Implemented and tested offline**
+- Freqtrade 2026.11 dry-run config (`config/freqtrade/config.json`): Binance Spot, 100 USDT paper wallet, one open trade, 1h, proposed 8-pair allowlist, API on 127.0.0.1.
+- Guard on Freqtrade's merged config, run by a launcher before `freqtrade trade` starts and again inside the `ConductorStrategy` constructor; refuses unsafe files and `FREQTRADE__*` overrides. Limits (other strategies, `docker run` outside compose) are listed in `SECURITY_SPECIFICATION.md`.
+- `ConductorStrategy`: no signals; every entry refused; fail-closed wrappers. Contract tests on the real Freqtrade backtester: 0 trades even when signalling every candle or when the decision code crashes; Freqtrade's own fail-open behaviour pinned.
+- OHLCV data quality checker and `python -m trading_system data-quality` (with `--allowlist`, pairs without data fail the check).
+- Docker image with strategy and config; compose `freqtrade` service on 127.0.0.1:8080; smoke tests on amd64 and arm64; CI contract job on Python 3.14.
+
+**Not yet verified**
+- Real Binance data download, data quality, backtest and dry-run start on the owner's Windows computer (runbook: `docs/OPERATIONS_RUNBOOK.md`).
+- The new CI jobs on GitHub (not pushed).
+
 ## Next milestone
-Owner reviews Phase 1; then Phase 2 (Freqtrade dry-run foundation).
+Owner reviews Phase 2 and runs the runbook on their computer (Phase 2 task 7); then Phase 3 (core domain and data foundation).

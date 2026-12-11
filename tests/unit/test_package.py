@@ -14,6 +14,8 @@ def test_version() -> None:
 def test_no_freqtrade_import() -> None:
     offenders = []
     for path in SRC.rglob("*.py"):
+        if (SRC / "integrations" / "freqtrade") in path.parents:
+            continue  # the only package allowed to import freqtrade (ADR-0001)
         tree = ast.parse(path.read_text(), filename=str(path))
         for node in ast.walk(tree):
             names: list[str] = []

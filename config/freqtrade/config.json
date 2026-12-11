@@ -1,0 +1,40 @@
+{
+  "$comment": "Binance Spot DRY-RUN ONLY. Checked at startup by trading_system.integrations.freqtrade.guard. Secrets (API server credentials) come from FREQTRADE__API_SERVER__* environment variables. Pair allowlist proposal: D-15.",
+  "bot_name": "trading-system-dryrun",
+  "dry_run": true,
+  "dry_run_wallet": 100,
+  "trading_mode": "spot",
+  "stake_currency": "USDT",
+  "stake_amount": "unlimited",
+  "tradable_balance_ratio": 0.99,
+  "max_open_trades": 1,
+  "force_entry_enable": false,
+  "position_adjustment_enable": false,
+  "timeframe": "1h",
+  "strategy": "ConductorStrategy",
+  "initial_state": "running",
+  "cancel_open_orders_on_exit": false,
+  "unfilledtimeout": {"entry": 10, "exit": 10, "unit": "minutes"},
+  "entry_pricing": {"price_side": "same", "use_order_book": true, "order_book_top": 1, "price_last_balance": 0.0},
+  "exit_pricing": {"price_side": "same", "use_order_book": true, "order_book_top": 1},
+  "exchange": {
+    "name": "binance",
+    "key": "",
+    "secret": "",
+    "ccxt_config": {},
+    "ccxt_async_config": {},
+    "pair_whitelist": ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT", "LINK/USDT", "AVAX/USDT"],
+    "pair_blacklist": []
+  },
+  "pairlists": [{"method": "StaticPairList"}],
+  "telegram": {"enabled": false, "token": "", "chat_id": ""},
+  "api_server": {
+    "enabled": true,
+    "listen_ip_address": "127.0.0.1",
+    "listen_port": 8080,
+    "verbosity": "error",
+    "enable_openapi": false,
+    "CORS_origins": []
+  },
+  "internals": {"process_throttle_secs": 5}
+}

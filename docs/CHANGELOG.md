@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-11 — Phase 2 Freqtrade dry-run foundation (uncommitted, branch feat/phase-2-freqtrade)
+- Freqtrade dry-run config and reviewed pair allowlist (D-15 proposal); `freqtrade` dependency group pinned to 2026.11.
+- Guard on Freqtrade's merged config (D-19 implemented); `ConductorStrategy` (no entries, fail-closed); contract tests on the real backtester with offline fixtures.
+- OHLCV data quality checker + CLI; pandas/pyarrow added as runtime dependencies.
+- Docker: strategy and config in the image, `freqtrade` compose service (127.0.0.1:8080), extended smoke test; CI contract job.
+- Owner runbook for Windows (`docs/OPERATIONS_RUNBOOK.md`).
+- Final review fixes: launcher validates the merged config before `freqtrade trade` starts (Freqtrade strips credentials and builds the exchange before loading the strategy); guard also refuses non-static pairlists, other credential fields incl. `ccxt_*config`, a paper wallet other than the owner's 100 USDT, and placeholder/short FreqUI logins; data checker now flags any zero volume, invalid OHLC values, unclosed/future and misaligned candles, missing columns, and (with `--allowlist`) pairs without data; contract test proves the entry gate alone blocks trades; docs state the guard's limits.
+
 ## 2026-12-11 — Phase 1 review findings (uncommitted, branch feat/phase-1-foundation)
 - CI: Docker image build + smoke test on linux/amd64 and linux/arm64; Python matrix 3.12/3.13/3.14 (3.14 = runtime in the Freqtrade image). Added `.python-version`, `scripts/docker_smoke.sh`, `tests/security/test_ci.py`.
 - README: safety-flag behaviour described as implemented (missing → safe default, D-20).

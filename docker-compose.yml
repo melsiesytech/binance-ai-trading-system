@@ -26,5 +26,29 @@ services:
         condition: service_healthy
     command: ["health"]
 
+  freqtrade:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: 0.0.0.0
+    # Validates the merged config before Freqtrade starts (launch.py), then execs freqtrade.
+    entrypoint: ["python", "-m", "trading_system.integrations.freqtrade.launch"]
+    command:
+      - trade
+      - --config
+      - /freqtrade/config/freqtrade/config.json
+      - --strategy
+      - ConductorStrategy
+      - --db-url
+      - sqlite:////freqtrade/user_data/db/tradesv3.dryrun.sqlite
+    volumes:
+      - ftdata:/freqtrade/user_data/data
+      - ftdb:/freqtrade/user_data/db
+    ports:
+      - "127.0.0.1:8080:8080"
+
 volumes:
   pgdata:
+  ftdata:
+  ftdb:
