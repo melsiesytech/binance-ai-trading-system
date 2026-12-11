@@ -1,0 +1,15 @@
+# Simulation-only provisional risk limits. NOT approved for live use.
+# max_concurrent_positions: 1 is an owner decision (2026-12-11).
+# paper_wallet_usdt: 100 is an owner decision (2026-12-11).
+# All other values are provisional hypotheses from docs/RISK_MANAGEMENT_SPECIFICATION.md.
+# Any change requires explicit owner approval and a CHANGELOG entry.
+# Values are quoted strings so they parse as exact decimals.
+status: provisional
+risk_per_trade: "0.0025"
+daily_loss_limit: "0.01"
+weekly_loss_limit: "0.025"
+max_drawdown: "0.05"
+max_allocation_per_asset: "0.25"
+max_total_exposure: "0.50"
+max_concurrent_positions: 1
+paper_wallet_usdt: "100"

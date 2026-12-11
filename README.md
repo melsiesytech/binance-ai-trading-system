@@ -1,6 +1,6 @@
 # Binance AI Trading System
 
-A private, modular AI-assisted **Binance Spot** trading research and execution platform.
+A private, modular AI-assisted **Binance Spot** trading system for the owner's own use. [Freqtrade](https://www.freqtrade.io/) (2026.11) is the trading framework; this project adds the intelligence (market regime, strategy selection, opportunity ranking, portfolio sizing) and an independent deterministic risk engine. Goal: slow, steady, capital-preserving growth. No profit is promised.
 
 ## Current operating boundary
 - Current mode: development, historical backtesting and paper trading only.
@@ -19,13 +19,35 @@ A private, modular AI-assisted **Binance Spot** trading research and execution p
 
 ## Start here
 - [Project status](docs/PROJECT_STATUS.md)
+- [Repository audit (Phase 0)](docs/REPOSITORY_AUDIT_REPORT.md)
+- [ADR-0001: Freqtrade integration model](docs/ARCHITECTURE_DECISION_RECORDS/ADR-0001-freqtrade-integration-model.md)
+- [Freqtrade integration assessment](docs/FREQTRADE_INTEGRATION_ASSESSMENT.md)
+- [Technology stack](docs/TECHNOLOGY_STACK.md)
+- [AI intelligence](docs/AI_INTELLIGENCE_SPECIFICATION.md) · [Strategy engine](docs/STRATEGY_ENGINE_SPECIFICATION.md) · [Market data](docs/MARKET_DATA_SPECIFICATION.md) · [Portfolio](docs/PORTFOLIO_MANAGEMENT_SPECIFICATION.md) · [Backtesting and validation](docs/BACKTESTING_AND_VALIDATION.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Binance integration audit](docs/BINANCE_INTEGRATION_AUDIT.md)
 - [Security specification](docs/SECURITY_SPECIFICATION.md)
 - [Risk management specification](docs/RISK_MANAGEMENT_SPECIFICATION.md)
 - [Implementation roadmap](docs/IMPLEMENTATION_ROADMAP.md)
 - [Open decisions](docs/OPEN_TECHNICAL_DECISIONS.md)
+- [Changelog](docs/CHANGELOG.md)
 - [First Claude Code task](docs/CLAUDE_CODE_FIRST_TASK.md)
+
+## Setup (development)
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
+
+```bash
+uv sync                      # install locked dependencies
+cp .env.example .env         # local settings; never commit .env
+uv run pytest                # tests
+uv run ruff check . && uv run mypy
+uv run alembic upgrade head  # create/upgrade the database from DATABASE_URL
+uv run python -m trading_system health
+```
+
+With Docker (Postgres + app, everything bound to 127.0.0.1): set `POSTGRES_PASSWORD` and the Postgres `DATABASE_URL` in `.env`, then `docker compose up --build`.
+
+**Safety flags (implemented, tested):** a flag that is missing defaults to its safe value (`paper` / `false`). A flag that is present must be exactly `false`, `False`, `FALSE` or `0` (and `TRADING_MODE` exactly `paper`); any other value, including `true`, `no`, an empty value, stray spaces, or two spellings of the same flag that disagree, makes the app refuse to start. This applies to the process environment and to `.env`, with the process environment taking precedence.
 
 ## Non-negotiable safety defaults
 ```env
@@ -37,4 +59,4 @@ ALLOW_MARGIN=false
 ALLOW_FUTURES=false
 ```
 
-These defaults must be enforced in code and tests, not merely documented.
+These defaults are enforced in code (`src/trading_system/config/safety.py`) and covered by tests. Freqtrade's own configuration is **not yet** checked; see the implementation status in [Project status](docs/PROJECT_STATUS.md).

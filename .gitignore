@@ -22,8 +22,10 @@ htmlcov/
 *.db
 *.sqlite
 *.sqlite3
-data/
-logs/
+data/*
+!data/.gitkeep
+logs/*
+!logs/.gitkeep
 *.log
 artifacts/
 
@@ -32,3 +34,6 @@ artifacts/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Superpowers scratch
+.superpowers/

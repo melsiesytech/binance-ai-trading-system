@@ -1,0 +1,35 @@
+# Strategy Engine Specification
+
+**Status:** Proposed. No strategy is approved or validated yet.
+
+## Strategy as a plugin
+
+Each strategy in our library is a pure-Python module implementing:
+
+```python
+class StrategySpec(Protocol):
+    definition: StrategyDefinition          # metadata, loaded from config/strategies/<id>.yaml
+    def signals(self, df: DataFrame, params: Params) -> DataFrame: ...   # adds entry_signal, exit_signal
+    def stop_distance(self, row, params) -> float: ...                   # used for sizing and custom_stoploss
+    def exit(self, trade_state, row, params) -> ExitDecision | None: ...
+```
+
+Strategies do not import Freqtrade, read wallets or size positions. `ConductorStrategy` runs every enabled strategy's `signals()` per pair and stores the results as columns; selection decides which one may act.
+
+## Registry record
+
+id, name, semver version, category, description, supported regimes, timeframes, required data, entry/exit/stop rules (prose + code reference), sizing requirements, parameters with allowed ranges, risk characteristics, backtest history, out-of-sample results, validation status (`DRAFT → BACKTESTED → VALIDATED → SUSPENDED → RETIRED`), enabled flag, code hash. Only `VALIDATED` + enabled strategies are eligible. Any code or parameter change resets status to `DRAFT`.
+
+## Selection
+
+For each pair and candle: eligible = enabled ∧ VALIDATED ∧ regime ∈ supported_regimes ∧ signal present ∧ stop distance tradeable at current equity. Pick the eligible strategy with the best **out-of-sample, regime-conditioned, cost-adjusted expectancy** with a penalty for drawdown and small samples. None → NO_TRADE. Output includes the reason for each excluded strategy.
+
+Open trades are exited only by the strategy that opened them (`enter_tag`).
+
+## Initial baselines (Phase 5, research candidates only)
+
+1. **Trend pullback (long-only):** 4h EMA50 > EMA200; 1h RSI dips below 40 and turns up; ATR-based stop; exit on trend break or 2R target.
+2. **Range mean-reversion:** regime RANGE; close below the lower Bollinger band (20, 2) with RSI < 30; exit at the middle band; stop below recent swing low.
+3. **Volatility breakout:** regime BREAKOUT; close above the 20-period Donchian high with volume confirmation; ATR trailing stop.
+
+All long-only spot. Excluded permanently: martingale, unlimited averaging down, grids without a hard stop. DCA and grid categories stay research-only until a capped design exists.

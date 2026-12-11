@@ -1,34 +1,65 @@
 # Risk Management Specification
 
 ## Authority
-The deterministic risk engine is the final authority. AI models and strategies cannot modify limits, disable checks or submit orders directly.
 
-## Initial simulation-only guardrails
-These are conservative starting hypotheses for testing, not validated optimal settings or a promise of safety:
-- Risk budget per trade: 0.25% of simulated equity.
-- Daily loss stop: 1.0%.
-- Weekly loss stop: 2.5%.
-- Drawdown circuit breaker: 5.0%.
-- Maximum concurrent positions: 2.
-- Maximum allocation to one asset: 25%.
-- Maximum total deployed exposure: 50%.
-- No leverage, borrowing, Futures or Margin.
+The deterministic risk engine is the final authority over every entry. AI models, strategies, the selection and portfolio modules, and LLMs cannot modify limits, disable checks, approve their own rejected proposals, override an emergency stop or submit orders. Limits are loaded from version-controlled config at startup, validated, hashed into a `ConfigVersion`, and are read-only at runtime.
 
-All values must be configurable, validated and versioned. Do not apply them to a live account without explicit review and approval.
+## Architecture
 
-## Mandatory checks before a proposed order
-- Trading mode permits the action (paper only in current phase).
-- Market data is fresh and complete.
-- Symbol is on an explicit allowlist.
-- Strategy is enabled, validated and compatible with the detected regime.
-- Position and portfolio exposure limits remain satisfied.
-- Daily/weekly loss and drawdown breakers have not triggered.
-- Quantity, notional, precision, minimum order size and fee assumptions are valid.
-- Slippage and liquidity constraints are satisfied.
-- Duplicate/idempotency checks pass.
+- **Location:** `trading_system.risk`, a pure-Python module with no Freqtrade, network or ML imports.
+- **Interface:** `evaluate(proposal: TradeProposal, snapshot: PortfolioSnapshot, market: MarketSnapshot, config: RiskConfig, now: datetime) -> RiskDecision`. Pure and deterministic: same inputs give the same output.
+- **Outcomes:** `APPROVED`, `REJECTED`, `DEFERRED` (retry later, e.g. data refreshing), `REQUIRES_REVIEW` (owner action needed, e.g. breaker tripped). Only `APPROVED` lets `confirm_trade_entry` return `True`.
+- **Ordering:** all checks run; the decision lists every failed check with its code, measured value and limit.
+- **Fail closed:** any exception, timeout, missing input or config validation failure produces `REJECTED` with reason `RISK_ENGINE_FAULT`. The Freqtrade adapter also catches errors around the call ([ADR-0001](ARCHITECTURE_DECISION_RECORDS/ADR-0001-freqtrade-integration-model.md)), because Freqtrade's own wrapper fails open.
+- **Two-step use:** `custom_stake_amount` asks for a size; `confirm_trade_entry` re-evaluates the **final** amount × rate, since Freqtrade may round or bump the stake.
+- **Audit:** every decision is written to the ledger with inputs, config hash and engine version before the adapter returns.
 
-## Fail-safe behavior
-On risk-engine error, stale data, inconsistent balances or uncertain order state: reject the proposal and alert. A circuit breaker blocks new entries until an explicit reset procedure is completed and logged.
+## Configured limits
+
+Values are **simulation-only provisional defaults** unless marked as an owner decision. They must never change silently.
+
+| Parameter | Value | Status | Calculation |
+|---|---:|---|---|
+| Max concurrent positions | **1** | **Owner decision 2026-12-11** (replaces provisional 2) | count of open + pending-entry trades |
+| Risk budget per trade | 0.25% | Provisional | `equity × 0.0025` = max loss if stop is hit, incl. fees |
+| Daily loss stop | 1.0% | Provisional | realised + unrealised P&L since 00:00 UTC ÷ equity at 00:00 UTC |
+| Weekly loss stop | 2.5% | Provisional | same, from Monday 00:00 UTC |
+| Drawdown breaker | 5.0% | Provisional | `(peak equity − current equity) ÷ peak equity`; trips to REQUIRES_REVIEW, manual reset only |
+| Max allocation per asset | 25% | Provisional | position notional ÷ equity |
+| Max total deployed exposure | 50% | Provisional | sum of open notionals ÷ equity |
+| Paper wallet | 100 USDT | Owner intent 2026-12-11 (willing to top up to $100) | — |
+
+Position size: `notional = min(risk_budget ÷ (stop_distance + round_trip_fee), per_asset_cap × equity, exposure_headroom, available_balance)`, rounded **down** to the exchange step size. If the result is below the exchange minimum notional, the decision is `REJECTED / BELOW_MIN_NOTIONAL`. The engine never rounds up to reach the minimum.
+
+### What these limits mean at 100 USDT
+
+Risk per trade = 0.25 USDT. Round-trip fee assumption 0.2% (Binance base spot fee 0.1% per side; to be verified in Phase 2). Minimum notional assumed ~5 USDT (to be verified per pair in Phase 2).
+
+| Stop distance | Size from risk budget | After 25% cap (25 USDT) | vs ~5 USDT minimum |
+|---|---:|---:|---|
+| 1% | 20.8 | 20.8 | OK |
+| 2% | 11.4 | 11.4 | OK |
+| 3% | 7.8 | 7.8 | OK |
+| 4% | 6.0 | 6.0 | OK |
+| 5% | 4.8 | 4.8 | **Rejected** |
+
+Implications to calibrate in backtests (Phase 5):
+
+1. Strategies whose stop plus fees exceeds about 5% cannot trade this account under the 0.25% risk rule (stop ≲ 4.8%).
+2. With one position at a time, the 25% per-asset cap means at least 75% of the wallet is always idle and the 50% total-exposure cap can never bind. Expected returns scale down accordingly.
+3. Daily stop 1.00 USDT ≈ 4 full-risk losses; weekly 2.50 USDT ≈ 10; drawdown breaker 5.00 USDT.
+4. Fees take about 10% of the risk budget on a 2% stop.
+
+These interactions are recorded as decision D-12 for owner review. No value changes without approval.
+
+## Mandatory checks
+
+Trading mode is `paper`; emergency stop clear; data status `OK` and last closed candle not older than one candle + grace; symbol on allowlist; strategy enabled and `VALIDATED`; no active fundamental block flag for the pair or market (delisting, unlock window, security incident, macro event window); regime not abstained; no duplicate key (`pair + strategy_id + candle_time`) and no open trade on the pair; concurrent positions; per-asset and total exposure; daily and weekly loss; drawdown; consecutive-loss cooldown (provisional 3 losses → 24h pause); spread ≤ limit (provisional 0.15%); estimated slippage ≤ limit; quantity precision and min notional; available balance; correlated exposure (inactive while max positions = 1, but implemented).
+
+## Fail-safe behaviour
+
+On risk-engine error, stale data, inconsistent balances or uncertain order state: reject and alert. A tripped breaker blocks new entries until a logged manual reset. Exits and stop-losses are never blocked by the risk engine (`confirm_trade_exit` is not used to veto stops).
 
 ## Evaluation
-Report maximum drawdown, expectancy, profit factor, Sharpe/Sortino where appropriate, exposure, turnover, fees, slippage, win/loss distribution and out-of-sample performance. Never select a strategy on win rate alone.
+
+Report maximum drawdown, expectancy, profit factor, Sharpe/Sortino, exposure, turnover, fees, slippage, win/loss distribution, rejected-proposal counts by reason, and out-of-sample performance. Never select on win rate or total return alone.
