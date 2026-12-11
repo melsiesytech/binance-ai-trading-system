@@ -678,3 +678,46 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     assert src.current_evidence(t + timedelta(seconds=5)).entries == ()
     drift.clear_pause(ledger, "trend-pullback", "reviewed", t + timedelta(seconds=6))
     assert len(src.current_evidence(t + timedelta(seconds=7)).entries) == 1
+
+
+def test_float_noise_beyond_ledger_scale_is_rounded(ledger: Ledger) -> None:
+    """Owner's Windows validation run, 2026-12-11: fee_close × price × amount gave
+    0.0070465200000000006 (19 places); the ledger refused the exit fill, so the position
+    stayed OPEN and blocked later entries. Such float noise is rounded to 18 places."""
+    assert pl._d(0.0070465200000000006) == Decimal("0.007046520000000001")
+    assert pl._d(1e-20) == Decimal(0)
+    assert pl._d(0.012) == Decimal("0.012")  # unchanged when it already fits
+    assert pl._d(123456.789) == Decimal("123456.789")
+    with pytest.raises(ValueError, match="finite"):
+        pl._d(float("nan"))
+
+    row = first_selected("BTC/USDT")
+    candle = row["date"].to_pydatetime()
+    src = source(ledger, frames=lone("BTC/USDT"))
+    d = src.decision_for("BTC/USDT", candle, candle + timedelta(hours=1))
+    assert d is not None and d.outcome is RiskOutcome.APPROVED
+    t1 = candle + timedelta(hours=1)
+    src.record_entry(
+        trade_id=1,
+        order_id="o1",
+        pair="BTC/USDT",
+        tag=row[pl.COL_SELECTED],
+        signal_candle=candle,
+        price=float(row["close"]),
+        amount=0.0002,
+        fee=0.0070465200000000006,
+        stop=float(row[pl.COL_STOP]),
+        at=t1,
+    )
+    src.record_exit(
+        trade_id=1,
+        order_id="o2",
+        pair="BTC/USDT",
+        price=float(row["close"]) * 1.01,
+        amount=0.0002,
+        fee=0.0070465200000000006,
+        realised_pnl=0.1 + 0.2,  # 0.30000000000000004: 17 places, fits unchanged
+        at=t1 + timedelta(hours=3),
+    )
+    closed = ledger.latest(Position, freqtrade_trade_id=1)
+    assert closed is not None and closed.status is PositionStatus.CLOSED
