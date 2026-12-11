@@ -1,0 +1,20 @@
+# Fundamentals policy (AI_INTELLIGENCE_SPECIFICATION.md). Block-only: these values can stop
+# entries, never create or size one. Provisional (Claude Code calls, Phase 6); owner may change.
+version: 1.0.0
+macro_before_minutes: 120     # no entries from 2 h before a CPI / FOMC / NFP release ...
+macro_after_minutes: 120      # ... until 2 h after it
+unlock_min_pct: "1"           # unlock of >= 1% of circulating supply ...
+unlock_horizon_days: 7        # ... within the next 7 days blocks that coin
+required:                     # sources each category needs in dry-run
+  macro: [macro-calendar]
+  token_unlocks: [token-unlocks]
+  exchange_events: [binance-announcements]
+max_age_hours:                # dry-run: a source reviewed longer ago than this is UNKNOWN
+  macro-calendar: null        # no age limit: it is UNKNOWN once past its covers_until
+                              # (2027-12-31); re-run scripts/build_macro_calendar.py before
+  token-unlocks: 168          # 7 days: re-check the unlock calendar weekly
+  binance-announcements: 24   # refresh daily: python -m trading_system fundamentals refresh
+unknown_blocks:               # UNKNOWN blocks entries (fail closed)
+  macro: true
+  token_unlocks: true
+  exchange_events: true

@@ -41,3 +41,6 @@ Thumbs.db
 # Freqtrade user data: only strategies are versioned
 user_data/*
 !user_data/strategies/
+
+# Fundamentals cache (refreshed by `fundamentals refresh`)
+user_data/fundamentals/

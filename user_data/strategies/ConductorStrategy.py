@@ -42,6 +42,7 @@ from trading_system.integrations.freqtrade.guard import (
 )
 from trading_system.integrations.freqtrade.risk_bridge import NoProposals, RiskBridge
 from trading_system.integrations.freqtrade.views import FreqtradeWallet
+from trading_system.intelligence.fundamentals import FundamentalsView, file_loader, load_policy
 from trading_system.intelligence.regime.rules import load_regime_config
 from trading_system.intelligence.selection import load_evidence
 from trading_system.persistence.db import make_engine, run_migrations
@@ -80,6 +81,14 @@ class ConductorStrategy(IStrategy):
         evidence_file = self.settings.evidence_file
         self.evidence = load_evidence(
             None if evidence_file is None else (CONFIG_DIR.parent / evidence_file)
+        )
+        # block-only fundamentals; research loads them now, so a bad file stops the backtest
+        self.fundamentals = FundamentalsView(
+            file_loader(
+                CONFIG_DIR / "fundamentals", Path(config["user_data_dir"]) / "fundamentals"
+            ),
+            load_policy(CONFIG_DIR / "fundamentals" / "policy.yaml"),
+            research=self.research,
         )
         self.ledger: Ledger | None = None
         # research: each pair's full analysed frame, so ranking at candle t sees every pair
@@ -155,6 +164,7 @@ class ConductorStrategy(IStrategy):
             timeframe=self.timeframe,
             evidence=self.evidence,
             min_quote_volume_24h=self.regime_config.min_quote_volume_24h,
+            fundamentals=self.fundamentals,
         )
         self.risk_bridge = RiskBridge(self.source, self.timeframe)
 
@@ -182,16 +192,18 @@ class ConductorStrategy(IStrategy):
             whitelist = self.config["exchange"]["pair_whitelist"]
             if REFERENCE_PAIR in whitelist:
                 reference = self.dp.get_pair_dataframe(REFERENCE_PAIR, self.timeframe)
-        registry = self.registry
+        registry, evidence = self.registry, self.evidence
         if not self.research and isinstance(self.source, pl.PipelineProposalSource):
-            # dry-run: eligibility comes from the ledger (owner-set status), read per candle
-            registry = self.source.current_registry(datetime.now(UTC))
+            # dry-run: eligibility and evidence come from the ledger (owner promotions)
+            now = datetime.now(UTC)
+            registry = self.source.current_registry(now)
+            evidence = self.source.current_evidence(now)
         return pl.analyse(
             dataframe,
             registry,
             self.regime_config,
             research=self.research,
-            evidence=self.evidence,
+            evidence=evidence,
             reference_1h=reference,
         )
 

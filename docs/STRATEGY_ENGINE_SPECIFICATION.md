@@ -43,3 +43,7 @@ All long-only spot. Excluded permanently: martingale, unlimited averaging down, 
 - **Verified fact:** each strategy is versioned by `code_hash` (its module source) and a config hash (file content + code hash). An unchanged strategy keeps its ledger row, so an owner's status change sticks; a changed file or code becomes a new DRAFT/BACKTESTED row and must be validated again.
 - **Verified fact:** selection excludes, with a stated reason, any strategy that is disabled, not eligible, without a signal, outside its regimes, without an entry, or whose stop is more than 4.5% away; among eligible ones it picks the highest evidence-backed edge, then the strategy key.
 - **Recommendation (Claude Code call):** sensitivity runs may move a parameter outside its documented range; those values are recorded in a new config version of the research ledger only.
+
+## Implementation status (Phase 6, 2026-12-11)
+
+- **Verified fact:** owner commands `strategy mark-backtested | promote | suspend | retire` change status only through the allowed transitions, with a required reason and a `strategy.*` system event. Nothing changes status automatically.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-11 — Phase 6 intelligence foundation (uncommitted, branch feat/phase-6-intelligence)
+- Fundamentals (owner decision: free sources plus curated files): `intelligence.fundamentals` with block-only rules for macro release windows, large token unlocks and exchange delisting/monitoring notices; every observation carries `known_at` (point-in-time). Policy and sources in `config/fundamentals/`; macro calendar 2026–2027 generated from official BLS and Federal Reserve schedules (`scripts/build_macro_calendar.py`). Ledger table `fundamental_assessments` (migration 0003).
+- `python -m trading_system fundamentals refresh`: keyless cache of Binance delisting announcements (`user_data/fundamentals/announcements.json`).
+- The pipeline fills `FUNDAMENTAL_BLOCK` from real assessments: dry-run treats a missing, stale or unreadable source as UNKNOWN (blocks); research backtests use only what was known at each candle and report coverage.
+- Correlation: `portfolio.correlation` (30-day 1h returns); `RiskGate.assess(..., correlations=)`; an open trade without a value counts as fully correlated. Limit 0.8 unchanged (D-25).
+- Promotion workflow: `python -m trading_system strategy status | mark-backtested | promote | suspend | retire` (owner only, reason required). `promote` re-checks the in-sample gate and the first-use holdout against `config/intelligence/promotion.yaml`, which ships unapproved (`approved_sha256: null`, D-31); the approval is the hash of the exact thresholds, so changing one withdraws it. Holdout first use is per strategy version. Validation reports add `code_hash`, a stressed holdout run and holdout evidence. Dry-run ranking uses only evidence stored with a promotion.
+- Evaluation reports (change nothing): `python -m trading_system evaluate regime | trades | capital`; walk-forward harness for future regime models (`intelligence.evaluation`).
+- `Ledger.recorded_since` works for system events.
+- No change to risk limits, pairs or owner decisions. Strategy statuses unchanged (all DRAFT).
+
 ## 2026-12-11 — Phase 5 research and simulation workflow (uncommitted, branch feat/phase-5-simulation)
 - Risk engine 1.1.0: research mode (DRAFT/BACKTESTED strategies eligible only in a dry-run backtest); `RiskGate.research`.
 - `trading_system.features` (indicators, feature set 1.0.0), `intelligence.regime` (rule set 1.0.0, provisional thresholds in `config/intelligence/regime.yaml`), `intelligence.selection` (selection, ranking, evidence), `strategies` (three DRAFT baselines and the registry, `config/strategies/*.yaml`), `portfolio.snapshot`.

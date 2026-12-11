@@ -130,7 +130,11 @@ def test_holdout_log(tmp_path: Path) -> None:
     assert log.label("trend-pullback", "1.0.0", "a" * 64) == "holdout (first use)"
     log.record("trend-pullback", "1.0.0", "a" * 64, T0)
     assert log.label("trend-pullback", "1.0.0", "a" * 64).startswith("in-sample (holdout used")
-    assert log.label("trend-pullback", "1.0.0", "b" * 64) == "holdout (first use)"
+    # Spec: once per strategy version. A config or code change without a new version
+    # does not get a fresh holdout; a new version does.
+    assert log.label("trend-pullback", "1.0.0", "b" * 64).startswith("in-sample (holdout used")
+    assert log.label("trend-pullback", "1.1.0", "b" * 64) == "holdout (first use)"
+    assert log.label("breakout", "1.0.0", "a" * 64) == "holdout (first use)"
 
 
 def test_markdown_states_the_disclaimer() -> None:
@@ -146,9 +150,11 @@ def test_markdown_states_the_disclaimer() -> None:
             "sensitivity": [],
             "holdout": None,
             "generated_at": "x",
+            "fundamentals": {"macro": "partly covered (2026-01-01 to 2027-12-31)"},
         }
     )
     assert "not evidence of future profit" in md
+    assert "| macro | partly covered (2026-01-01 to 2027-12-31) |" in md
     assert "provisional, owner to approve" in md
 
 

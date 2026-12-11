@@ -38,6 +38,7 @@ from trading_system.domain.enums import (
     RegimeLabel,
 )
 from trading_system.domain.execution import Fill, Order, Position
+from trading_system.domain.fundamentals import FundamentalAssessment
 from trading_system.domain.intelligence import (
     FeatureSnapshot,
     RegimeClassification,
@@ -49,13 +50,16 @@ from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.domain.risk_inputs import MarketSnapshot
 from trading_system.domain.versions import ConfigVersion, ModelVersion
 from trading_system.features.pipeline import FEATURE_COLUMNS, FEATURE_SET_VERSION, build_features
+from trading_system.intelligence.fundamentals import FundamentalsView
 from trading_system.intelligence.regime.rules import RULESET, RegimeConfig, classify, evidence_for
 from trading_system.intelligence.selection import Candidate, Evidence, rank, select, top
 from trading_system.persistence.ledger import Ledger
+from trading_system.portfolio.correlation import pair_correlations
 from trading_system.portfolio.snapshot import ClosedTrade, MarkedPosition, build_snapshot
 from trading_system.risk import controls
 from trading_system.risk.service import RiskGate
 from trading_system.strategies.base import TradeView
+from trading_system.strategies.promotion import evidence_for as promotion_evidence
 from trading_system.strategies.registry import RegistryItem
 
 COL_SELECTED = "ts_selected"
@@ -322,6 +326,7 @@ class PipelineProposalSource:
         timeframe: str = "1h",
         evidence: Evidence | None = None,
         min_quote_volume_24h: float = 5_000_000.0,
+        fundamentals: FundamentalsView,
     ) -> None:
         self._ledger = ledger
         self._gate = gate
@@ -335,6 +340,9 @@ class PipelineProposalSource:
         self._evidence = evidence or Evidence()
         self._research = gate.research
         self._min_quote_volume = min_quote_volume_24h
+        self._fundamentals = fundamentals
+        if fundamentals.research != self._research:
+            raise ValueError("fundamentals and gate disagree on research mode")
         self._definitions: dict[str, StrategyDefinition] | None = None
         self._model: ModelVersion | None = None
 
@@ -359,12 +367,27 @@ class PipelineProposalSource:
         )
         status = DataQualityStatus(report.status.value)
         market = self._market.snapshot(pair, candle_open, float(row["close"]), status)
+        market = market.model_copy(
+            update={"fundamental_flags": dict(self._assessment(pair, now).flags)}
+        )
         proposal = self._ledger.latest(TradeProposal, idempotency_key=idem)
         if proposal is None:
             proposal = self._lineage(
                 pair, row, candle_open, now, idem, report.detail, best, market.pair.price_step
             )
-        return self._gate.assess(proposal, self._portfolio(now), market, now)
+        others = [p for p in self._pairs if p != pair]
+        correlations = pair_correlations(self._frames, pair, others, candle_open)
+        return self._gate.assess(
+            proposal, self._portfolio(now), market, now, correlations=correlations
+        )
+
+    def _assessment(self, pair: str, now: datetime) -> FundamentalAssessment:
+        """Block-only fundamentals at decision time, recorded once per pair and time."""
+        assessment = self._fundamentals.assess(pair, now)
+        last = self._ledger.latest(FundamentalAssessment, pair=pair)
+        if last is not None and last.as_of == assessment.as_of and last.flags == assessment.flags:
+            return last
+        return self._ledger.record(assessment)
 
     def _top(self, candle_open: datetime) -> Any:
         candidates = []
@@ -384,7 +407,15 @@ class PipelineProposalSource:
                     min_quote_volume_24h=self._min_quote_volume,
                 )
             )
-        return top(rank(candidates, self._evidence, self._research), self._research)
+        now = candle_open + self._candle
+        return top(rank(candidates, self.current_evidence(now), self._research), self._research)
+
+    def current_evidence(self, now: datetime) -> Evidence:
+        """Research: the evidence file. Dry-run: only the holdout evidence stored with each
+        owner promotion of a currently VALIDATED strategy (never a file)."""
+        if self._research:
+            return self._evidence
+        return promotion_evidence(self._ledger, list(self._strategies(now).values()))
 
     # -- records --------------------------------------------------------------------------
 
@@ -487,7 +518,11 @@ class PipelineProposalSource:
             valid_until=candle_open + 2 * self._candle,
         )
         selection = select(
-            row, _signals(row, self._registry), self._registry, self._research, self._evidence
+            row,
+            _signals(row, self._registry),
+            self._registry,
+            self._research,
+            self.current_evidence(now),
         )
         evaluation = StrategyEvaluation(
             recorded_at=now,

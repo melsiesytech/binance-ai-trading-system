@@ -30,6 +30,7 @@ from trading_system.domain.enums import (
 )
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Fill, Order, Position, advance
+from trading_system.domain.fundamentals import CATEGORIES, FundamentalAssessment, SourceRef
 from trading_system.domain.intelligence import (
     FeatureSnapshot,
     RegimeClassification,
@@ -68,6 +69,7 @@ class Chain:
     position: Position
     performance: PerformanceRecord
     event: SystemEvent
+    fundamentals: FundamentalAssessment
 
     def records(self) -> list[Record]:
         return list(vars(self).values())
@@ -230,6 +232,17 @@ def build_chain() -> Chain:
         pos,
         perf,
         event,
+        FundamentalAssessment(
+            recorded_at=T0,
+            pair="BTC/USDT",
+            as_of=T0,
+            flags=dict.fromkeys(CATEGORIES, "CLEAR"),
+            sources=[
+                SourceRef(category="macro", name="macro.yaml", fetched_at=T0, sha256="e" * 64)
+            ],
+            valid_until=T0 + timedelta(hours=1),
+            version="1.0.0",
+        ),
     )
 
 
