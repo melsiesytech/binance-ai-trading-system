@@ -39,14 +39,14 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 
 ```bash
 uv sync                      # install locked dependencies
-cp .env.example .env         # local settings; never commit .env
+sh scripts/init_env.sh       # creates .env with random secrets; never commit .env
 uv run pytest                # tests
 uv run ruff check . && uv run mypy
 uv run alembic upgrade head  # create/upgrade the database from DATABASE_URL
 uv run python -m trading_system health
 ```
 
-With Docker (Postgres + app, everything bound to 127.0.0.1): set `POSTGRES_PASSWORD` and the Postgres `DATABASE_URL` in `.env`, then `docker compose up --build`.
+With Docker (everything bound to 127.0.0.1): run `sh scripts/init_env.sh` (Windows: `scripts\init_env.ps1`, see `docs/OPERATIONS_RUNBOOK.md`), then check with `docker compose config --quiet`. Compose builds the containers' `DATABASE_URL` from `POSTGRES_APP_PASSWORD`.
 
 **Safety flags (implemented, tested):** a flag that is missing defaults to its safe value (`paper` / `false`). A flag that is present must be exactly `false`, `False`, `FALSE` or `0` (and `TRADING_MODE` exactly `paper`); any other value, including `true`, `no`, an empty value, stray spaces, or two spellings of the same flag that disagree, makes the app refuse to start. This applies to the process environment and to `.env`, with the process environment taking precedence.
 

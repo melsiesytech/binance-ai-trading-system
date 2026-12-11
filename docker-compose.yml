@@ -1,5 +1,13 @@
 # Local/dev stack. Nothing is reachable from outside this machine: every published
-# port binds to 127.0.0.1. Secrets come from .env (never committed).
+# port binds to 127.0.0.1. Secrets come from .env (never committed); create or complete
+# it with scripts/init_env.ps1 (Windows) or scripts/init_env.sh.
+
+# The bot, ops and health check connect as the add-and-read role trading_app (D-24). The
+# URL is built here from POSTGRES_APP_PASSWORD, the same value `migrate` gives the role
+# and `backup` logs in with, so the three can never disagree; DATABASE_URL in .env is
+# only for running outside Docker.
+x-app-database-url: &app_database_url postgresql+psycopg://trading_app:${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env (run scripts/init_env.ps1)}@db:5432/trading
+
 services:
   db:
     image: postgres:17
@@ -25,6 +33,7 @@ services:
     env_file: .env
     environment:
       MIGRATION_DATABASE_URL: postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/trading
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env (run scripts/init_env.ps1)}
     depends_on:
       db:
         condition: service_healthy
@@ -34,6 +43,7 @@ services:
     build: .
     env_file: .env
     environment:
+      DATABASE_URL: *app_database_url
       POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
     depends_on:
       db:
@@ -46,6 +56,7 @@ services:
     env_file: .env
     environment:
       FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: 0.0.0.0
+      DATABASE_URL: *app_database_url
       POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
     depends_on:
       db:
@@ -79,6 +90,7 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
+      DATABASE_URL: *app_database_url
       POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
     depends_on:
       db:
@@ -101,7 +113,7 @@ services:
     environment:
       PGHOST: db
       PGUSER: trading_app
-      PGPASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}
+      PGPASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env (run scripts/init_env.ps1)}
       PGDATABASE: trading
       BACKUP_AT: "01:00"
       BACKUP_KEEP: "14"

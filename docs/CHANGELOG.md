@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-11 — Phase 7 setup fix: app role password (uncommitted, awaiting owner approval)
+- Root cause: Phase 7 added the required variable `POSTGRES_APP_PASSWORD` (D-24), but an existing `.env` (created from the Phase 2 `.env.example`) has no way to gain it except a manual runbook step, and the bot's `DATABASE_URL` had to repeat the same password by hand. Without it `docker compose config` fails; with a stale `DATABASE_URL` the containers could have used a SQLite file instead of the ledger.
+- `scripts/init_env.ps1` (Windows) and `scripts/init_env.sh`: create `.env` from `.env.example` or add the variables an older `.env` lacks; empty secrets get random letters and digits; existing values are never changed or printed; warnings name values that are unusable.
+- Compose builds `DATABASE_URL` for `freqtrade`, `ops` and `app` from `POSTGRES_APP_PASSWORD` (overrides `.env`); `migrate` gets `POSTGRES_APP_PASSWORD` explicitly. `db setup` refuses an app password under 20 characters, not letters and digits only, or equal to the owner password, before connecting.
+- `.env.example`: secrets empty (filled by the script), FreqUI username `owner`, Telegram lines added commented out. Runbook §1 and §8, README, security specification and `PROJECT_STATUS.md` (stale Phase 1 header and "uncommitted" labels) updated.
+- No change to risk limits, pairs, strategy statuses or owner decisions. No live trading.
+
 ## 2026-12-11 — Phase 7 continuous paper operation (uncommitted, branch feat/phase-7-continuous-paper)
 - New compose services: `migrate` (one-shot: migrations as the owner, then the `trading_app` role with SELECT/INSERT only, D-24), `ops` (scheduler) and `backup` (daily verified `pg_dump` in the postgres:17 image). The bot and ops connect as `trading_app`; the owner password is blanked in their containers. `freqtrade` starts only after `db` is healthy and `migrate` succeeded.
 - Restart recovery: if the ledger is unreachable when the bot starts, it makes no proposals and retries once a minute until it connects (`ops.pipeline_connected` event).

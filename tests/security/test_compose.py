@@ -119,11 +119,30 @@ def test_owner_password_reaches_only_the_database_and_migrate() -> None:
         "postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
         "@db:5432/trading"
     )
-    for name in ("freqtrade", "app"):
+    for name in ("freqtrade", "app", "ops"):
         assert services[name]["environment"]["POSTGRES_PASSWORD"] == "", name
     example = dotenv_values(ROOT / ".env.example")
-    assert example.get("POSTGRES_APP_PASSWORD")
-    assert "# DATABASE_URL=postgresql+psycopg://trading_app:" in (ROOT / ".env.example").read_text()
+    assert "POSTGRES_APP_PASSWORD" in example  # scripts/init_env.* fill it
+
+
+APP_URL = (
+    "postgresql+psycopg://trading_app:${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD "
+    "in .env (run scripts/init_env.ps1)}@db:5432/trading"
+)
+
+
+def test_app_role_credentials_have_one_source() -> None:
+    """migrate sets trading_app's password from POSTGRES_APP_PASSWORD; the bot, ops and
+    health check get DATABASE_URL built from the same variable (overriding .env), and
+    backup logs in with it. A stale DATABASE_URL in .env can no longer point them at a
+    different database or password."""
+    services = _compose()["services"]
+    assert services["migrate"]["environment"]["POSTGRES_APP_PASSWORD"].startswith(
+        "${POSTGRES_APP_PASSWORD:?"
+    )
+    for name in ("app", "freqtrade", "ops"):
+        assert services[name]["environment"]["DATABASE_URL"] == APP_URL, name
+    assert services["backup"]["environment"]["PGPASSWORD"].startswith("${POSTGRES_APP_PASSWORD:?")
 
 
 def test_backup_sidecar() -> None:

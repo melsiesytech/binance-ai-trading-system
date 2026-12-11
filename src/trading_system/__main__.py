@@ -40,6 +40,31 @@ def _health() -> int:
 
 
 APP_ROLE = "trading_app"
+APP_PASSWORD_MIN_LENGTH = 20
+
+
+def _app_password_problem(password: str, owner_url: str) -> str | None:
+    """Why the app role password is unusable, or None. Never includes the value.
+
+    Letters and digits only: compose writes it into the bot's connection URL unescaped,
+    where ``@ : / # % ?`` would break it. It must differ from the owner password, or the
+    add-and-read role (D-24) would protect nothing once either leaks."""
+    from sqlalchemy.engine import make_url
+
+    if not password.isascii() or not password.isalnum():
+        return "POSTGRES_APP_PASSWORD must be letters and digits only (run scripts/init_env.ps1)"
+    if len(password) < APP_PASSWORD_MIN_LENGTH:
+        return (
+            f"POSTGRES_APP_PASSWORD must be at least {APP_PASSWORD_MIN_LENGTH} characters "
+            "(run scripts/init_env.ps1)"
+        )
+    try:
+        owner_password = make_url(owner_url).password
+    except Exception:  # an unparsable owner URL fails later, without printing it
+        owner_password = None
+    if owner_password is not None and password == owner_password:
+        return "POSTGRES_APP_PASSWORD must differ from POSTGRES_PASSWORD"
+    return None
 
 
 def _db_setup() -> int:
@@ -59,6 +84,10 @@ def _db_setup() -> int:
     ]
     if missing:
         print(json.dumps({"error": f"set {', '.join(missing)} in .env"}))
+        return 1
+    problem = _app_password_problem(password, url)
+    if problem:
+        print(json.dumps({"error": problem}))
         return 1
     try:
         run_migrations(url)
