@@ -6,12 +6,12 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 |---|---|---|---|
 | D-01 | Backend language | Python 3.12 (Freqtrade requires ≥ 3.12) | Recommended |
 | D-02 | Database | PostgreSQL runtime, SQLite for tests; could start SQLite-only | Recommended, open |
-| D-03 | Deployment target | Phase 2: owner's Windows computer with Docker Desktop (owner decision 2026-12-11). 24/7 host for Phase 7 still open | Decided for Phase 2 |
+| D-03 | Deployment target | Phase 2: owner's Windows computer with Docker Desktop (owner decision 2026-12-11). Phase 7 (owner decision 2026-12-11): stay on the PC now, move to a small Linux server later; the stack is portable (same compose file, `.env` and backups) | Decided for now; server move and its Binance-access check open |
 | D-04 | Dashboard | FreqUI for now; read-only ledger API later | Recommended |
 | D-05 | Market data source | Binance public endpoints via Freqtrade/ccxt | Recommended; verify limits in Phase 2 |
 | D-06 | Strategy set | Three long-only baselines (`docs/STRATEGY_BASELINES.md`) as research candidates; implemented in Phase 5 as DRAFT | **Owner decision 2026-12-11: accepted** ("Ok, proceed"); research only until validated |
 | D-07 | AI model/provider | Rule-based regime first; ML only if walk-forward beats it; LLM for reports only | Recommended |
-| D-08 | Alerting | Freqtrade Telegram bot (localhost-controlled) | Recommended, open |
+| D-08 | Alerting | **Implemented (Phase 7):** our ops service sends Telegram messages (send-only, `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` in `.env`); Freqtrade's own Telegram bot stays disabled so there is no second control channel | Decided (Claude Code call, owner approved the Phase 7 plan) |
 | D-09 | Egypt legal eligibility | Qualified written advice required | **Blocking for live** |
 | D-10 | Binance account eligibility | Unknown | **Blocking for live** |
 | D-11 | Execution model | ADR-0001 option A, dry-run only | **Decided by owner 2026-12-11** |
@@ -38,6 +38,8 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 | D-35 | Correlation input | Pearson correlation of 1h log returns over 720 candles; fewer than 240 shared candles, a missing frame or a flat series → 1.0 (fail closed); computed against every allowlisted pair per proposal (Claude Code call, Phase 6) | Provisional |
 | D-36 | Promotion evidence and holdout gate | `promote` requires the in-sample gate and, on the first holdout use, stressed PF > 1.2, stressed max DD < 5%, expectancy > 0 and holdout evidence; min trades, positive windows and trade share apply in-sample only; dry-run uses only the evidence stored with the promotion (Claude Code calls, Phase 6) | Provisional; part of D-31 |
 | D-37 | Macro calendar coverage | 2026-01-01 to 2027-12-31 from official BLS and Federal Reserve pages (read 2026-12-11); `known_at` = release − 30 days; 2024–2025 left out (2025 shutdown revisions); FOMC 2027 dates are tentative per the Fed | Extend yearly |
-| D-24 | Database roles for the ledger | Recommendation: a migration/owner role and a separate application role with only INSERT and SELECT on ledger tables, so the running system cannot disable triggers. Needed before Phase 7 continuous operation | Open |
+| D-38 | Ops schedule and health thresholds | Health every 5 min, alert repeat 6 h, delisting refresh 00:30 UTC, backups 01:00 UTC keep 14, daily report 06:00 Africa/Cairo, bot down after 3 failed pings, no snapshot for 2 h = not deciding (`config/ops/ops.yaml`) | Provisional (Claude Code calls); owner may change |
+| D-39 | Drift pause rule | Owner decision 2026-12-11: pause entries and alert. Provisional rule: ≥ 10 dry-run trades since promotion; pause when mean R + 1.645·sd/√n < holdout expectancy (trade-weighted evidence), or live drawdown in R > 1.5 × holdout max drawdown ÷ risk per trade; only the owner clears (`strategy clear-pause`); after a clear only trades closed after it count (a fresh window of 10) | Rule values provisional; owner may change |
+| D-24 | Database roles for the ledger | **Implemented (Phase 7):** `trading_app` can only SELECT and INSERT; `migrate` (`python -m trading_system db setup`) runs migrations as the owner and keeps the role and grants up to date; the owner password is blanked in the bot and ops containers. Original recommendation: a migration/owner role and a separate application role with only INSERT and SELECT on ledger tables, so the running system cannot disable triggers. Needed before Phase 7 continuous operation | Open |
 | D-23 | Decimal storage | `NUMERIC(38,18)` on PostgreSQL, exact text on SQLite (SQLite NUMERIC is a float) | Implemented; revisit if SQLite becomes the runtime DB (D-02) |
 | D-17 | Freqtrade upgrade policy | Exact pin; deliberate upgrades behind contract tests | Recommended |

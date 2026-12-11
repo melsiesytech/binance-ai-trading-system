@@ -22,7 +22,7 @@ configuration.
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -33,6 +33,7 @@ from pandas import DataFrame
 
 from trading_system.config.risk import load_risk_config
 from trading_system.config.settings import load_app_settings
+from trading_system.domain.events import SystemEvent
 from trading_system.integrations.freqtrade import pipeline as pl
 from trading_system.integrations.freqtrade.fail_closed import fail_closed
 from trading_system.integrations.freqtrade.guard import (
@@ -110,13 +111,43 @@ class ConductorStrategy(IStrategy):
         return {key: with_params(registry[key], dict(section.get("params") or {}))}
 
     # --- start-up ------------------------------------------------------------------------
+    RETRY_EVERY = timedelta(minutes=1)
+
     def bot_start(self, **kwargs: Any) -> None:
+        self._start_attempts = 0
+        self._last_attempt: datetime | None = None
+        self._try_start(None)
+
+    def _try_start(self, now: datetime | None) -> bool:
+        self._start_attempts += 1
+        self._last_attempt = now
         try:
             self._start_pipeline()
+            return True
         except Exception as exc:  # fail closed: no pipeline, no proposals, no entries
             _log.error("pipeline_start_failed", error=f"{type(exc).__name__}: {exc}"[:500])
             self.source = NoProposals()
             self.risk_bridge = RiskBridge(self.source, self.timeframe)
+            return False
+
+    def _ensure_pipeline(self, now: datetime) -> None:
+        """Dry-run only: after a failed start (for example the database came up after the
+        bot on a reboot), retry at most once a minute. Until it connects there are no
+        proposals, so no entries. Research runs never retry."""
+        if self.research or not isinstance(self.source, NoProposals):
+            return
+        if not hasattr(self, "_start_attempts"):
+            return  # bot_start has not run
+        if self._last_attempt is not None and now - self._last_attempt < self.RETRY_EVERY:
+            return
+        if self._try_start(now) and getattr(self, "ledger", None) is not None:
+            fail_closed(None)(self.ledger.record)(
+                SystemEvent(
+                    recorded_at=now,
+                    kind="ops.pipeline_connected",
+                    payload={"attempts": self._start_attempts},
+                )
+            )
 
     def _ledger_url(self) -> str | None:
         if self.research:
@@ -178,6 +209,7 @@ class ConductorStrategy(IStrategy):
     def bot_loop_start(self, current_time: datetime, **kwargs: Any) -> None:
         """Measure the portfolio once per candle, independent of proposals. A failure is
         logged; the next proposal then measures it, or the gate fails closed."""
+        self._ensure_pipeline(current_time)
         if isinstance(self.source, pl.PipelineProposalSource):
             fail_closed(None)(self.source.record_snapshot)(current_time)
 

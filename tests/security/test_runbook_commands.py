@@ -1,0 +1,22 @@
+"""Owner commands that read or change the bot's ledger must run where that ledger is
+reachable: inside the ops container (DATABASE_URL points at db:5432, which the Windows
+host cannot resolve). Running them on the host would fail or write to another ledger."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+LEDGER_COMMANDS = r"(risk |strategy |evaluate capital|ops )"
+
+
+def test_ledger_commands_run_in_the_ops_container() -> None:
+    text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+    host = re.findall(rf"^uv run python -m trading_system {LEDGER_COMMANDS}.*$", text, re.M)
+    assert host == []
+    assert "docker compose exec ops python -m trading_system risk emergency-stop on" in text
+    assert (
+        "docker compose exec ops python -m trading_system strategy promote trend-pullback "
+        "--report /freqtrade/reports/validation/" in text
+    )

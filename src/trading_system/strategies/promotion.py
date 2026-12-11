@@ -267,6 +267,7 @@ def promote(
         "report_sha256": digest,
         "reason": why,
         "evidence": evidence,
+        "holdout_metrics": report["holdout"].get("metrics", {}),
         "thresholds": cfg.model_dump(mode="json"),
     }
     return _change(ledger, row, StrategyStatus.VALIDATED, PROMOTED, payload, now)
@@ -297,6 +298,12 @@ def evidence_for(ledger: Ledger, definitions: list[StrategyDefinition]) -> Evide
         if event is not None:
             entries += [EvidenceEntry.model_validate(e) for e in event.payload["evidence"]]
     return Evidence(entries=tuple(entries), basis="holdout")
+
+
+def promoted_at(ledger: Ledger, d: StrategyDefinition) -> datetime | None:
+    """When this exact version, config and code was promoted: the start of its dry-run."""
+    event = _promotion_event(ledger, d)
+    return None if event is None else event.recorded_at
 
 
 def _promotion_event(ledger: Ledger, d: StrategyDefinition) -> SystemEvent | None:

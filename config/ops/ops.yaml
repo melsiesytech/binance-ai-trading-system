@@ -1,0 +1,25 @@
+# Continuous paper operation (Phase 7). Provisional values (Claude Code calls); the owner
+# may change any of them. Nothing here can open, size or approve a trade.
+version: 1.0.0
+timezone: Africa/Cairo            # the owner's day: daily report boundaries and alert times
+tick_seconds: 60                  # how often the scheduler wakes
+alert_repeat_hours: 6             # repeat an alert for a check that is still failing
+schedules:                        # daily at a local time, or every N minutes
+  health: {every_minutes: 5}
+  fundamentals_refresh: {at: "00:30", tz: UTC}
+  backup: {at: "01:00", tz: UTC}
+  daily_report: {at: "06:00", tz: Africa/Cairo}   # covers the previous Cairo day
+  drift: {every_minutes: 60}
+backup_keep: 14                   # daily backups kept per database
+health:
+  freqtrade_ping_url: http://freqtrade:8080/api/v1/ping
+  bot_down_after_failed_pings: 3
+  snapshot_max_age_minutes: 120   # no portfolio snapshot for 2 candles: bot not deciding
+  announcements_max_age_hours: 24  # = policy.yaml max age: blocked from here
+  unlocks_max_age_hours: 168
+  macro_coverage_warn_days: 30
+  backup_max_age_hours: 26
+drift:                            # owner decision 2026-12-11: pause entries and alert
+  min_trades: 10
+  z: "1.645"                      # one-sided 95% upper bound of live mean R
+  drawdown_multiple: "1.5"        # live cumulative R below -(holdout max DD in R) x 1.5

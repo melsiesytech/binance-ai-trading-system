@@ -44,3 +44,7 @@ user_data/*
 
 # Fundamentals cache (refreshed by `fundamentals refresh`)
 user_data/fundamentals/
+
+# Phase 7 runtime output (ops service): ledger and Freqtrade backups, reports
+backups/
+reports/

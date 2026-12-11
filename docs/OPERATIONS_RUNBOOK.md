@@ -58,9 +58,10 @@ In dry-run only VALIDATED strategies may trade. All three are DRAFT, so the bot 
 
 
 ```powershell
-docker compose up -d freqtrade
+docker compose up -d
 docker compose logs --tail 50 freqtrade
 ```
+(From Phase 7 this starts the whole stack; see §8 for the one-time `.env` changes first.)
 **Success looks like:** the log contains `Dry run is enabled` and `Using resolved strategy ConductorStrategy`, and no `Refusing to start` line. If you see `Refusing to start Freqtrade`, a safety check stopped it; send the line back.
 
 Open **http://127.0.0.1:8080** in your browser and log in with the username and password from `.env`. It is reachable only from this computer. If the page says the UI is not installed, run `docker compose exec freqtrade freqtrade install-ui` and reload.
@@ -74,13 +75,13 @@ Your downloaded data and the paper-trading database stay in Docker volumes. `doc
 
 ## 6. Emergency stop and breaker (owner commands)
 
-Today the bot never enters a trade, so these do not change what it does yet; from Phase 5 every entry checks them. They need the project database (`DATABASE_URL` in `.env`, created with `uv run alembic upgrade head`).
+Today the bot never enters a trade, so these do not change what it does yet; from Phase 5 every entry checks them. They change the ledger the bot reads, so they run inside the `ops` container (from Phase 7 `DATABASE_URL` points at the `db` service, which only the containers can reach; start the stack first, §8).
 
 ```powershell
-uv run python -m trading_system risk status
-uv run python -m trading_system risk emergency-stop on --reason "why you stopped it"
-uv run python -m trading_system risk emergency-stop off --reason "why it is safe again"
-uv run python -m trading_system risk breaker-reset --reason "what you reviewed"
+docker compose exec ops python -m trading_system risk status
+docker compose exec ops python -m trading_system risk emergency-stop on --reason "why you stopped it"
+docker compose exec ops python -m trading_system risk emergency-stop off --reason "why it is safe again"
+docker compose exec ops python -m trading_system risk breaker-reset --reason "what you reviewed"
 ```
 **Success looks like:** one line of JSON. A reason is required; a breaker reset is refused if the breaker is not tripped. To stop new entries in the running bot right now, use **Stop buying** (`/stopentry`) in FreqUI; open trades keep their exits.
 
@@ -96,11 +97,12 @@ docker compose exec freqtrade python -m trading_system fundamentals refresh --ou
 **Strategy status (owner only, a reason is always required).**
 
 ```powershell
-uv run python -m trading_system strategy status
-uv run python -m trading_system strategy mark-backtested trend-pullback --report reports\validation\trend-pullback-1.0.0-YYYYMMDD.json --reason "report reviewed"
-uv run python -m trading_system strategy promote trend-pullback --report reports\validation\trend-pullback-1.0.0-YYYYMMDD.json --reason "holdout passed"
-uv run python -m trading_system strategy suspend trend-pullback --reason "why"
+docker compose exec ops python -m trading_system strategy status
+docker compose exec ops python -m trading_system strategy mark-backtested trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDD.json --reason "report reviewed"
+docker compose exec ops python -m trading_system strategy promote trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDD.json --reason "holdout passed"
+docker compose exec ops python -m trading_system strategy suspend trend-pullback --reason "why"
 ```
+These run inside the `ops` container, which reads the configuration built into the image. After you edit anything under `config\` other than `config\fundamentals\` (for example `approved_sha256` in `config\intelligence\promotion.yaml`), rebuild and restart first: `docker compose build` then `docker compose up -d`.
 `promote` refuses until you approve the gate thresholds (D-31: run `python -m trading_system strategy thresholds-hash` and copy the value to `approved_sha256` in `config/intelligence/promotion.yaml`; changing any threshold later withdraws the approval), and also when the report is for another version, config or code, when the holdout was already used, or when either gate fails. It prints every reason.
 
 **Evaluation reports (change nothing).**
@@ -108,9 +110,67 @@ uv run python -m trading_system strategy suspend trend-pullback --reason "why"
 ```powershell
 uv run python -m trading_system evaluate regime --datadir user_data\data\binance
 uv run python -m trading_system evaluate trades --ledger sqlite:///user_data/research/RUN.sqlite
-uv run python -m trading_system evaluate capital
+docker compose exec ops python -m trading_system evaluate capital
 ```
 Each writes a JSON report under `reports\evaluation\`.
+
+## 8. Continuous operation (Phase 7)
+
+From Phase 7 the whole system runs as one Docker stack that starts by itself:
+
+| Service | What it does |
+|---|---|
+| `db` | the ledger (PostgreSQL) |
+| `migrate` | one-shot at every start: updates the ledger schema and the bot's database login, then exits |
+| `freqtrade` | the dry-run bot; starts only after `migrate` succeeded |
+| `ops` | health checks every 5 minutes, Telegram alerts, the daily delisting refresh (00:30 UTC), the Freqtrade database backup (01:00 UTC), the daily report (06:00 Cairo time) and the drift check (hourly) |
+| `backup` | the ledger backup (01:00 UTC) into the `backups` folder |
+
+**One-time changes to `.env`** (owner decision D-24: the bot can only add and read ledger rows):
+1. Add `POSTGRES_APP_PASSWORD=` with a new long password (different from `POSTGRES_PASSWORD`). Use **letters and digits only** for both database passwords: they are written into connection URLs, where `@ : / # % ?` break them.
+2. Change `DATABASE_URL` to `postgresql+psycopg://trading_app:<that password>@db:5432/trading`.
+3. Optional, for phone alerts: in Telegram, message **@BotFather**, send `/newbot`, follow the steps and copy the token. Then send any message to your new bot and open `https://api.telegram.org/bot<token>/getUpdates` in your browser; the number after `"chat":{"id":` is your chat id. Add both to `.env`:
+   ```
+   TELEGRAM_BOT_TOKEN=<token>
+   TELEGRAM_CHAT_ID=<chat id>
+   ```
+   The bot only **sends** to you; it never reads commands, so nobody can control the system through Telegram. Never share the token.
+
+**Start everything:**
+```powershell
+docker compose build
+docker compose up -d
+docker compose ps
+docker compose exec ops python -m trading_system ops status
+```
+**Success looks like:** `migrate` shows `Exited (0)`; `db`, `freqtrade`, `ops` and `backup` show `running`; `ops status` prints JSON with `"alerts": "telegram"` (or `off` without Telegram). Checks marked `critical` explain what is blocking entries (for example no delisting cache until the first refresh, which runs at once on the first start).
+
+**Keep it running on this PC (owner decision D-03: PC now, server later):**
+- Docker Desktop → Settings → General → tick **Start Docker Desktop when you sign in to your computer**. All services have `restart: unless-stopped`, so they come back after a reboot or crash.
+- Windows Settings → System → Power → **Screen and sleep**: set "When plugged in, put my device to sleep after" to **Never**. While the PC sleeps nothing runs: after waking you get one "resumed after N h" alert, overdue jobs run once, and entries stay blocked until market data is fresh again.
+- Windows Update can restart the PC at night; set active hours, or accept that the stack comes back on its own after you sign in.
+
+**Daily:** read the Telegram summary (or `reports\daily\YYYY-MM-DD.md`). Alerts arrive once when something fails, once when it recovers, and again every 6 hours while it stays failing.
+
+**Drift pause (owner decision 2026-12-11).** After at least 10 dry-run trades, a VALIDATED strategy whose results are clearly below its backtest is **paused**: it opens no new trades, open trades keep their exits, and its status does not change. You get a critical alert. After you have looked at its trades, either clear the pause or suspend the strategy:
+```powershell
+docker compose exec ops python -m trading_system strategy clear-pause trend-pullback --reason "reviewed: losses explained by ..."
+docker compose exec ops python -m trading_system strategy suspend trend-pullback --reason "drifted from backtest"
+```
+After a clear, the check starts over on trades closed after it: the strategy trades again and is paused again only if its next 10 trades are also clearly below the backtest. The 8-week dry-run clock (BACKTESTING_AND_VALIDATION.md) starts at a strategy's promotion and is shown in every daily report.
+
+**Backups and restore.** `backups\` on this PC holds the newest 14 daily copies of each database: `ledger-*.dump` (PostgreSQL) and `freqtrade-*.sqlite`. Copy the folder to another disk or cloud drive now and then. To restore the ledger into an empty database (stop the bot first):
+```powershell
+docker compose stop freqtrade ops backup
+docker compose exec db dropdb -U trading trading
+docker compose exec db createdb -U trading trading
+docker compose cp backups\ledger-YYYYMMDDTHHMMSSZ.dump db:/tmp/restore.dump
+docker compose exec db pg_restore -U trading -d trading --no-owner /tmp/restore.dump
+docker compose up -d
+```
+To restore Freqtrade's database: `docker compose stop freqtrade`, then `docker compose cp backups\freqtrade-YYYYMMDDTHHMMSSZ.sqlite freqtrade:/freqtrade/user_data/db/tradesv3.dryrun.sqlite`, then `docker compose up -d`.
+
+**Moving to a server later.** Copy the repository, `.env` and the `backups` folder, restore as above and run `docker compose up -d`; nothing in the code changes. Before that, check that Binance's public data is reachable and allowed from the server's country (D-03).
 
 ## Safety notes
 

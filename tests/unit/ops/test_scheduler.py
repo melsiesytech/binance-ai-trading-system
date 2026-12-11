@@ -1,0 +1,202 @@
+"""The ops scheduler: daily jobs run once per slot and catch up once after a gap; interval
+jobs run on their interval; a failing job never stops the loop; restarts do not re-run a
+daily job already done."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from trading_system.ops.alerts import Alert
+from trading_system.ops.config import Daily, Every, load_ops_config
+from trading_system.ops.scheduler import Job, JobResult, Scheduler
+from trading_system.persistence.db import make_engine, run_migrations
+from trading_system.persistence.ledger import Ledger
+
+ROOT = Path(__file__).resolve().parents[3]
+T0 = datetime(2026, 12, 11, 0, 0, tzinfo=UTC)
+MIN = timedelta(minutes=1)
+
+
+@pytest.fixture
+def ledger(tmp_path: Path) -> Ledger:
+    url = f"sqlite:///{tmp_path / 'l.db'}"
+    run_migrations(url)
+    return Ledger(make_engine(url))
+
+
+class Counter:
+    def __init__(self, fail: bool = False) -> None:
+        self.runs: list[datetime] = []
+        self.fail = fail
+
+    def __call__(self, now: datetime) -> JobResult:
+        self.runs.append(now)
+        if self.fail:
+            raise RuntimeError("disk full " + "x" * 1000)
+        return JobResult(ok=True, summary="done")
+
+
+def run(s: Scheduler, start: datetime, end: datetime, step: timedelta = MIN) -> None:
+    t = start
+    while t <= end:
+        s.tick(t)
+        t += step
+
+
+def test_daily_job_runs_once_per_slot(ledger: Ledger) -> None:
+    c = Counter()
+    s = Scheduler([Job("backup", Daily("01:00", UTC), c)], ledger, notify=lambda a: None)
+    run(s, T0 + timedelta(hours=1), T0 + timedelta(hours=2))
+    assert c.runs == [T0 + timedelta(hours=1)]
+
+
+def test_first_start_before_the_slot_waits_for_it(ledger: Ledger) -> None:
+    c = Counter()
+    s = Scheduler([Job("backup", Daily("01:00", UTC), c)], ledger, notify=lambda a: None)
+    run(s, T0 + timedelta(minutes=50), T0 + timedelta(minutes=59))
+    # never run before: due for the last slot (yesterday 01:00) once, immediately
+    assert c.runs == [T0 + timedelta(minutes=50)]
+    run(s, T0 + timedelta(hours=1), T0 + timedelta(hours=1))
+    assert len(c.runs) == 2
+
+
+def test_gap_catches_up_exactly_once_and_reports_resume(ledger: Ledger) -> None:
+    c = Counter()
+    alerts: list[Alert] = []
+    s = Scheduler([Job("backup", Daily("01:00", UTC), c)], ledger, notify=alerts.append)
+    s.tick(T0 + timedelta(hours=1))
+    s.tick(T0 + timedelta(hours=31))  # PC asleep for 30 h: two slots missed
+    s.tick(T0 + timedelta(hours=31) + MIN)
+    assert c.runs == [T0 + timedelta(hours=1), T0 + timedelta(hours=31)]
+    resumed = ledger.latest_event(["ops.resumed"])
+    assert resumed is not None and resumed.payload["gap_seconds"] == 30 * 3600
+    assert [a.key for a in alerts] == ["ops.resumed"]
+
+
+def test_restart_does_not_rerun_a_done_daily_job(ledger: Ledger) -> None:
+    c = Counter()
+    jobs = [Job("report", Daily("06:00", ZoneInfo("Africa/Cairo")), c)]
+    Scheduler(jobs, ledger, notify=lambda a: None).tick(T0 + timedelta(hours=4))  # 06:00 Cairo
+    Scheduler(jobs, ledger, notify=lambda a: None).tick(T0 + timedelta(hours=5))
+    assert len(c.runs) == 1
+    ev = ledger.latest_event(["ops.job.report"])
+    assert ev is not None and ev.payload == {"ok": True, "summary": "done"}
+
+
+def test_interval_job(ledger: Ledger) -> None:
+    c = Counter()
+    s = Scheduler([Job("health", Every(timedelta(minutes=5)), c)], ledger, notify=lambda a: None)
+    run(s, T0, T0 + timedelta(minutes=12))
+    assert c.runs == [T0, T0 + 5 * MIN, T0 + 10 * MIN]
+    assert ledger.latest_event(["ops.job.health"]) is None  # interval runs are not recorded
+
+
+def test_failing_job_is_recorded_alerted_and_does_not_stop_others(ledger: Ledger) -> None:
+    bad, good = Counter(fail=True), Counter()
+    alerts: list[Alert] = []
+    s = Scheduler(
+        [Job("backup", Daily("01:00", UTC), bad), Job("report", Daily("01:00", UTC), good)],
+        ledger,
+        notify=alerts.append,
+    )
+    results = s.tick(T0 + timedelta(hours=1))
+    assert [r.ok for r in results] == [False, True]
+    assert len(good.runs) == 1
+    ev = ledger.latest_event(["ops.job.backup"])
+    assert ev is not None and ev.payload["ok"] is False
+    assert len(ev.payload["summary"]) <= 300 and "RuntimeError" in ev.payload["summary"]
+    assert [(a.level, a.key) for a in alerts] == [("critical", "job.backup")]
+    s.tick(T0 + timedelta(hours=1) + MIN)
+    assert len(bad.runs) == 1  # a failed daily job waits for its next slot
+
+
+def test_job_result_alert_is_forwarded(ledger: Ledger) -> None:
+    alerts: list[Alert] = []
+    warn = Alert(level="warning", key="x", text="careful")
+    job = Job("drift", Every(timedelta(hours=1)), lambda now: JobResult(True, "ok", [warn]))
+    Scheduler([job], ledger, notify=alerts.append).tick(T0)
+    assert alerts == [warn]
+
+
+def test_repository_ops_config_loads() -> None:
+    cfg = load_ops_config(ROOT / "config/ops/ops.yaml")
+    assert cfg.timezone == ZoneInfo("Africa/Cairo")
+    assert cfg.schedules["backup"] == Daily("01:00", ZoneInfo("UTC"))
+    assert cfg.schedules["daily_report"] == Daily("06:00", ZoneInfo("Africa/Cairo"))
+    assert cfg.schedules["health"] == Every(timedelta(minutes=5))
+    assert cfg.backup_keep == 14 and cfg.alert_repeat == timedelta(hours=6)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"every_minutes": 0}, {"at": "25:00", "tz": "UTC"}, {"at": "01:00"}, {"cron": "* * *"}],
+)
+def test_bad_schedules_are_refused(tmp_path: Path, bad: dict[str, object]) -> None:
+    import yaml
+
+    data = yaml.safe_load((ROOT / "config/ops/ops.yaml").read_text())
+    data["schedules"]["backup"] = bad
+    p = tmp_path / "ops.yaml"
+    p.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError):
+        load_ops_config(p)
+
+
+def test_unknown_keys_are_refused(tmp_path: Path) -> None:
+    import yaml
+
+    data = yaml.safe_load((ROOT / "config/ops/ops.yaml").read_text())
+    data["live_trading"] = True
+    p = tmp_path / "ops.yaml"
+    p.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError):
+        load_ops_config(p)
+
+
+class BrokenLedger:
+    """The ledger database is down: every read and write raises."""
+
+    def latest_event(self, kinds: object) -> None:
+        raise ConnectionError("db down")
+
+    def record(self, item: object) -> None:
+        raise ConnectionError("db down")
+
+
+def test_ledger_down_keeps_the_loop_and_health_running() -> None:
+    health, backup = Counter(), Counter()
+    alerts: list[Alert] = []
+    s = Scheduler(
+        [
+            Job("health", Every(timedelta(minutes=5)), health),
+            Job("backup", Daily("01:00", UTC), backup),
+        ],
+        BrokenLedger(),  # type: ignore[arg-type]
+        notify=alerts.append,
+    )
+    s.tick(T0 + timedelta(hours=1))
+    s.tick(T0 + timedelta(hours=4))  # a gap: the resume record fails too, quietly
+    assert len(health.runs) == 2  # health keeps reporting (it alerts on the database)
+    assert backup.runs == []  # a daily job is not run while its last run is unknown
+    s.start(T0)  # recording ops.started must not crash the service either
+
+
+def test_failed_daily_job_is_retried_after_the_retry_interval(ledger: Ledger) -> None:
+    calls: list[datetime] = []
+
+    def flaky(now: datetime) -> JobResult:
+        calls.append(now)
+        return JobResult(len(calls) > 1, "ok" if len(calls) > 1 else "network blip")
+
+    s = Scheduler(
+        [Job("refresh", Daily("00:30", UTC), flaky)],
+        ledger,
+        notify=lambda a: None,
+        retry_after=timedelta(minutes=30),
+    )
+    run(s, T0 + timedelta(minutes=30), T0 + timedelta(hours=2), step=5 * MIN)
+    assert calls == [T0 + timedelta(minutes=30), T0 + timedelta(minutes=60)]

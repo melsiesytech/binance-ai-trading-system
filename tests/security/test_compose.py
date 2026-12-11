@@ -28,7 +28,8 @@ def test_no_secrets_inline() -> None:
         items = env.items() if isinstance(env, dict) else (e.split("=", 1) for e in env)  # type: ignore[union-attr]
         for key, value in items:
             if re.search(r"PASSWORD|SECRET|KEY|TOKEN", str(key), re.I):
-                assert str(value).startswith("${"), f"{name}.{key} must come from the environment"
+                ok = str(value).startswith("${") or value == "" or "${" in str(value)
+                assert ok, f"{name}.{key} must come from the environment"
 
 
 def test_freqtrade_base_pinned() -> None:
@@ -95,3 +96,63 @@ def test_freqtrade_service_starts_through_guarded_launcher() -> None:
         "trading_system.integrations.freqtrade.launch",
     ]
     assert svc["command"][0] == "trade"  # type: ignore[index]
+
+
+def test_bot_waits_for_database_and_migrations() -> None:
+    services = _compose()["services"]
+    migrate = services["migrate"]
+    assert migrate["command"] == ["db", "setup"]
+    assert migrate["depends_on"] == {"db": {"condition": "service_healthy"}}
+    assert migrate.get("restart", "no") == "no"
+    assert services["freqtrade"]["depends_on"] == {
+        "db": {"condition": "service_healthy"},
+        "migrate": {"condition": "service_completed_successfully"},
+    }
+
+
+def test_owner_password_reaches_only_the_database_and_migrate() -> None:
+    """D-24: the bot and ops run as the app role. The owner password is in .env (the db
+    container needs it), so every other service blanks it over env_file."""
+    services = _compose()["services"]
+    env = services["migrate"]["environment"]
+    assert env["MIGRATION_DATABASE_URL"] == (
+        "postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+        "@db:5432/trading"
+    )
+    for name in ("freqtrade", "app"):
+        assert services[name]["environment"]["POSTGRES_PASSWORD"] == "", name
+    example = dotenv_values(ROOT / ".env.example")
+    assert example.get("POSTGRES_APP_PASSWORD")
+    assert "# DATABASE_URL=postgresql+psycopg://trading_app:" in (ROOT / ".env.example").read_text()
+
+
+def test_backup_sidecar() -> None:
+    svc = _compose()["services"]["backup"]
+    assert svc["image"] == "postgres:17"  # pg_dump matches the server version
+    assert svc["restart"] == "unless-stopped" and not svc.get("ports")
+    env = svc["environment"]
+    assert env["PGUSER"] == "trading_app"  # dumps as the add-and-read role
+    assert env["PGPASSWORD"].startswith("${POSTGRES_APP_PASSWORD")
+    assert "env_file" not in svc  # needs only its own variables
+    assert "./backups:/backups" in svc["volumes"]
+    assert "./deployment/backup/backup.sh:/backup.sh:ro" in svc["volumes"]
+
+
+def test_ops_service() -> None:
+    services = _compose()["services"]
+    svc = services["ops"]
+    assert svc["command"] == ["ops", "run"]
+    assert svc["restart"] == "unless-stopped" and not svc.get("ports")
+    assert svc["environment"]["POSTGRES_PASSWORD"] == ""  # app role only
+    assert svc["depends_on"] == services["freqtrade"]["depends_on"]
+    vols = svc["volumes"]
+    assert "ftdb:/freqtrade/user_data/db:ro" in vols  # reads Freqtrade's DB, never writes
+    assert "ftfund:/freqtrade/user_data/fundamentals" in vols
+    assert "./config/fundamentals:/freqtrade/config/fundamentals:ro" in vols
+    assert "./backups:/freqtrade/backups" in vols and "./reports:/freqtrade/reports" in vols
+
+
+def test_every_long_running_service_restarts() -> None:
+    for name, svc in _compose()["services"].items():
+        if name not in ("migrate", "app"):
+            assert svc.get("restart") == "unless-stopped", name

@@ -1,0 +1,5 @@
+# Scripts and configs run inside Linux containers: keep LF on Windows checkouts.
+* text=auto eol=lf
+*.sh text eol=lf
+*.png binary
+*.sqlite binary
