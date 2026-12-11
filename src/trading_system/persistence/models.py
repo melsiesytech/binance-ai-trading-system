@@ -34,6 +34,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from trading_system.domain.decisions import Opportunity, RiskDecision, TradeProposal
 from trading_system.domain.events import SystemEvent as SystemEventRecord
 from trading_system.domain.execution import Fill, Order, Position
+from trading_system.domain.fundamentals import FundamentalAssessment
 from trading_system.domain.intelligence import (
     FeatureSnapshot,
     RegimeClassification,
@@ -89,6 +90,7 @@ LEDGER_RECORDS: dict[str, tuple[type[Record], dict[str, str]]] = {
     "fills": (Fill, {"order_id": "orders"}),
     "positions": (Position, {"entry_order_id": "orders"}),
     "performance_records": (PerformanceRecord, {"strategy_definition_id": "strategy_definitions"}),
+    "fundamental_assessments": (FundamentalAssessment, {}),
 }
 LEDGER_TABLES: tuple[str, ...] = (*LEDGER_RECORDS, "system_events")
 TABLE_FOR: dict[type[Record], str] = {rec: name for name, (rec, _) in LEDGER_RECORDS.items()}
@@ -105,6 +107,7 @@ INDEXES: dict[str, list[tuple[str, ...]]] = {
     "orders": [("freqtrade_order_id", "recorded_at")],
     "positions": [("freqtrade_trade_id", "recorded_at")],
     "portfolio_snapshots": [("as_of",)],
+    "fundamental_assessments": [("pair", "as_of")],
 }
 
 

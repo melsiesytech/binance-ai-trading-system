@@ -263,6 +263,28 @@ def gate(
     ]
 
 
+def evidence_entries(trades: Sequence[TradeResult]) -> list[EvidenceEntry]:
+    """Expectancy in R per strategy and regime; trades without a regime are skipped."""
+    trades = [t for t in trades if t.regime in RegimeLabel.__members__]
+    out = []
+    for key, regime in sorted({(t.strategy_key, t.regime) for t in trades}):
+        rs = [
+            t.r_multiple
+            for t in trades
+            if t.strategy_key == key and t.regime == regime and t.r_multiple is not None
+        ]
+        if rs:
+            out.append(
+                EvidenceEntry(
+                    strategy_key=key,
+                    regime=regime,  # type: ignore[arg-type]
+                    expectancy_r=float(np.mean(rs)),
+                    trades=len(rs),
+                )
+            )
+    return out
+
+
 def write_evidence(path: Path, trades: Sequence[TradeResult], basis: str) -> Evidence:
     """Per strategy and regime expectancy in R, merged into ``path``: entries for the
     strategies in ``trades`` are replaced, others kept."""
@@ -275,22 +297,7 @@ def write_evidence(path: Path, trades: Sequence[TradeResult], basis: str) -> Evi
             for e in Evidence.model_validate_json(path.read_text()).entries
             if e.strategy_key not in keys
         ]
-    fresh = []
-    for key, regime in sorted({(t.strategy_key, t.regime) for t in trades}):
-        rs = [
-            t.r_multiple
-            for t in trades
-            if t.strategy_key == key and t.regime == regime and t.r_multiple is not None
-        ]
-        if rs:
-            fresh.append(
-                EvidenceEntry(
-                    strategy_key=key,
-                    regime=regime,  # type: ignore[arg-type]
-                    expectancy_r=float(np.mean(rs)),
-                    trades=len(rs),
-                )
-            )
+    fresh = evidence_entries(trades)
     evidence = Evidence(
         entries=tuple(kept + fresh), basis=basis, generated_at=datetime.now(UTC).isoformat()
     )
@@ -301,7 +308,8 @@ def write_evidence(path: Path, trades: Sequence[TradeResult], basis: str) -> Evi
 
 class HoldoutLog:
     """Append-only record of holdout use (one line per run). The holdout is used once per
-    strategy version and config; any later run on it is labelled in-sample."""
+    strategy version (BACKTESTING_AND_VALIDATION.md): any later run of that version, even
+    with changed config or code, is labelled in-sample. The config hash is kept for audit."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -313,7 +321,7 @@ class HoldoutLog:
 
     def label(self, key: str, version: str, config_hash: str) -> str:
         for u in self._uses():
-            if (u["strategy"], u["version"], u["config_hash"]) == (key, version, config_hash):
+            if (u["strategy"], u["version"]) == (key, version):
                 return f"in-sample (holdout used {u['at']})"
         return "holdout (first use)"
 
@@ -333,6 +341,18 @@ def _fmt(value: Any) -> str:
     if isinstance(value, float):
         return f"{value:.4f}"
     return "n/a" if value is None else str(value)
+
+
+def _fundamentals_coverage(
+    base_config: dict[str, Any], start: datetime, end: datetime
+) -> dict[str, str]:
+    """Which fundamentals categories the backtest range has point-in-time data for."""
+    from trading_system.intelligence.fundamentals import coverage, load_sources, source_paths
+
+    paths = source_paths(
+        _config_dir() / "fundamentals", Path(base_config["user_data_dir"]) / "fundamentals"
+    )
+    return coverage(load_sources(paths), start, end)
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -356,6 +376,19 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"{g['status']} |"
         for g in report["gate"]
     ]
+    coverage = report.get("fundamentals") or {}
+    if coverage:
+        lines += [
+            "",
+            "## Fundamentals coverage",
+            "",
+            "Block-only fundamentals apply where point-in-time data covers the range; "
+            "elsewhere the backtest ran without them.",
+            "",
+            "| Category | Coverage |",
+            "|---|---|",
+            *[f"| {k} | {v} |" for k, v in coverage.items()],
+        ]
     lines += [
         "",
         "## Metrics (base costs | stressed costs)",
@@ -595,6 +628,7 @@ def run_validation(
         "strategy": strategy_key,
         "version": version,
         "config_hash": config_hash,
+        "code_hash": item.definition.code_hash,
         "generated_at": at.isoformat(),
         "disclaimer": DISCLAIMER,
         "in_sample": insample,
@@ -604,6 +638,7 @@ def run_validation(
         "sensitivity": sensitivity,
         "gate": gate(base, stressed, periods),
         "holdout": None,
+        "fundamentals": _fundamentals_coverage(base_config, start, end),
     }
     evidence_trades = apply_slippage(base_run.trades, BASE_SLIPPAGE)
     basis = "in-sample"
@@ -612,10 +647,18 @@ def run_validation(
         label = log.label(strategy_key, version, config_hash)
         log.record(strategy_key, version, config_hash, at)
         hold_run = run_backtest(base_config, strategy_key, _range(split, end))
+        hold_stress = run_backtest(
+            base_config, strategy_key, _range(split, end), fee=BASE_FEE * FEE_STRESS
+        )
         report["holdout"] = {
             "label": label,
             "range": _range(split, end),
             "metrics": metrics_for(hold_run, split, end, BASE_SLIPPAGE),
+            "stressed": metrics_for(hold_stress, split, end, BASE_SLIPPAGE * SLIPPAGE_STRESS),
+            "evidence": [
+                e.model_dump(mode="json")
+                for e in evidence_entries(apply_slippage(hold_run.trades, BASE_SLIPPAGE))
+            ],
         }
         if label == "holdout (first use)":
             evidence_trades = apply_slippage(hold_run.trades, BASE_SLIPPAGE)

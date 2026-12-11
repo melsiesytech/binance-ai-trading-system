@@ -10,7 +10,7 @@ A retried proposal (same idempotency key) gets its stored decision back.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -83,9 +83,12 @@ class RiskGate:
         portfolio: PortfolioSnapshot,
         market: MarketSnapshot,
         now: datetime,
+        correlations: Mapping[str, Decimal] | None = None,
     ) -> RiskDecision:
+        """``correlations``: each other pair's correlation with the proposal's pair. An
+        open trade whose pair is missing counts as fully correlated (fail closed)."""
         try:
-            return self._assess(proposal, portfolio, market, now)
+            return self._assess(proposal, portfolio, market, now, correlations or {})
         except Exception as exc:  # fail closed: never an approval, never silent
             _log.error(
                 "risk_gate_fault",
@@ -115,13 +118,14 @@ class RiskGate:
         portfolio: PortfolioSnapshot,
         market: MarketSnapshot,
         now: datetime,
+        correlations: Mapping[str, Decimal],
     ) -> RiskDecision:
         config_id = self._config_id(now)
         stored = self._ledger.record(proposal)  # idempotent: a retry returns the first row
         prior = self._ledger.latest(RiskDecision, proposal_id=stored.id)
         if prior is not None:
             return self._revoke_if_stopped(prior, config_id, now)
-        context = self._context(stored, now)
+        context = self._context(stored, now, correlations)
         decision = evaluate(stored, portfolio, market, context, self._config, config_id, now)
         if self._trips_breaker(decision, context):
             drawdown = next(c for c in decision.checks if c.code == "DRAWDOWN_BREAKER")
@@ -178,7 +182,9 @@ class RiskGate:
             self._config_version_id = version.id
         return self._config_version_id
 
-    def _context(self, proposal: TradeProposal, now: datetime) -> RiskContext:
+    def _context(
+        self, proposal: TradeProposal, now: datetime, correlations: Mapping[str, Decimal]
+    ) -> RiskContext:
         ledger = self._ledger
         row = _need(ledger, StrategyDefinition, proposal.strategy_definition_id)
         strategy = ledger.latest(StrategyDefinition, strategy_key=row.strategy_key) or row
@@ -216,7 +222,11 @@ class RiskGate:
             open_trades=open_trades,
             existing_proposal_keys=frozenset(),  # a stored key returns its decision above
             recent_results=recent,
-            correlations={},  # no correlation source until Phase 6
+            correlations={
+                t.pair: correlations.get(t.pair, Decimal(1))
+                for t in open_trades
+                if t.pair != proposal.pair
+            },
             research=self._research,
         )
 

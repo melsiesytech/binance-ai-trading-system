@@ -445,3 +445,44 @@ def test_reset_sets_a_new_peak_and_the_next_proposal_passes(
     assert fresh.peak_equity == fresh.equity == Decimal("100")
     sol = g.assess(_eth_proposal(chain, "SOL/USDT"), fresh, _market("SOL/USDT"), now)
     assert sol.outcome is RiskOutcome.APPROVED, [c for c in sol.checks if not c.passed]
+
+
+def _correlation_check(d: RiskDecision) -> Any:
+    (check,) = [c for c in d.checks if c.code == "CORRELATED_EXPOSURE"]
+    return check
+
+
+def test_no_correlation_with_an_open_trade_fails_closed(
+    ledger: Ledger, chain: Chain, config: RiskConfig
+) -> None:
+    ledger.record(chain.proposal)
+    ledger.record(chain.order)
+    ledger.record(chain.position)  # an open BTC/USDT trade
+    d = _gate(ledger, config).assess(_eth_proposal(chain), chain.snapshot, _market("ETH/USDT"), T0)
+    check = _correlation_check(d)
+    assert not check.passed and check.measured == Decimal(1)
+
+
+def test_known_low_correlation_passes_the_check(
+    ledger: Ledger, chain: Chain, config: RiskConfig
+) -> None:
+    ledger.record(chain.proposal)
+    ledger.record(chain.order)
+    ledger.record(chain.position)
+    d = _gate(ledger, config).assess(
+        _eth_proposal(chain),
+        chain.snapshot,
+        _market("ETH/USDT"),
+        T0,
+        correlations={"BTC/USDT": Decimal("0.4")},
+    )
+    check = _correlation_check(d)
+    assert check.passed and check.measured == Decimal("0.4")
+    assert d.outcome is RiskOutcome.REJECTED  # one open trade at a time still binds
+
+
+def test_without_open_trades_correlation_never_binds(
+    ledger: Ledger, chain: Chain, config: RiskConfig
+) -> None:
+    d = _gate(ledger, config).assess(chain.proposal, chain.snapshot, _market(), T0)
+    assert _correlation_check(d).passed

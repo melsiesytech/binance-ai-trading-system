@@ -24,3 +24,8 @@ Rebalancing, multi-position optimisation (mean-variance, risk parity) and cash y
 - **Verified fact:** peak equity is the highest equity since the latest breaker reset; the reset stores the then-current equity as the new peak (owner decision D-27).
 - **Verified fact:** fills are mirrored from Freqtrade into the ledger (orders, fills, positions). When the ledger's open positions differ from Freqtrade's open trades the snapshot is marked inconsistent and the risk engine stops new entries.
 - **Recommendation (Claude Code call):** `available_cash` = free cash, because Freqtrade reserves a stake only after the gate approves.
+
+## Implementation status (Phase 6, 2026-12-11)
+
+- **Verified fact:** `portfolio.correlation` computes the 30-day correlation of 1h log returns between the proposal pair and every other allowlisted pair at decision time. The risk gate treats an open trade without a value as fully correlated (fail closed). It cannot bind while one position is allowed (D-25, D-35).
+- **Verified fact:** `portfolio.capital` / `evaluate capital` reports average deployed and idle share, the most the limits can deploy (one position × 25% = 25%), and sizing rejections. It only recommends; limits are owner decisions (D-12).

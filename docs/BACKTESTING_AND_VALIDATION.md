@@ -33,8 +33,14 @@ A strategy version becomes `VALIDATED` only if, on walk-forward and holdout: pro
 
 - **Verified fact:** `python -m trading_system validate --strategy KEY --datadir … --end YYYYMMDD [--holdout]` runs research backtests on the real Freqtrade backtester: in-sample (everything before the six-month holdout), its trades split into 3-month windows, fee ×2 and slippage ×3 stress, ±20% on each parameter, and the holdout only with `--holdout`.
 - **Verified fact:** the report (`reports/validation/<strategy>-<version>-<date>.md` and `.json`) contains every metric listed above, rejected proposals by check code, Monte Carlo drawdown percentiles (1,000 reshuffles), and the cash and buy-and-hold BTC comparison. It states that it is not evidence of future profit and shows each gate threshold as "provisional, owner to approve". It never changes a strategy's status.
-- **Verified fact:** holdout use is logged per strategy, version and config hash (`holdout-log.jsonl`); a second use is labelled in-sample.
+- **Verified fact:** holdout use is logged per strategy and version (`holdout-log.jsonl`, config hash kept for audit); any second run of the same version, even after a config or code change, is labelled in-sample (Phase 6 review fix, matching "once per strategy version" above).
 - **Verified fact:** `evidence.json` (per strategy and regime expectancy in R) is what ranking reads; its `basis` says in-sample or holdout.
 - **Recommendation (Claude Code call):** the windows are calendar slices of one run, not train/test refits, because the baselines have no fitted state. A true walk-forward refit is needed once ML models arrive (Phase 6).
 - **Recommendation (Claude Code call):** slippage is charged per side on each trade's stake after the run; Freqtrade fills at candle prices.
 - **Open question:** the gate thresholds (D-31) and when to spend the holdout (D-32) are owner decisions.
+
+## Implementation status (Phase 6, 2026-12-11)
+
+- **Verified fact:** reports now include `code_hash`, a stressed holdout run, holdout evidence per regime and fundamentals coverage.
+- **Verified fact:** `strategy promote` is the only way to VALIDATED. It re-checks the in-sample gate and the first-use holdout (D-36) from the report's measured values against `config/intelligence/promotion.yaml`, requires an owner reason, and records the new status with a `strategy.promoted` event holding the report's sha256 and the holdout evidence. It refuses unless `approved_sha256` in that file equals the hash of its current thresholds (D-31), so any later change to a threshold withdraws the owner's approval. A changed strategy returns to DRAFT and loses that evidence.
+- **Open question:** D-31 thresholds and D-32 holdout timing remain owner decisions.

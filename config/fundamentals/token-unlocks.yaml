@@ -1,0 +1,9 @@
+# Large scheduled token unlocks for allowlisted coins (curated by hand; owner decision
+# 2026-12-11: free sources plus curated files). Each entry: asset, unlock time (starts_at),
+# size as % of circulating supply, the time it became public (known_at) and a source URL.
+# Re-check weekly and update reviewed_at; a file older than 7 days blocks entries in dry-run.
+source: token-unlocks
+category: token_unlocks
+reviewed_at: 2026-12-11T00:00:00Z
+covers_from: 2026-12-11T00:00:00Z
+observations: []

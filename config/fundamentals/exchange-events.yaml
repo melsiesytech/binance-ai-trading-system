@@ -1,0 +1,8 @@
+# Manual exchange events (delisting or monitoring-tag notices, deposit/withdrawal
+# suspensions) that the automatic announcements cache may miss. A notice blocks its coin
+# from known_at until ends_at (or forever when ends_at is empty).
+source: exchange-events
+category: exchange_events
+reviewed_at: 2026-12-11T00:00:00Z
+covers_from: 2026-12-11T00:00:00Z
+observations: []

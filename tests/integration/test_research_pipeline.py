@@ -17,8 +17,15 @@ from trading_system.config.risk import load_risk_config
 from trading_system.domain.decisions import TradeProposal
 from trading_system.domain.enums import DataQualityStatus, OrderSide, PositionStatus, RiskOutcome
 from trading_system.domain.execution import Order, Position
+from trading_system.domain.fundamentals import FundamentalAssessment
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.integrations.freqtrade import pipeline as pl
+from trading_system.intelligence.fundamentals import (
+    FundamentalsView,
+    Observation,
+    SourceFile,
+    load_policy,
+)
 from trading_system.intelligence.regime.rules import load_regime_config
 from trading_system.intelligence.selection import Evidence
 from trading_system.persistence.db import make_engine
@@ -34,6 +41,28 @@ REGISTRY = load_registry(ROOT / "config" / "strategies")
 REGIME = load_regime_config(ROOT / "config" / "intelligence" / "regime.yaml")
 RISK = load_risk_config(ROOT / "config" / "risk" / "provisional.yaml")
 PAIRS = ("BTC/USDT", "ETH/USDT")
+POLICY = load_policy(ROOT / "config" / "fundamentals" / "policy.yaml")
+
+
+def macro_source(*events: datetime) -> list[SourceFile]:
+    return [
+        SourceFile(
+            source="macro-calendar",
+            category="macro",
+            reviewed_at=datetime(2024, 12, 1, tzinfo=UTC),
+            observations=tuple(
+                Observation(
+                    known_at=t - timedelta(days=30), starts_at=t, detail="US CPI", source="test"
+                )
+                for t in events
+            ),
+            sha256="f" * 64,
+        )
+    ]
+
+
+def clear_view(research: bool = True) -> FundamentalsView:
+    return FundamentalsView(lambda: macro_source(), POLICY, research=research)
 
 
 def uptrend(start: float, n: int = 1400, seed: int = 1, phase: float = 0.0) -> pd.DataFrame:
@@ -109,6 +138,7 @@ def source(
     frames: dict[str, pd.DataFrame] | None = None,
     wallet: Wallet | None = None,
     evidence: Evidence | None = None,
+    fundamentals: FundamentalsView | None = None,
 ) -> pl.PipelineProposalSource:
     gate = RiskGate(ledger, RISK, PAIRS, trading_mode="paper", research=research)
     book = pl.SyntheticBook(market, half_spread=0.0002, est_slippage=0.0005)
@@ -123,6 +153,7 @@ def source(
         PAIRS,
         timeframe="1h",
         evidence=evidence,
+        fundamentals=fundamentals or clear_view(research),
     )
 
 
@@ -281,9 +312,10 @@ def test_strict_mode_never_approves_a_draft(ledger: Ledger) -> None:
             ]
         }
     )
-    d = source(ledger, research=False, frames=lone("BTC/USDT"), evidence=ev).decision_for(
-        "BTC/USDT", candle, now
-    )
+    # dry-run ignores evidence files; force evidence in to prove the gate still refuses
+    strict = source(ledger, research=False, frames=lone("BTC/USDT"), evidence=ev)
+    strict.current_evidence = lambda now: ev  # type: ignore[method-assign]
+    d = strict.decision_for("BTC/USDT", candle, now)
     assert d is not None and d.outcome is RiskOutcome.REJECTED
     assert any(c.code == "STRATEGY_ELIGIBLE" and not c.passed for c in d.checks)
 
@@ -316,7 +348,14 @@ def test_broken_frame_provider_gives_none(ledger: Ledger) -> None:
 
     gate = RiskGate(ledger, RISK, PAIRS, trading_mode="paper", research=True)
     src = pl.PipelineProposalSource(
-        ledger, gate, REGISTRY, boom, Wallet(), pl.SyntheticBook(market, 0.0002, 0.0005), PAIRS
+        ledger,
+        gate,
+        REGISTRY,
+        boom,
+        Wallet(),
+        pl.SyntheticBook(market, 0.0002, 0.0005),
+        PAIRS,
+        fundamentals=clear_view(),
     )
     t = datetime(2025, 2, 1, tzinfo=UTC)
     with pytest.raises(RuntimeError):
@@ -506,3 +545,122 @@ def test_one_snapshot_per_candle(ledger: Ledger) -> None:
     assert a.id == b.id
     c = src.record_snapshot(t + timedelta(hours=1, seconds=1))
     assert c.id != a.id
+
+
+def test_fundamental_block_rejects_and_is_recorded(ledger: Ledger) -> None:
+    candle = first_selected("BTC/USDT")["date"].to_pydatetime()
+    now = candle + timedelta(hours=1, seconds=5)
+    view = FundamentalsView(
+        lambda: macro_source(now + timedelta(minutes=30)), POLICY, research=True
+    )
+    d = source(ledger, frames=lone("BTC/USDT"), fundamentals=view).decision_for(
+        "BTC/USDT", candle, now
+    )
+    assert d is not None and d.outcome is RiskOutcome.REJECTED
+    (check,) = [c for c in d.checks if c.code == "FUNDAMENTAL_BLOCK"]
+    assert not check.passed and "macro" in check.detail
+    stored = ledger.latest(FundamentalAssessment, pair="BTC/USDT")
+    assert stored is not None and stored.flags["macro"] == "BLOCK" and stored.as_of == now
+
+
+def test_unreadable_sources_in_dry_run_block_every_category(ledger: Ledger) -> None:
+    def broken() -> list[SourceFile]:
+        raise OSError("disk gone")
+
+    view = FundamentalsView(broken, POLICY, research=False)
+    a = view.assess("BTC/USDT", datetime(2026, 6, 1, tzinfo=UTC))
+    assert set(a.flags.values()) == {"UNKNOWN"}
+    assert all("disk gone" in r for r in a.reasons.values())
+
+
+def test_unreadable_sources_in_research_refuse_to_start() -> None:
+    def broken() -> list[SourceFile]:
+        raise OSError("disk gone")
+
+    with pytest.raises(OSError, match="disk gone"):
+        FundamentalsView(broken, POLICY, research=True)
+
+
+def test_correlations_with_every_other_pair_reach_the_gate(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candle = first_selected("BTC/USDT")["date"].to_pydatetime()
+    src = source(ledger)
+    seen: dict[str, Any] = {}
+    real = RiskGate.assess
+
+    def spy(self: RiskGate, *args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs.get("correlations") or {})
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(RiskGate, "assess", spy)
+    d = src.decision_for("BTC/USDT", candle, candle + timedelta(hours=1, seconds=5))
+    assert d is not None
+    assert set(seen) == {"ETH/USDT"}
+    assert Decimal(-1) <= seen["ETH/USDT"] <= Decimal(1)
+
+
+def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: Path) -> None:
+    import json
+
+    from trading_system.domain.enums import RegimeLabel, StrategyStatus
+    from trading_system.domain.intelligence import StrategyDefinition, transition
+    from trading_system.domain.versions import ConfigVersion
+    from trading_system.strategies import promotion as pr
+
+    file_evidence = Evidence.model_validate(
+        {
+            "entries": [
+                {
+                    "strategy_key": "range-reversion",
+                    "regime": "RANGE",
+                    "expectancy_r": 9.0,
+                    "trades": 99,
+                }
+            ],
+            "basis": "in-sample",
+        }
+    )
+    src = source(ledger, research=False, evidence=file_evidence)
+    t = datetime(2026, 12, 11, tzinfo=UTC)
+    src.current_registry(t)
+    assert src.current_evidence(t).entries == ()  # the file is ignored outside research
+    row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+    assert row is not None
+    row = ledger.record(transition(row, StrategyStatus.BACKTESTED, t + timedelta(seconds=1)))
+    cv = ledger.get(ConfigVersion, row.config_version_id)
+    assert cv is not None
+    report = tmp_path / "r.json"
+    report.write_text(
+        json.dumps(
+            {
+                "strategy": "trend-pullback",
+                "version": row.version,
+                "config_hash": cv.config_hash,
+                "code_hash": row.code_hash,
+                "base": {"trades": 80, "max_trade_share": 0.1},
+                "stressed": {"profit_factor": 1.5, "max_drawdown": 0.01},
+                "windows": [{"expectancy_r": 0.1}, {"expectancy_r": 0.1}],
+                "holdout": {
+                    "label": "holdout (first use)",
+                    "metrics": {"expectancy_r": 0.2},
+                    "stressed": {"profit_factor": 1.5, "max_drawdown": 0.01},
+                    "evidence": [
+                        {
+                            "strategy_key": "trend-pullback",
+                            "regime": "TREND_UP",
+                            "expectancy_r": 0.2,
+                            "trades": 30,
+                        }
+                    ],
+                },
+            }
+        )
+    )
+    shipped = pr.load_promotion(ROOT / "config/intelligence/promotion.yaml")
+    cfg = shipped.model_copy(update={"approved_sha256": shipped.thresholds_sha256()})
+    pr.promote(ledger, "trend-pullback", report, "test", cfg, t + timedelta(seconds=2))
+    ev = src.current_evidence(t + timedelta(seconds=3))
+    assert [e.strategy_key for e in ev.entries] == ["trend-pullback"]
+    assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 30  # type: ignore[union-attr]
+    assert source(ledger, evidence=file_evidence).current_evidence(t) == file_evidence  # research

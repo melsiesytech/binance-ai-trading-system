@@ -53,9 +53,31 @@ def test_validate_writes_a_complete_report(
     assert {g["status"] for g in first["gate"]} == {"provisional, owner to approve"}
     assert len(first["sensitivity"]) == 2 * len(registry["trend-pullback"].params)
     assert first["holdout"]["label"] == "holdout (first use)"
+    assert first["code_hash"] == registry["trend-pullback"].definition.code_hash
+    hold = first["holdout"]
+    assert {"profit_factor", "max_drawdown"} <= set(hold["stressed"])
+    assert hold["stressed"]["fees"] > hold["metrics"]["fees"]
+    assert hold["evidence"] and {e["strategy_key"] for e in hold["evidence"]} == {"trend-pullback"}
+    # the promotion check reads every field it needs from a real report
+    from trading_system.domain.enums import StrategyStatus
+    from trading_system.strategies.promotion import check_promotion, load_promotion
+
+    current = registry["trend-pullback"].definition.model_copy(
+        update={"status": StrategyStatus.BACKTESTED}
+    )
+    cfg = load_promotion(ROOT / "config/intelligence/promotion.yaml")
+    reasons = check_promotion(first, current, first["config_hash"], cfg)
+    assert not any("malformed" in r or "does not match" in r for r in reasons), reasons
+    # 2025 data: no fundamentals source covers it, and the report says so
+    assert first["fundamentals"] == {
+        "exchange_events": "not covered",
+        "token_unlocks": "not covered",
+        "macro": "not covered",
+    }
     md, js = Path(first["paths"][1]), Path(first["paths"][0])
     assert md.name == "trend-pullback-1.0.0-20261211.md"
     assert "not evidence of future profit" in md.read_text()
+    assert "Fundamentals coverage" in md.read_text()
     assert json.loads(js.read_text())["base"]["trades"] == first["base"]["trades"]
     log = (out / "holdout-log.jsonl").read_text().splitlines()
     assert len(log) == 1 and json.loads(log[0])["strategy"] == "trend-pullback"

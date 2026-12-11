@@ -129,10 +129,11 @@ class Ledger:
     def recorded_since(self, model: type[R], since: datetime, **filters: Any) -> list[R]:
         """Rows recorded at or after ``since`` matching the filters, newest first."""
         table = _table(model)
-        query = select(table).where(table.c.recorded_at >= since)
+        at = table.c[_RENAME.get(model, {}).get("recorded_at", "recorded_at")]
+        query = select(table).where(at >= since)
         for name, value in filters.items():
             query = query.where(table.c[name] == value)
-        query = query.order_by(table.c.recorded_at.desc(), table.c.id.desc())
+        query = query.order_by(at.desc(), table.c.id.desc())
         with self._engine.connect() as conn:
             return [from_row(model, row) for row in conn.execute(query)]
 

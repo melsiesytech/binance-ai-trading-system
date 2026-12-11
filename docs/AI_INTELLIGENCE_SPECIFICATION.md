@@ -69,3 +69,11 @@ Every model/ruleset has a `ModelVersion` (code hash, training window, features, 
 - **Verified fact:** ranking implements `score = expected_edge × regime_confidence × liquidity_factor − cost_penalty` with the details of D-30. Outside research, no evidence means no trade, and a tie for first place means no trade. In research without evidence the score is `regime_confidence × liquidity_factor` (recorded with the opportunity) so research runs have an order.
 - **Verified fact:** with one open trade allowed, only the top candidate across all pairs at a candle becomes a proposal.
 - **Assumption:** rule-based regimes are a baseline; ML regime models wait for Phase 6 and a walk-forward pipeline (see BACKTESTING_AND_VALIDATION.md).
+
+## Implementation status (Phase 6, 2026-12-11)
+
+- **Owner decision (2026-12-11):** fundamentals come from free sources plus curated files.
+- **Verified fact:** `trading_system.intelligence.fundamentals` assesses macro, token-unlock and exchange-event categories per pair and decision time. Flags are CLEAR, BLOCK or UNKNOWN and reach only the `FUNDAMENTAL_BLOCK` risk check. Observations are used only when `known_at` ≤ decision time (property-tested). Dry-run: a missing, stale or unreadable source → UNKNOWN → no entry. Backtests: no staleness; categories without coverage are listed in the validation report. Every assessment is stored (`fundamental_assessments`).
+- **Recommendation (Claude Code calls):** thresholds D-33; announcements source D-34 (assumption); macro calendar coverage D-37.
+- **Verified fact:** `intelligence.evaluation` reports label stability (flip rate), forward return and volatility per label, a rank-based separation score, strategy expectancy by regime and ranking calibration (Spearman, quintiles). The walk-forward harness refits a model per fold on earlier data only; the rule baseline is the only model. Reports change nothing.
+- **Not done (by design):** no ML model, no `context_score`, no LLM news flags. They need point-in-time history and must beat the rules walk-forward first.

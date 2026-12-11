@@ -1,0 +1,22 @@
+{
+  "code": "000000",
+  "message": null,
+  "data": {
+    "catalogs": [
+      {
+        "catalogId": 161,
+        "catalogName": "Delisting",
+        "articles": [
+          {"id": 1, "code": "a1", "title": "Binance Will Delist XRP and FOO on 2026-12-20", "releaseDate": 1765450800000},
+          {"id": 2, "code": "a2", "title": "Binance Will Extend Monitoring Tag to Include ADA", "releaseDate": 1765364400000},
+          {"id": 3, "code": "a3", "title": "Binance Will Delist BTC/BNB, ETH/BNB and BAR/USDT Spot Trading Pairs", "releaseDate": 1765278000000},
+          {"id": 4, "code": "a4", "title": "Binance Margin Will Delist SOL/FDUSD Cross Margin Pair", "releaseDate": 1765191600000},
+          {"id": 5, "code": "a5", "title": "Binance Futures Will Delist USDⓈ-M LINKUSDC Perpetual Contract", "releaseDate": 1765105200000},
+          {"id": 6, "code": "a6", "title": "Binance Will Delist SOLV on 2026-12-30", "releaseDate": 1765018800000},
+          {"id": 7, "code": "a7", "title": "Binance Will Delist the AVAX/USDT Spot Trading Pair", "releaseDate": 1764932400000}
+        ]
+      }
+    ]
+  },
+  "success": true
+}

@@ -84,6 +84,34 @@ uv run python -m trading_system risk breaker-reset --reason "what you reviewed"
 ```
 **Success looks like:** one line of JSON. A reason is required; a breaker reset is refused if the breaker is not tripped. To stop new entries in the running bot right now, use **Stop buying** (`/stopentry`) in FreqUI; open trades keep their exits.
 
+## 7. Fundamentals, promotion and evaluation (Phase 6)
+
+**Fundamentals refresh (daily).** In dry-run, entries are blocked when the announcements cache is older than 24 hours, so refresh it once a day:
+
+```powershell
+docker compose exec freqtrade python -m trading_system fundamentals refresh --out /freqtrade/user_data/fundamentals/announcements.json --allowlist /freqtrade/config/freqtrade/pairs.json
+```
+**Success looks like:** JSON with `reviewed_at` and any delisting or monitoring notices for your pairs. An `error` means the cache was not changed; entries stay blocked once it is a day old. Review `config/fundamentals/token-unlocks.yaml` weekly (add large unlocks for your coins and update `reviewed_at`); the bot reads that folder directly, no rebuild needed. Phase 7 will schedule the refresh. The macro calendar (`config/fundamentals/macro.yaml`) covers 2026-01-01 to 2027-12-31 and has no age limit; after 2027-12-31 every dry-run entry is blocked until you add 2028 dates to `scripts/build_macro_calendar.py` from the BLS and Federal Reserve schedules and run `uv run python scripts/build_macro_calendar.py`.
+
+**Strategy status (owner only, a reason is always required).**
+
+```powershell
+uv run python -m trading_system strategy status
+uv run python -m trading_system strategy mark-backtested trend-pullback --report reports\validation\trend-pullback-1.0.0-YYYYMMDD.json --reason "report reviewed"
+uv run python -m trading_system strategy promote trend-pullback --report reports\validation\trend-pullback-1.0.0-YYYYMMDD.json --reason "holdout passed"
+uv run python -m trading_system strategy suspend trend-pullback --reason "why"
+```
+`promote` refuses until you approve the gate thresholds (D-31: run `python -m trading_system strategy thresholds-hash` and copy the value to `approved_sha256` in `config/intelligence/promotion.yaml`; changing any threshold later withdraws the approval), and also when the report is for another version, config or code, when the holdout was already used, or when either gate fails. It prints every reason.
+
+**Evaluation reports (change nothing).**
+
+```powershell
+uv run python -m trading_system evaluate regime --datadir user_data\data\binance
+uv run python -m trading_system evaluate trades --ledger sqlite:///user_data/research/RUN.sqlite
+uv run python -m trading_system evaluate capital
+```
+Each writes a JSON report under `reports\evaluation\`.
+
 ## Safety notes
 
 - The bot refuses to start if anything would allow real trading: `dry_run` off, exchange keys present, futures or margin, manual force-entry, more than one open trade, pairs outside the reviewed list, or the API open beyond this computer. This includes settings passed through `FREQTRADE__…` environment variables.

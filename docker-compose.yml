@@ -45,6 +45,10 @@ services:
     volumes:
       - ftdata:/freqtrade/user_data/data
       - ftdb:/freqtrade/user_data/db
+      # announcements cache, refreshed daily (runbook §7)
+      - ftfund:/freqtrade/user_data/fundamentals
+      # curated fundamentals files: edits apply without rebuilding the image
+      - ./config/fundamentals:/freqtrade/config/fundamentals:ro
     ports:
       - "127.0.0.1:8080:8080"
 
@@ -52,3 +56,4 @@ volumes:
   pgdata:
   ftdata:
   ftdb:
+  ftfund:

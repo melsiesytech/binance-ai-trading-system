@@ -78,3 +78,7 @@ On risk-engine error, stale data, inconsistent balances or uncertain order state
 ## Evaluation
 
 Report maximum drawdown, expectancy, profit factor, Sharpe/Sortino, exposure, turnover, fees, slippage, win/loss distribution, rejected-proposal counts by reason, and out-of-sample performance. Never select on win rate or total return alone.
+
+## Implementation status (Phase 6, 2026-12-11)
+
+- **Verified fact:** `FUNDAMENTAL_BLOCK` now receives real assessments (block-only; UNKNOWN blocks). `CORRELATED_EXPOSURE` now receives correlations via `RiskGate.assess(..., correlations=)`; an open trade without a value counts as 1.0. Engine thresholds unchanged.

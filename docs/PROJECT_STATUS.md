@@ -86,5 +86,22 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 - No strategy is validated, so dry-run still makes zero trades. Promotion needs the owner's logged decision (D-31, D-32).
 - Correlation data and ML models (Phase 6).
 
+## Phase 6 implementation status (2026-12-11, branch feat/phase-6-intelligence, uncommitted)
+
+Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selection, portfolio intelligence.
+
+**Implemented and tested** (verified fact: unit, integration on SQLite and PostgreSQL, and contract tests on the real Freqtrade 2026.11 backtester)
+- Block-only fundamentals (owner decision 2026-12-11: free sources plus curated files) wired into `FUNDAMENTAL_BLOCK`; point-in-time in backtests, fail closed in dry-run.
+- Pair correlation reaches the risk gate.
+- Owner-only promotion workflow; dry-run evidence only from promotions.
+- Evaluation reports for regimes, ranking calibration, strategy results by regime and capital use; walk-forward harness.
+
+**Not yet**
+- The announcements endpoint is an assumption (the sandbox cannot reach binance.com); the owner checks `fundamentals refresh` on their computer.
+- Macro calendar covers 2026–2027 only; earlier backtests report macro as "not covered".
+- Token unlocks file is empty and must be curated weekly (D-33).
+- Promotion thresholds need owner approval (D-31); no strategy can be promoted until then.
+- No ML model: only the harness and the rule baseline (by design).
+
 ## Next milestone
-Owner reviews Phase 5 and runs the validation commands on real data; then Phase 6 (intelligence foundation).
+Owner reviews Phase 6, runs `validate`, `evaluate regime` and `fundamentals refresh` on real data, and decides D-31 and D-32; then Phase 7 (continuous paper trading).
