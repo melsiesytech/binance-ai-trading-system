@@ -13,6 +13,7 @@ from trading_system.config.settings import ConfigurationError, load_app_settings
 from trading_system.core.logging import configure_logging
 from trading_system.monitoring.health import check_health
 from trading_system.persistence.db import make_engine
+from trading_system.persistence.ledger import Ledger
 
 
 def _health() -> int:
@@ -52,6 +53,37 @@ def _data_quality(
     return 0 if all_ok else 1
 
 
+def _risk(args: argparse.Namespace) -> int:
+    from trading_system.risk import controls
+
+    try:
+        settings = load_app_settings(env_file=Path(".env") if Path(".env").is_file() else None)
+        engine = make_engine(settings.database_url.get_secret_value())
+    except Exception as exc:  # never print the URL
+        print(json.dumps({"error": f"configuration: {type(exc).__name__}"}))
+        return 1
+    ledger = Ledger(engine)
+    try:
+        if args.risk_command == "status":
+            report = controls.status(ledger)
+            print(json.dumps(report))
+            return 0 if report["readable"] else 1
+        now = datetime.now(UTC)
+        if args.risk_command == "emergency-stop":
+            event = controls.set_emergency_stop(ledger, args.state == "on", args.reason, now)
+        else:
+            event = controls.reset_breaker(ledger, args.reason, now)
+    except controls.ControlError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps({"event": event.kind, "id": str(event.id), "at": event.recorded_at.isoformat()})
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="trading_system")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -63,6 +95,14 @@ def main(argv: list[str] | None = None) -> int:
     dq.add_argument(
         "--allowlist", type=Path, default=None, help="pairs.json; missing pairs fail the check"
     )
+    risk = sub.add_parser("risk", help="emergency stop and drawdown breaker (owner only)")
+    risk_sub = risk.add_subparsers(dest="risk_command", required=True)
+    risk_sub.add_parser("status", help="show emergency stop and breaker state")
+    stop = risk_sub.add_parser("emergency-stop", help="set or clear the global emergency stop")
+    stop.add_argument("state", choices=["on", "off"])
+    stop.add_argument("--reason", required=True)
+    reset = risk_sub.add_parser("breaker-reset", help="reset a tripped drawdown breaker")
+    reset.add_argument("--reason", required=True)
     args = parser.parse_args(argv)
     if args.command == "health":
         return _health()
@@ -70,6 +110,8 @@ def main(argv: list[str] | None = None) -> int:
         return _data_quality(
             args.datadir, args.timeframe, args.now or datetime.now(UTC), args.allowlist
         )
+    if args.command == "risk":
+        return _risk(args)
     return 2  # pragma: no cover
 
 

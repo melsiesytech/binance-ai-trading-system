@@ -13,3 +13,12 @@ max_allocation_per_asset: "0.25"
 max_total_exposure: "0.50"
 max_concurrent_positions: 1
 paper_wallet_usdt: "100"
+# Phase 4 additions. Values copied from docs/RISK_MANAGEMENT_SPECIFICATION.md ("Mandatory
+# checks", sizing section); slippage_limit 0.1% is an owner decision (2026-12-11). All
+# provisional.
+spread_limit: "0.0015"
+slippage_limit: "0.001"
+round_trip_fee: "0.002"
+consecutive_loss_limit: 3
+consecutive_loss_cooldown_hours: 24
+data_grace_seconds: 120

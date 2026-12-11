@@ -9,6 +9,7 @@ from trading_system.config.risk import RiskConfig, config_hash, load_risk_config
 
 ROOT = Path(__file__).resolve().parents[3]
 PROVISIONAL = ROOT / "config" / "risk" / "provisional.yaml"
+PINNED_HASH = "ffce93fd1ace2872cd74a12927127610abed8828b3d0da67b664cba2b4712e90"
 FRACTIONS = [
     "risk_per_trade",
     "daily_loss_limit",
@@ -119,3 +120,51 @@ def test_unquoted_numbers_rejected(value: object) -> None:
 def test_max_positions_must_be_plain_int(value: object) -> None:
     with pytest.raises(ValidationError):
         RiskConfig.model_validate(_raw() | {"max_concurrent_positions": value})
+
+
+# --- Phase 4 keys (values copied from the risk spec; slippage = owner decision) -------
+
+NEW_KEYS = {
+    "spread_limit": Decimal("0.0015"),
+    "slippage_limit": Decimal("0.001"),
+    "round_trip_fee": Decimal("0.002"),
+    "consecutive_loss_limit": 3,
+    "consecutive_loss_cooldown_hours": 24,
+    "data_grace_seconds": 120,
+}
+
+
+def test_phase4_values_verbatim() -> None:
+    cfg = load_risk_config(PROVISIONAL)
+    for key, value in NEW_KEYS.items():
+        assert getattr(cfg, key) == value, key
+
+
+@pytest.mark.parametrize("key", list(NEW_KEYS))
+def test_phase4_key_required(tmp_path: Path, key: str) -> None:
+    data = _raw()
+    del data[key]
+    with pytest.raises(ValidationError):
+        load_risk_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    "key, bad",
+    [
+        ("spread_limit", 0.0015),
+        ("slippage_limit", "0.02"),
+        ("round_trip_fee", "0.03"),
+        ("consecutive_loss_limit", "3"),
+        ("consecutive_loss_limit", 0),
+        ("consecutive_loss_cooldown_hours", 0),
+        ("data_grace_seconds", -1),
+    ],
+)
+def test_phase4_bad_values_refused(tmp_path: Path, key: str, bad: object) -> None:
+    with pytest.raises(ValidationError):
+        load_risk_config(_write(tmp_path, _raw() | {key: bad}))
+
+
+def test_config_hash_pinned() -> None:
+    # Any change to the shipped limits changes this hash; update it only with owner approval.
+    assert config_hash(load_risk_config(PROVISIONAL)) == PINNED_HASH

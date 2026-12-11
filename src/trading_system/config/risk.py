@@ -56,6 +56,13 @@ class RiskConfig(BaseModel):
     max_total_exposure: Fraction
     max_concurrent_positions: Annotated[int, BeforeValidator(_plain_int), Field(ge=1)]
     paper_wallet_usdt: Annotated[Decimal, BeforeValidator(_quoted), Field(gt=0)]
+    # Phase 4 (values from the risk specification; slippage_limit: owner decision 2026-12-11)
+    spread_limit: Annotated[Decimal, BeforeValidator(_quoted), Field(gt=0, le=Decimal("0.01"))]
+    slippage_limit: Annotated[Decimal, BeforeValidator(_quoted), Field(gt=0, le=Decimal("0.01"))]
+    round_trip_fee: Annotated[Decimal, BeforeValidator(_quoted), Field(ge=0, le=Decimal("0.01"))]
+    consecutive_loss_limit: Annotated[int, BeforeValidator(_plain_int), Field(ge=1)]
+    consecutive_loss_cooldown_hours: Annotated[int, BeforeValidator(_plain_int), Field(ge=1)]
+    data_grace_seconds: Annotated[int, BeforeValidator(_plain_int), Field(ge=0, le=3600)]
 
     @model_validator(mode="after")
     def _ordering(self) -> RiskConfig:

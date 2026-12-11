@@ -42,7 +42,7 @@ docker compose run --rm --entrypoint python freqtrade -m trading_system data-qua
 ```powershell
 docker compose run --rm freqtrade backtesting --config /freqtrade/config/freqtrade/config.json --strategy ConductorStrategy --timerange 20250101-20251201 --export none
 ```
-**Success looks like:** a results table with **0 trades**. This is correct: the strategy is empty and the risk engine does not exist yet, so every entry is refused.
+**Success looks like:** a results table with **0 trades**. This is correct: no strategy proposes trades yet (Phase 5), so the risk engine approves nothing and every entry is refused.
 
 ## 4. Start paper trading (dry-run)
 
@@ -60,6 +60,18 @@ Open **http://127.0.0.1:8080** in your browser and log in with the username and 
 docker compose down
 ```
 Your downloaded data and the paper-trading database stay in Docker volumes. `docker compose down -v` deletes them.
+
+## 6. Emergency stop and breaker (owner commands)
+
+Today the bot never enters a trade, so these do not change what it does yet; from Phase 5 every entry checks them. They need the project database (`DATABASE_URL` in `.env`, created with `uv run alembic upgrade head`).
+
+```powershell
+uv run python -m trading_system risk status
+uv run python -m trading_system risk emergency-stop on --reason "why you stopped it"
+uv run python -m trading_system risk emergency-stop off --reason "why it is safe again"
+uv run python -m trading_system risk breaker-reset --reason "what you reviewed"
+```
+**Success looks like:** one line of JSON. A reason is required; a breaker reset is refused if the breaker is not tripped. To stop new entries in the running bot right now, use **Stop buying** (`/stopentry`) in FreqUI; open trades keep their exits.
 
 ## Safety notes
 

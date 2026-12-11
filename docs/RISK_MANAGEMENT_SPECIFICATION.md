@@ -14,6 +14,16 @@ The deterministic risk engine is the final authority over every entry. AI models
 - **Two-step use:** `custom_stake_amount` asks for a size; `confirm_trade_entry` re-evaluates the **final** amount × rate, since Freqtrade may round or bump the stake.
 - **Audit:** every decision is written to the ledger with inputs, config hash and engine version before the adapter returns. The record (`RiskDecision`, Phase 3) holds the proposal ID, the `ConfigVersion` ID (with the risk-config hash), engine version, outcome, every check with code, pass/fail, measured value and limit, and `approved_notional`. The record itself refuses an `APPROVED` outcome with any failed check or without a notional, and any other outcome without a failed check.
 
+## Implementation status (2026-12-11, Phase 4, uncommitted)
+
+Verified fact (tests): implemented in `trading_system.risk` with 100% branch coverage enforced in CI.
+- `risk/sizing.py` — position size as below; `risk/engine.py` — pure `evaluate(proposal, portfolio, market, context, config, config_version_id, now)`, engine version 1.0.0. `RiskContext` carries the facts the spec's checks need (strategy, regime, allowlist, emergency stop, breaker latch, open trades, recent results, fundamental flags).
+- `risk/controls.py` — emergency stop and latched drawdown breaker as ledger `SystemEvent`s (`risk.emergency_stop.set|cleared`, `risk.breaker.tripped|reset`); state survives restarts; an unreadable ledger counts as stop set and breaker latched. Owner commands: `python -m trading_system risk status | emergency-stop on|off --reason … | breaker-reset --reason …`.
+- `risk/service.py` — `RiskGate` builds the context from the ledger, records the decision (and any breaker trip) before returning; a retried proposal gets its stored decision; any failure returns an unrecorded `REJECTED / RISK_ENGINE_FAULT`.
+- `integrations/freqtrade/risk_bridge.py` — `custom_stake_amount` returns the approved notional for the pair's signal candle; `confirm_trade_entry` re-checks the final amount × rate (≤ approved × 1.0001 and ≥ the pair minimum). Contract tests on the real backtester show Freqtrade's stake bump is refused. No component proposes trades until Phase 5, so the system still makes zero trades.
+
+Implementation choices (recommendation, Claude Code; owner may revise): a loss limit stops at the limit (loss ≥ limit); a stale proposal (not on the last closed candle) and an expired regime classification are refused; the correlated-exposure threshold is 0.8 (provisional constant, not yet a config key; cannot bind at one position); the check code for the minimum is `MIN_NOTIONAL`. After the final review: a stored approval is re-checked against the emergency stop and breaker on every retry and revoked (new recorded decision) if either is set; approvals from the last candle without a filled position count as pending positions; `confirm_trade_entry` also refuses a fill rate more than the slippage limit above the sized entry price, so the stop distance cannot widen past the risk budget.
+
 ## Configured limits
 
 Values are **simulation-only provisional defaults** unless marked as an owner decision. They must never change silently.
@@ -28,6 +38,11 @@ Values are **simulation-only provisional defaults** unless marked as an owner de
 | Max allocation per asset | 25% | Provisional | position notional ÷ equity |
 | Max total deployed exposure | 50% | Provisional | sum of open notionals ÷ equity |
 | Paper wallet | 100 USDT | Owner intent 2026-12-11 (willing to top up to $100) | — |
+| Spread limit | 0.15% | Provisional | `(ask − bid) ÷ mid` |
+| Slippage limit | 0.1% | **Owner decision 2026-12-11** (provisional value) | estimated slippage of the entry |
+| Round-trip fee assumption | 0.2% | Provisional | added to the stop distance in sizing |
+| Consecutive-loss cooldown | 3 losses → 24 h | Provisional | newest closed positions; pause from the last loss |
+| Data grace | 120 s | Provisional | last closed candle may be one candle + grace old |
 
 Position size: `notional = min(risk_budget ÷ (stop_distance + round_trip_fee), per_asset_cap × equity, exposure_headroom, available_balance)`, rounded **down** to the exchange step size. If the result is below the exchange minimum notional, the decision is `REJECTED / BELOW_MIN_NOTIONAL`. The engine never rounds up to reach the minimum.
 
