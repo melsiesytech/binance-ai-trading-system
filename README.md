@@ -31,6 +31,7 @@ A private, modular AI-assisted **Binance Spot** trading system for the owner's o
 - [Implementation roadmap](docs/IMPLEMENTATION_ROADMAP.md)
 - [Open decisions](docs/OPEN_TECHNICAL_DECISIONS.md)
 - [Changelog](docs/CHANGELOG.md)
+- [Operations runbook (paper trading on your computer)](docs/OPERATIONS_RUNBOOK.md)
 - [First Claude Code task](docs/CLAUDE_CODE_FIRST_TASK.md)
 
 ## Setup (development)

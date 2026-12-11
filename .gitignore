@@ -37,3 +37,7 @@ Thumbs.db
 
 # Superpowers scratch
 .superpowers/
+
+# Freqtrade user data: only strategies are versioned
+user_data/*
+!user_data/strategies/

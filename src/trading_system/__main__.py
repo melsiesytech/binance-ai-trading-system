@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from trading_system.config.safety import UnsafeConfigurationError
@@ -35,13 +36,40 @@ def _health() -> int:
     return 0 if report.healthy else 1
 
 
+def _data_quality(
+    datadir: Path, timeframe: str, now: datetime, allowlist: Path | None = None
+) -> int:
+    from trading_system.data.quality import DataStatus, assess_directory
+
+    expected: list[str] | None = None
+    if allowlist is not None:
+        from trading_system.integrations.freqtrade.guard import load_allowlist  # pure Python
+
+        expected = load_allowlist(allowlist)
+    reports = assess_directory(datadir, timeframe, now, expected_pairs=expected)
+    all_ok = bool(reports) and all(r.status is DataStatus.OK for r in reports)
+    print(json.dumps({"all_ok": all_ok, "pairs": [r.to_json() for r in reports]}))
+    return 0 if all_ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="trading_system")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("health", help="check database, schema and safety settings")
+    dq = sub.add_parser("data-quality", help="check downloaded OHLCV files")
+    dq.add_argument("--datadir", type=Path, required=True)
+    dq.add_argument("--timeframe", default="1h")
+    dq.add_argument("--now", type=datetime.fromisoformat, default=None)
+    dq.add_argument(
+        "--allowlist", type=Path, default=None, help="pairs.json; missing pairs fail the check"
+    )
     args = parser.parse_args(argv)
     if args.command == "health":
         return _health()
+    if args.command == "data-quality":
+        return _data_quality(
+            args.datadir, args.timeframe, args.now or datetime.now(UTC), args.allowlist
+        )
     return 2  # pragma: no cover
 
 

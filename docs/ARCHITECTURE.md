@@ -19,7 +19,7 @@ An independently running, modular Binance **Spot** system. Freqtrade is the trad
 
 ## Process view
 
-Target design. As of Phase 1 only the `trading_system` foundation (config, safety flags, risk config, logging, database, health check) exists; Freqtrade is not yet configured and `ConductorStrategy` does not exist.
+Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry-run config, the config guard (run by a launcher before Freqtrade starts and in the strategy constructor) and an empty `ConductorStrategy` (entries always refused) exist. Intelligence modules, risk engine and ledger do not exist yet.
 
 ```
 ┌──────────────────────── one container / process ────────────────────────┐

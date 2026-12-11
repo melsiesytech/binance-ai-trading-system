@@ -41,3 +41,23 @@ def test_docker_job_builds_and_smokes_both_architectures() -> None:
 def test_smoke_script_checks_runtime_python() -> None:
     text = (ROOT / "scripts" / "docker_smoke.sh").read_text()
     assert f'"Python {RUNTIME_PYTHON}."*' in text
+
+
+def test_contract_job_runs_against_pinned_freqtrade() -> None:
+    job = _ci()["jobs"]["contract"]
+    text = yaml.safe_dump(job)
+    assert RUNTIME_PYTHON in text
+    assert "--group freqtrade" in text
+    assert "-m contract" in text
+
+
+def test_unit_job_does_not_silently_skip_contract_tests() -> None:
+    # contract tests skip without freqtrade; the contract job must fail if they are skipped
+    text = yaml.safe_dump(_ci()["jobs"]["contract"])
+    assert "--strict-markers" in text or "-p no:cacheprovider" in text or "skipped" in text
+
+
+def test_smoke_script_checks_strategy_and_dry_run() -> None:
+    text = (ROOT / "scripts" / "docker_smoke.sh").read_text()
+    assert "list-strategies" in text
+    assert '"dry_run": true' in text

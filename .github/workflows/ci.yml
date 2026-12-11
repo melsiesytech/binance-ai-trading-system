@@ -27,6 +27,20 @@ jobs:
       - run: uv run pytest --cov=trading_system --cov-report=term-missing
       - run: uv run pip-audit
 
+  contract:
+    # Contract tests against the pinned Freqtrade release, on the runtime Python.
+    # They are skipped when freqtrade is missing, so this job fails if any were skipped.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - run: uv sync --locked --group freqtrade
+      - run: |
+          uv run pytest -m contract -rs -q | tee contract.log
+          if grep -qi "skipped" contract.log; then echo "contract tests were skipped" >&2; exit 1; fi
+
   docker:
     # Builds the real Dockerfile and smoke-tests the resulting image on both architectures.
     runs-on: ubuntu-latest

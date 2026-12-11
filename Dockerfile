@@ -12,5 +12,12 @@ RUN pip freeze --exclude-editable > /tmp/freqtrade-constraints.txt \
     && rm /tmp/freqtrade-constraints.txt
 
 WORKDIR /freqtrade
+# Strategy and reviewed configuration (risk limits, allowlist, Freqtrade dry-run config).
+COPY --chown=ftuser:ftuser user_data/strategies /freqtrade/user_data/strategies
+COPY --chown=ftuser:ftuser config /freqtrade/config
+RUN mkdir -p /freqtrade/user_data/data /freqtrade/user_data/db
+# Lets the guard accept the API server on 0.0.0.0 inside this container only; compose
+# publishes it to the host on 127.0.0.1 only.
+ENV TRADING_SYSTEM_CONTAINER=1
 ENTRYPOINT ["python", "-m", "trading_system"]
 CMD ["health"]

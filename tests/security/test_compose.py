@@ -53,3 +53,45 @@ def test_env_file_never_in_image() -> None:
 def test_constraints_exclude_editable_installs() -> None:
     # Freqtrade's image installs freqtrade editable; `-e` lines are invalid as constraints.
     assert "pip freeze --exclude-editable" in (ROOT / "Dockerfile").read_text()
+
+
+def test_freqtrade_service_safe() -> None:
+    svc = _compose()["services"]["freqtrade"]
+    for port in svc.get("ports", []) or []:  # type: ignore[union-attr]
+        assert str(port).startswith("127.0.0.1:")
+    command = " ".join(str(c) for c in svc["command"])  # type: ignore[union-attr]
+    assert "--strategy ConductorStrategy" in command
+    assert "/freqtrade/config/freqtrade/config.json" in command
+    for forbidden in ("--dry-run-wallet", "live", "--db-url sqlite:///tradesv3.sqlite"):
+        assert forbidden not in command
+    assert svc.get("env_file") == ".env"
+
+
+def test_env_example_has_api_placeholders_only() -> None:
+    values = dotenv_values(ROOT / ".env.example")
+    for key in (
+        "FREQTRADE__API_SERVER__USERNAME",
+        "FREQTRADE__API_SERVER__PASSWORD",
+        "FREQTRADE__API_SERVER__JWT_SECRET_KEY",
+    ):
+        assert key in values
+    assert not any(k.startswith("FREQTRADE__EXCHANGE") for k in values)
+    assert "FREQTRADE__DRY_RUN" not in values
+
+
+def test_image_contains_strategy_and_config() -> None:
+    text = (ROOT / "Dockerfile").read_text()
+    assert "user_data/strategies" in text
+    assert "config" in text.split("COPY")[-1] or "COPY --chown=ftuser:ftuser config" in text
+
+
+def test_freqtrade_service_starts_through_guarded_launcher() -> None:
+    # FreqtradeBot builds the exchange before it loads the strategy, so the merged
+    # config must be validated before `freqtrade` itself starts.
+    svc = _compose()["services"]["freqtrade"]
+    assert svc["entrypoint"] == [  # type: ignore[index]
+        "python",
+        "-m",
+        "trading_system.integrations.freqtrade.launch",
+    ]
+    assert svc["command"][0] == "trade"  # type: ignore[index]

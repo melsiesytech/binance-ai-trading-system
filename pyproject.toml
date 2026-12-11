@@ -13,6 +13,8 @@ dependencies = [
     "sqlalchemy>=2.0.6",
     "alembic>=1.13",
     "psycopg[binary]>=3.2",
+    "pandas>=3,<4",
+    "pyarrow>=18",
 ]
 
 [dependency-groups]
@@ -24,6 +26,9 @@ dev = [
     "mypy>=1.11",
     "types-PyYAML",
     "pip-audit>=2.7",
+]
+freqtrade = [
+    "freqtrade==2026.11",
 ]
 
 [build-system]
@@ -42,12 +47,16 @@ extend-exclude = ["docs"]
 select = ["E", "F", "I", "B", "UP", "S", "SIM"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S105", "S106", "S603"]
+"tests/**" = ["S101", "S104", "S105", "S106", "S603"]
 
 [tool.mypy]
 python_version = "3.12"
 mypy_path = "src"
 packages = ["trading_system"]
+
+[[tool.mypy.overrides]]
+module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "freqtrade", "freqtrade.*"]
+ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["trading_system.config.*", "trading_system.core.*"]
@@ -56,3 +65,4 @@ strict = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers"
+markers = ["contract: tests that run against the pinned Freqtrade release (need the freqtrade dependency group)"]

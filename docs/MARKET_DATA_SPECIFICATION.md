@@ -18,9 +18,11 @@ Each pair/timeframe gets a status per evaluation:
 
 - `OK` — last closed candle at the expected time, no gaps in the lookback window.
 - `STALE` — last candle older than one interval + grace (provisional 2 minutes for 1h). Data feed problem.
-- `MISSING` — gaps or duplicate timestamps in the lookback window.
-- `INACTIVE` — candles present but zero volume / exchange reports trading halted. A genuine market state.
-- `UNAVAILABLE` — fetch failed.
+- `MISSING` — gaps or duplicate timestamps in the lookback window; timestamps without a timezone or not aligned to the timeframe; a candle that has not closed yet (still forming or in the future); invalid values (NaN, price ≤ 0, negative volume, high/low inconsistent with open/close).
+- `INACTIVE` — candles present but any zero-volume candle in the lookback window / exchange reports trading halted. A genuine market state. (Recommendation, implemented in Phase 2: any zero volume in the window blocks entries, because indicators over it are distorted; revisit if a reviewed pair trips it often.)
+- `UNAVAILABLE` — fetch failed, no data file for an allowlisted pair, or required columns missing.
+
+Precedence when several apply: `UNAVAILABLE`, `MISSING`, `STALE`, `INACTIVE`, `OK`.
 
 Only `OK` allows entries. All timestamps are UTC, candle open time, and only closed candles are used for features (Freqtrade's dataframe excludes the forming candle).
 
