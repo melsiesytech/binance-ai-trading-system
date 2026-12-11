@@ -38,8 +38,38 @@ jobs:
           python-version: "3.14"
       - run: uv sync --locked --group freqtrade
       - run: |
+          set -o pipefail
           uv run pytest -m contract -rs -q | tee contract.log
           if grep -qi "skipped" contract.log; then echo "contract tests were skipped" >&2; exit 1; fi
+
+  postgres:
+    # Ledger schema, append-only triggers and round trips on the runtime database.
+    # They skip without TEST_DATABASE_URL, so this job fails if any were skipped.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ledger
+          POSTGRES_PASSWORD: ledger-ci-only
+          POSTGRES_DB: ledger_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ledger -d ledger_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://ledger:ledger-ci-only@127.0.0.1:5432/ledger_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - run: uv sync --locked
+      - run: |
+          set -o pipefail
+          uv run pytest -m postgres -rs -q | tee postgres.log
+          if grep -qi "skipped" postgres.log; then echo "postgres tests were skipped" >&2; exit 1; fi
 
   docker:
     # Builds the real Dockerfile and smoke-tests the resulting image on both architectures.

@@ -20,6 +20,8 @@ Strategies do not import Freqtrade, read wallets or size positions. `ConductorSt
 
 id, name, semver version, category, description, supported regimes, timeframes, required data, entry/exit/stop rules (prose + code reference), sizing requirements, parameters with allowed ranges, risk characteristics, backtest history, out-of-sample results, validation status (`DRAFT → BACKTESTED → VALIDATED → SUSPENDED → RETIRED`), enabled flag, code hash. Only `VALIDATED` + enabled strategies are eligible. Any code or parameter change resets status to `DRAFT`.
 
+Implemented in Phase 3 (`domain/intelligence.py`): allowed transitions are DRAFT→BACKTESTED→VALIDATED, VALIDATED⇄SUSPENDED, and any non-retired status→RETIRED; RETIRED is final; every change is a new ledger row. `revise()` creates a new DRAFT row for any code, parameter, version or regime change. The promotion evidence (D-16 thresholds) is not checked yet; that is Phase 6 and needs owner approval of the thresholds.
+
 ## Selection
 
 For each pair and candle: eligible = enabled ∧ VALIDATED ∧ regime ∈ supported_regimes ∧ signal present ∧ stop distance tradeable at current equity. Pick the eligible strategy with the best **out-of-sample, regime-conditioned, cost-adjusted expectancy** with a penalty for drawdown and small samples. None → NO_TRADE. Output includes the reason for each excluded strategy.

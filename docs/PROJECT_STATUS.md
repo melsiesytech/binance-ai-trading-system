@@ -47,7 +47,18 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 
 **Not yet verified**
 - Real Binance data download, data quality, backtest and dry-run start on the owner's Windows computer (runbook: `docs/OPERATIONS_RUNBOOK.md`).
-- The new CI jobs on GitHub (not pushed).
+- Verified afterwards: PR 2 merged with CI green; the runbook passed on the owner's Windows computer on 2026-12-11 (8 pairs downloaded, data quality all OK, backtest 0 trades, dry-run running on 127.0.0.1:8080).
+
+## Phase 3 implementation status (2026-12-11, branch feat/phase-3-domain-ledger, uncommitted)
+
+**Implemented and tested**
+- Domain records for all core models (`trading_system.domain`), with lifecycle rules for strategy status and order status.
+- Append-only ledger (migration 0002): 15 new tables plus `system_events`, foreign keys, enum checks, unique proposal keys, update/delete triggers.
+- `Ledger` API: record, get, latest, lineage; idempotent proposals; no-look-ahead check on feature snapshots.
+- Tests on SQLite and on PostgreSQL 17 (local container); new CI `postgres` job. CI jobs that pipe pytest output now use `pipefail`, so a failing test can no longer be hidden.
+
+**Not yet**
+- Nothing writes to the ledger at runtime yet: the risk engine (Phase 4) and the pipeline (Phase 5) will.
 
 ## Next milestone
-Owner reviews Phase 2 and runs the runbook on their computer (Phase 2 task 7); then Phase 3 (core domain and data foundation).
+Owner reviews Phase 3; then Phase 4 (risk engine).
