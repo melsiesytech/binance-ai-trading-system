@@ -18,9 +18,23 @@ services:
       timeout: 3s
       retries: 10
 
+  # One-shot: migrations as the database owner, then the app role (D-24) with add-and-read
+  # rights only. The bot starts after it succeeds.
+  migrate:
+    build: .
+    env_file: .env
+    environment:
+      MIGRATION_DATABASE_URL: postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/trading
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["db", "setup"]
+
   app:
     build: .
     env_file: .env
+    environment:
+      POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
     depends_on:
       db:
         condition: service_healthy
@@ -32,6 +46,12 @@ services:
     env_file: .env
     environment:
       FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: 0.0.0.0
+      POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     # Validates the merged config before Freqtrade starts (launch.py), then execs freqtrade.
     entrypoint: ["python", "-m", "trading_system.integrations.freqtrade.launch"]
     command:
@@ -51,6 +71,49 @@ services:
       - ./config/fundamentals:/freqtrade/config/fundamentals:ro
     ports:
       - "127.0.0.1:8080:8080"
+
+  # Ops scheduler (Phase 7): health checks and Telegram alerts, daily delisting refresh,
+  # Freqtrade DB backup, daily report, drift pause. No ports; app role only.
+  ops:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["ops", "run"]
+    volumes:
+      - ftdb:/freqtrade/user_data/db:ro
+      - ftfund:/freqtrade/user_data/fundamentals
+      - ./config/fundamentals:/freqtrade/config/fundamentals:ro
+      - ./backups:/freqtrade/backups
+      - ./reports:/freqtrade/reports
+
+  # Daily ledger dump (postgres:17's own pg_dump) into ./backups on this computer,
+  # verified, 14 kept. Dumps as the app role: it can read everything and change nothing.
+  backup:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: trading_app
+      PGPASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}
+      PGDATABASE: trading
+      BACKUP_AT: "01:00"
+      BACKUP_KEEP: "14"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - ./backups:/backups
+      - ./deployment/backup/backup.sh:/backup.sh:ro
+    entrypoint: ["sh", "/backup.sh"]
 
 volumes:
   pgdata:

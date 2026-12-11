@@ -39,6 +39,41 @@ def _health() -> int:
     return 0 if report.healthy else 1
 
 
+APP_ROLE = "trading_app"
+
+
+def _db_setup() -> int:
+    """Run by the one-shot ``migrate`` service before the bot starts. The owner URL and
+    the app password come from the environment; neither is ever printed."""
+    import os
+
+    from trading_system.persistence.db import run_migrations
+    from trading_system.persistence.roles import ensure_app_role
+
+    url = os.environ.get("MIGRATION_DATABASE_URL", "")
+    password = os.environ.get("POSTGRES_APP_PASSWORD", "")
+    missing = [
+        n
+        for n, v in (("MIGRATION_DATABASE_URL", url), ("POSTGRES_APP_PASSWORD", password))
+        if not v
+    ]
+    if missing:
+        print(json.dumps({"error": f"set {', '.join(missing)} in .env"}))
+        return 1
+    try:
+        run_migrations(url)
+        engine = make_engine(url)
+        try:
+            ensure_app_role(engine, APP_ROLE, password)
+        finally:
+            engine.dispose()
+    except Exception as exc:  # type name only: never the URL or password
+        print(json.dumps({"error": f"database setup failed: {type(exc).__name__}"}))
+        return 1
+    print(json.dumps({"migrated": True, "app_role": APP_ROLE}))
+    return 0
+
+
 def _data_quality(
     datadir: Path, timeframe: str, now: datetime, allowlist: Path | None = None
 ) -> int:
@@ -104,6 +139,22 @@ def _strategy(args: argparse.Namespace) -> int:
     from trading_system.strategies import promotion as pr
     from trading_system.strategies.registry import load_registry
 
+    if args.strategy_command == "clear-pause":
+        from trading_system.ops import drift
+
+        opened = _ledger_from_settings()
+        if opened is None:
+            return 1
+        ledger, engine = opened
+        try:
+            drift.clear_pause(ledger, args.key, args.reason, datetime.now(UTC))
+        except pr.PromotionRefused as exc:
+            print(json.dumps({"refused": exc.reasons}))
+            return 1
+        finally:
+            engine.dispose()
+        print(json.dumps({"strategy": args.key, "pause_cleared": True}))
+        return 0
     if args.strategy_command == "thresholds-hash":
         cfg = pr.load_promotion(_config_dir() / "intelligence" / "promotion.yaml")
         print(
@@ -242,6 +293,91 @@ def _fundamentals(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ops(args: argparse.Namespace) -> int:
+    """The ops service (Phase 7) and its one-off owner commands. Nothing here can create,
+    size or approve a trade."""
+    import os
+    from datetime import date
+    from decimal import Decimal
+
+    from trading_system.config.risk import load_risk_config
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
+    from trading_system.ops.config import load_ops_config
+    from trading_system.ops.service import Layout, build
+
+    try:
+        settings = load_app_settings(env_file=Path(".env") if Path(".env").is_file() else None)
+        engine = make_engine(settings.database_url.get_secret_value())
+    except Exception as exc:  # never print the URL
+        print(json.dumps({"error": f"configuration: {type(exc).__name__}"}))
+        return 1
+    config_dir = _config_dir()
+    cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
+    risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
+    telegram = TelegramSink.from_env(os.environ)
+    alerter = Alerter(telegram or LogSink(), cfg.alert_repeat)
+    layout = Layout(config_dir, Path("user_data"), Path("backups"), Path("reports/daily"))
+    ledger = Ledger(engine)
+    if args.ops_command == "run":  # pragma: no cover - the long-running service
+        configure_logging(settings.log_level, stream=sys.stderr)
+        build(
+            cfg, engine, ledger, layout, settings.safety, alerter, Decimal(risk.risk_per_trade)
+        ).run_forever()
+        return 0
+    now = datetime.now(UTC)
+    if args.ops_command == "status":
+        from trading_system.ops.monitor import HealthMonitor
+
+        monitor = HealthMonitor(cfg, engine, ledger, layout.paths, settings.safety)
+        if args.no_ping:
+            monitor = HealthMonitor(
+                cfg, engine, ledger, layout.paths, settings.safety, ping=lambda url: True
+            )
+        try:
+            states = monitor.check(now)
+        finally:
+            engine.dispose()
+        off = "off (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env)"
+        print(
+            json.dumps(
+                {
+                    "alerts": "telegram" if telegram else off,
+                    "checks": {
+                        k: {"level": v.level, "detail": v.detail} for k, v in states.items()
+                    },
+                }
+            )
+        )
+        return 0 if all(v.level == "ok" for v in states.values()) else 1
+    # report
+    from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.ops.drift import active_pauses
+    from trading_system.ops.report import daily_report, render_markdown
+    from trading_system.ops.service import _keys
+
+    day = date.fromisoformat(args.date)
+    keys = _keys(config_dir)
+    rows = [d for k in keys if (d := ledger.latest(StrategyDefinition, strategy_key=k))]
+    try:
+        r = daily_report(
+            ledger,
+            day,
+            cfg.timezone,
+            strategy_keys=keys,
+            health={},
+            pauses=active_pauses(ledger, rows),
+            now=now,
+        )
+    finally:
+        engine.dispose()
+    layout.reports.mkdir(parents=True, exist_ok=True)
+    path = layout.reports / f"{day}.md"
+    path.write_text(render_markdown(r))
+    print(json.dumps({"report": str(path)}))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="trading_system")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -288,7 +424,11 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("key")
         cmd.add_argument("--report", type=Path, required=True, help="the report's .json file")
         cmd.add_argument("--reason", required=True)
-    for name, text in (("suspend", "VALIDATED -> SUSPENDED"), ("retire", "any -> RETIRED")):
+    for name, text in (
+        ("suspend", "VALIDATED -> SUSPENDED"),
+        ("retire", "any -> RETIRED"),
+        ("clear-pause", "let a drift-paused strategy open trades again (status unchanged)"),
+    ):
         cmd = strat_sub.add_parser(name, help=text)
         cmd.add_argument("key")
         cmd.add_argument("--reason", required=True)
@@ -313,7 +453,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     ref.add_argument("--out", type=Path, default=Path("user_data/fundamentals/announcements.json"))
     ref.add_argument("--allowlist", type=Path, default=Path("config/freqtrade/pairs.json"))
+    db = sub.add_parser("db", help="database setup (owner)")
+    db_sub = db.add_subparsers(dest="db_command", required=True)
+    db_sub.add_parser(
+        "setup", help="migrate as the owner, then give the app role add-and-read rights (D-24)"
+    )
+    ops = sub.add_parser("ops", help="continuous paper operation (Phase 7)")
+    ops_sub = ops.add_subparsers(dest="ops_command", required=True)
+    ops_sub.add_parser("run", help="run the scheduler (the ops service in docker compose)")
+    st = ops_sub.add_parser("status", help="run every health check once")
+    st.add_argument("--no-ping", action="store_true", help="skip the Freqtrade ping")
+    rep = ops_sub.add_parser("report", help="write the daily report for one day")
+    rep.add_argument("--date", required=True, help="YYYY-MM-DD (the owner's day)")
     args = parser.parse_args(argv)
+    if args.command == "ops":
+        return _ops(args)
+    if args.command == "db":
+        return _db_setup()
     if args.command == "validate":
         from trading_system.integrations.freqtrade import validation
 

@@ -53,6 +53,7 @@ Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry
 | 10 | Ledger | Append-only records linking candle → features → regime → evaluation → proposal → risk decision → order/fill → P&L. | `trading_system.persistence` |
 | 11 | Monitoring | FreqUI + structured logs initially; health endpoint; later a read-only ledger API. | `trading_system.monitoring` |
 | 12 | Evaluation | Backtest orchestration, walk-forward, metrics, promotion gates. | `trading_system.backtesting` |
+| 13 | Operations (Phase 7) | Separate `ops` container: scheduler, health checks, send-only Telegram alerts, delisting refresh, Freqtrade DB backup, daily report, drift pause. A `backup` sidecar dumps the ledger; a one-shot `migrate` service applies migrations and the app role. Reads the ledger and writes only `ops.*` and drift-pause events. | `trading_system.ops`, `docker-compose.yml` |
 
 ## Mandatory decision flow
 

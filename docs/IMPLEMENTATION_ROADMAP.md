@@ -11,7 +11,7 @@
 | 4 | Risk engine | All checks, sizing, breakers, emergency stop, audit; 100% branch coverage on `risk/`; fail-closed adapter tests |
 | 5 | First end-to-end simulation | Data quality → features → rule regime → 3 baseline strategies → selection → ranking → risk → dry-run → ledger; first full validation report |
 | 6 | Intelligence foundation (owner roadmap: regime detection, opportunity ranking, strategy selection, portfolio intelligence) | Fundamentals module (block-only flags: delisting, unlocks, macro windows) with point-in-time storage; regime evaluation, registry promotion workflow, ranking calibration; ML only if it beats rules walk-forward |
-| 7 | Continuous paper operation | Supervised service, restart recovery, alerts (Telegram), backups, daily report, 8-week dry-run |
+| 7 | Continuous paper operation | Supervised service, restart recovery, alerts (Telegram), backups, daily report, drift pause, 8-week dry-run (the run starts after the owner promotes a strategy) |
 | 8 | Live-readiness assessment | Only after D-09/D-10 resolved and separate owner approval |
 
 ## Prioritised backlog (Phases 1–4)

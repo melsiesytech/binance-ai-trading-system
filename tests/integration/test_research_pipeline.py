@@ -16,6 +16,7 @@ import pytest
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.decisions import TradeProposal
 from trading_system.domain.enums import DataQualityStatus, OrderSide, PositionStatus, RiskOutcome
+from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Order, Position
 from trading_system.domain.fundamentals import FundamentalAssessment
 from trading_system.domain.portfolio import PortfolioSnapshot
@@ -664,3 +665,16 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     assert [e.strategy_key for e in ev.entries] == ["trend-pullback"]
     assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 30  # type: ignore[union-attr]
     assert source(ledger, evidence=file_evidence).current_evidence(t) == file_evidence  # research
+    # A drift pause removes the strategy's evidence (no entries); an owner clear restores it.
+    from trading_system.ops import drift
+
+    ledger.record(
+        SystemEvent(
+            recorded_at=t + timedelta(seconds=4),
+            kind=drift.PAUSED,
+            payload={"strategy": "trend-pullback", "version": row.version, "reason": "test"},
+        )
+    )
+    assert src.current_evidence(t + timedelta(seconds=5)).entries == ()
+    drift.clear_pause(ledger, "trend-pullback", "reviewed", t + timedelta(seconds=6))
+    assert len(src.current_evidence(t + timedelta(seconds=7)).entries) == 1

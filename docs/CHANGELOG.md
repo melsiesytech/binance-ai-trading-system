@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-11 — Phase 7 continuous paper operation (uncommitted, branch feat/phase-7-continuous-paper)
+- New compose services: `migrate` (one-shot: migrations as the owner, then the `trading_app` role with SELECT/INSERT only, D-24), `ops` (scheduler) and `backup` (daily verified `pg_dump` in the postgres:17 image). The bot and ops connect as `trading_app`; the owner password is blanked in their containers. `freqtrade` starts only after `db` is healthy and `migrate` succeeded.
+- Restart recovery: if the ledger is unreachable when the bot starts, it makes no proposals and retries once a minute until it connects (`ops.pipeline_connected` event).
+- `trading_system.ops`: scheduler (daily jobs recorded as `ops.job.*` events, so restarts never double-run and a sleeping PC catches up once; `ops.resumed` alert), send-only Telegram alerts with de-duplication and recovery notes, health checks (database, schema, bot ping, decisions, ledger/Freqtrade consistency, fundamentals sources, emergency stop, breaker, backups), Freqtrade SQLite backups, the daily paper-trading report (`reports/daily/`, Telegram summary, 8-week dry-run clock) and the drift pause (owner decision: pause entries and alert; status unchanged; `strategy clear-pause`). Values in `config/ops/ops.yaml` (D-38, D-39).
+- CLI: `python -m trading_system db setup`, `ops run | status | report --date`, `strategy clear-pause`.
+- Promotions now store the holdout metrics (used for the drift drawdown reference).
+- No change to risk limits, pairs, strategy statuses or owner decisions. No live trading.
+
 ## 2026-12-11 — Phase 6 intelligence foundation (uncommitted, branch feat/phase-6-intelligence)
 - Fundamentals (owner decision: free sources plus curated files): `intelligence.fundamentals` with block-only rules for macro release windows, large token unlocks and exchange delisting/monitoring notices; every observation carries `known_at` (point-in-time). Policy and sources in `config/fundamentals/`; macro calendar 2026–2027 generated from official BLS and Federal Reserve schedules (`scripts/build_macro_calendar.py`). Ledger table `fundamental_assessments` (migration 0003).
 - `python -m trading_system fundamentals refresh`: keyless cache of Binance delisting announcements (`user_data/fundamentals/announcements.json`).

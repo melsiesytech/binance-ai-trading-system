@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,8 @@ class TradeOutcome:
     r_multiple: float
     strategy_key: str
     regime: str
+    version: str | None = None
+    closed_at: datetime | None = None
 
 
 def ranking_report(trades: Sequence[TradeOutcome]) -> dict[str, Any]:

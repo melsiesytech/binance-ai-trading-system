@@ -412,10 +412,17 @@ class PipelineProposalSource:
 
     def current_evidence(self, now: datetime) -> Evidence:
         """Research: the evidence file. Dry-run: only the holdout evidence stored with each
-        owner promotion of a currently VALIDATED strategy (never a file)."""
+        owner promotion of a currently VALIDATED strategy (never a file), minus any
+        strategy paused by the drift monitor (it then scores ≤ 0: no entries)."""
         if self._research:
             return self._evidence
-        return promotion_evidence(self._ledger, list(self._strategies(now).values()))
+        from trading_system.ops.drift import active_pauses
+
+        current = list(self._strategies(now).values())
+        paused = active_pauses(self._ledger, current)
+        return promotion_evidence(
+            self._ledger, [d for d in current if d.strategy_key not in paused]
+        )
 
     # -- records --------------------------------------------------------------------------
 

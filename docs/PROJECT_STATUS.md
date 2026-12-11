@@ -103,5 +103,10 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - Promotion thresholds need owner approval (D-31); no strategy can be promoted until then.
 - No ML model: only the harness and the rule baseline (by design).
 
+## Phase 7 implementation status (2026-12-11, branch feat/phase-7-continuous-paper, uncommitted)
+- **Verified fact (tests):** restart recovery (bot without ledger makes no proposals and reconnects), app role cannot update/delete/truncate/alter/drop (PostgreSQL), scheduler catch-up and restart behaviour, Telegram send-only and token never logged, health checks, SQLite backup consistency, ledger dump/restore with the real sidecar script, daily report numbers at the Cairo day boundary, drift pause/clear and its effect on dry-run evidence.
+- **Not verified here:** Docker Desktop autostart, Windows sleep behaviour and real Telegram delivery (owner's PC); the 8-week dry-run itself (starts after a promotion).
+- **Owner decisions:** PC now, server later (D-03); drift → pause entries and alert (D-39). Provisional ops values in D-38.
+
 ## Next milestone
-Owner reviews Phase 6, runs `validate`, `evaluate regime` and `fundamentals refresh` on real data, and decides D-31 and D-32; then Phase 7 (continuous paper trading).
+Owner updates `.env` (app role password, optional Telegram), starts the stack (runbook §8), decides D-31 and D-32, validates and promotes a strategy; the 8-week dry-run then runs on the Phase 7 machinery. Phase 8 (live-readiness assessment) stays blocked on D-09/D-10.

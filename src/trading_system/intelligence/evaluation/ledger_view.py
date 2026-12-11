@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 from trading_system.domain.decisions import RiskDecision
 from trading_system.domain.enums import PositionStatus, RiskOutcome
-from trading_system.domain.execution import Order
+from trading_system.domain.execution import Order, Position
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.intelligence.evaluation.trades import TradeOutcome
 from trading_system.persistence.ledger import Ledger
@@ -15,35 +15,38 @@ from trading_system.persistence.ledger import Ledger
 EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
 
+def outcome_of(ledger: Ledger, p: Position) -> TradeOutcome | None:
+    """A closed position in R (realised P&L ÷ the risk taken: (entry − stop) × amount),
+    with the score, strategy and regime of the decision behind it; None without a full
+    decision lineage or a positive risk."""
+    if p.status is not PositionStatus.CLOSED or p.realised_pnl is None:
+        return None
+    order = ledger.get(Order, p.entry_order_id)
+    if order is None or order.proposal_id is None:
+        return None
+    decision = ledger.latest(
+        RiskDecision, proposal_id=order.proposal_id, outcome=RiskOutcome.APPROVED
+    )
+    if decision is None:
+        return None
+    lin = ledger.lineage(decision.id)
+    risk = (lin.proposal.entry_price - lin.proposal.stop_price) * p.amount
+    if risk <= 0:
+        return None
+    return TradeOutcome(
+        score=float(lin.evaluation.score),
+        r_multiple=float(p.realised_pnl / risk),
+        strategy_key=lin.strategy.strategy_key,
+        regime=lin.regime.label.value,
+        version=lin.strategy.version,
+        closed_at=p.recorded_at,
+    )
+
+
 def trade_outcomes(ledger: Ledger) -> list[TradeOutcome]:
-    """Every closed position with its ranking score, strategy, regime and result in R
-    (realised P&L ÷ the risk taken: (entry − stop) × amount). Positions without a full
-    decision lineage are skipped."""
-    out = []
-    for p in ledger.current_positions():
-        if p.status is not PositionStatus.CLOSED or p.realised_pnl is None:
-            continue
-        order = ledger.get(Order, p.entry_order_id)
-        if order is None or order.proposal_id is None:
-            continue
-        decision = ledger.latest(
-            RiskDecision, proposal_id=order.proposal_id, outcome=RiskOutcome.APPROVED
-        )
-        if decision is None:
-            continue
-        lin = ledger.lineage(decision.id)
-        risk = (lin.proposal.entry_price - lin.proposal.stop_price) * p.amount
-        if risk <= 0:
-            continue
-        out.append(
-            TradeOutcome(
-                score=float(lin.evaluation.score),
-                r_multiple=float(p.realised_pnl / risk),
-                strategy_key=lin.strategy.strategy_key,
-                regime=lin.regime.label.value,
-            )
-        )
-    return out
+    """Every closed position in R. Positions without a full decision lineage are
+    skipped."""
+    return [o for p in ledger.current_positions() if (o := outcome_of(ledger, p)) is not None]
 
 
 def rejection_counts(ledger: Ledger) -> dict[str, int]:
