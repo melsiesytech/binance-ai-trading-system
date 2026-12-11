@@ -61,7 +61,7 @@ def _collect(env: Mapping[str, str | None]) -> dict[str, Any]:
 
 
 def load_safety_settings(
-    env: Mapping[str, str] | None = None, env_file: Path | None = None
+    env: Mapping[str, str | None] | None = None, env_file: Path | None = None
 ) -> SafetySettings:
     """Load safety settings from ``env`` (default: process environment) and an optional
     ``.env`` file. Process/explicit values take precedence over the file."""

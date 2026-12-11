@@ -1,0 +1,101 @@
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from trading_system.config.risk import RiskConfig, config_hash, load_risk_config
+
+ROOT = Path(__file__).resolve().parents[3]
+PROVISIONAL = ROOT / "config" / "risk" / "provisional.yaml"
+FRACTIONS = [
+    "risk_per_trade",
+    "daily_loss_limit",
+    "weekly_loss_limit",
+    "max_drawdown",
+    "max_allocation_per_asset",
+    "max_total_exposure",
+]
+
+
+def _raw() -> dict[str, object]:
+    data = yaml.safe_load(PROVISIONAL.read_text())
+    assert isinstance(data, dict)
+    return data
+
+
+def _write(tmp_path: Path, data: dict[str, object]) -> Path:
+    p = tmp_path / "risk.yaml"
+    p.write_text(yaml.safe_dump(data))
+    return p
+
+
+def test_provisional_values_verbatim() -> None:
+    cfg = load_risk_config(PROVISIONAL)
+    assert cfg.risk_per_trade == Decimal("0.0025")
+    assert cfg.daily_loss_limit == Decimal("0.01")
+    assert cfg.weekly_loss_limit == Decimal("0.025")
+    assert cfg.max_drawdown == Decimal("0.05")
+    assert cfg.max_allocation_per_asset == Decimal("0.25")
+    assert cfg.max_total_exposure == Decimal("0.50")
+    assert cfg.max_concurrent_positions == 1
+    assert cfg.paper_wallet_usdt == Decimal("100")
+    assert cfg.status == "provisional"
+
+
+def test_missing_key_rejected(tmp_path: Path) -> None:
+    data = _raw()
+    del data["daily_loss_limit"]
+    with pytest.raises(ValidationError):
+        load_risk_config(_write(tmp_path, data))
+
+
+def test_unknown_key_rejected(tmp_path: Path) -> None:
+    data = _raw() | {"max_leverage": 3}
+    with pytest.raises(ValidationError):
+        load_risk_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("field", FRACTIONS)
+@pytest.mark.parametrize("value", ["0", "-0.01", "1.01"])
+def test_fractions_bounded(field: str, value: str) -> None:
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_raw() | {field: value})
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"daily_loss_limit": "0.03"},
+        {"weekly_loss_limit": "0.06"},
+        {"max_allocation_per_asset": "0.6"},
+    ],
+)
+def test_limit_ordering(override: dict[str, str]) -> None:
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_raw() | override)
+
+
+def test_max_positions_at_least_one() -> None:
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_raw() | {"max_concurrent_positions": 0})
+
+
+def test_float_values_rejected() -> None:
+    # floats like 0.1 can't be represented exactly; limits must be quoted strings
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_raw() | {"risk_per_trade": 0.0025})
+
+
+def test_config_is_frozen() -> None:
+    cfg = load_risk_config(PROVISIONAL)
+    with pytest.raises(ValidationError):
+        cfg.risk_per_trade = Decimal("0.5")  # type: ignore[misc]
+
+
+def test_hash_stable_and_sensitive(tmp_path: Path) -> None:
+    a = config_hash(load_risk_config(PROVISIONAL))
+    assert a == config_hash(load_risk_config(PROVISIONAL))
+    changed = _raw() | {"risk_per_trade": "0.002"}
+    assert config_hash(load_risk_config(_write(tmp_path, changed))) != a
