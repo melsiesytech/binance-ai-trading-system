@@ -1,6 +1,6 @@
 # Operations Runbook — paper trading on your own computer (Windows)
 
-**Scope:** Phase 2. Freqtrade runs in **dry-run (paper) mode only**, with the empty `ConductorStrategy`, which never opens a trade. No exchange keys are used or needed. Commands are for **PowerShell**, run from the project folder.
+**Scope:** Phases 2 to 7. Freqtrade runs in **dry-run (paper) mode only**, through `ConductorStrategy`, which opens a paper trade only for a strategy you have promoted and only after the risk engine approves it; until then it makes zero trades. No exchange keys are used or needed. Commands are for **PowerShell**, run from the project folder.
 
 If a step does not show the "Success looks like" result, stop and send the output back in the project thread.
 
@@ -12,12 +12,13 @@ If a step does not show the "Success looks like" result, stop and send the outpu
    git clone https://github.com/melsiesytech/binance-ai-trading-system.git
    cd binance-ai-trading-system
    ```
-3. Create your local settings file and open it:
+3. Create your local settings file:
    ```powershell
-   Copy-Item .env.example .env
-   notepad .env
+   powershell -ExecutionPolicy Bypass -File scripts\init_env.ps1
    ```
-   Change every `change-me` value. The FreqUI password must be at least 16 characters, and `FREQTRADE__API_SERVER__JWT_SECRET_KEY` at least 32 random characters; the bot refuses to start with the placeholders. Never share or commit `.env`.
+   **Success looks like:** `created .env from .env.example`, then one `added ...` line per variable and no `WARNING`. It fills every password and secret with a random value of letters and digits and prints only the names, never the values. Your FreqUI username is `owner`; open `.env` in Notepad (`notepad .env`) to read the FreqUI password when you first log in. Never share or commit `.env`.
+
+   **Already have a `.env`?** Run the same command after every `git pull`. It adds only the variables your `.env` is missing (for example `POSTGRES_APP_PASSWORD`, added in Phase 7) and never changes a value you already have. A `WARNING` names a value you must fix yourself.
 4. Build the image:
    ```powershell
    docker compose build freqtrade
@@ -126,10 +127,18 @@ From Phase 7 the whole system runs as one Docker stack that starts by itself:
 | `ops` | health checks every 5 minutes, Telegram alerts, the daily delisting refresh (00:30 UTC), the Freqtrade database backup (01:00 UTC), the daily report (06:00 Cairo time) and the drift check (hourly) |
 | `backup` | the ledger backup (01:00 UTC) into the `backups` folder |
 
-**One-time changes to `.env`** (owner decision D-24: the bot can only add and read ledger rows):
-1. Add `POSTGRES_APP_PASSWORD=` with a new long password (different from `POSTGRES_PASSWORD`). Use **letters and digits only** for both database passwords: they are written into connection URLs, where `@ : / # % ?` break them.
-2. Change `DATABASE_URL` to `postgresql+psycopg://trading_app:<that password>@db:5432/trading`.
-3. Optional, for phone alerts: in Telegram, message **@BotFather**, send `/newbot`, follow the steps and copy the token. Then send any message to your new bot and open `https://api.telegram.org/bot<token>/getUpdates` in your browser; the number after `"chat":{"id":` is your chat id. Add both to `.env`:
+**Database logins** (owner decision D-24: the bot can only add and read ledger rows):
+
+| Variable in `.env` | Login | Used by |
+|---|---|---|
+| `POSTGRES_PASSWORD` | `trading`, the database owner | `db` (sets it when the database volume is first created) and `migrate` (schema changes, role and grants). Blanked in every other container. |
+| `POSTGRES_APP_PASSWORD` | `trading_app`, SELECT and INSERT only | `migrate` sets the role to this password at every start; `freqtrade`, `ops` and `app` connect with it (compose builds their `DATABASE_URL` from it); `backup` dumps with it. |
+
+1. Add the missing variable: `powershell -ExecutionPolicy Bypass -File scripts\init_env.ps1` (§1). It generates `POSTGRES_APP_PASSWORD` (32 letters and digits, different from `POSTGRES_PASSWORD`) and keeps everything else. `migrate` refuses to start the stack if this password is shorter than 20 characters, contains anything but letters and digits, or equals the owner password.
+2. Nothing else to change: you do **not** need to edit `DATABASE_URL`. Inside Docker it is always built from `POSTGRES_APP_PASSWORD`; the value in `.env` is only used when you run the code outside Docker.
+3. Check: `docker compose config --quiet` prints nothing.
+4. `POSTGRES_PASSWORD` is read only when the `pgdata` volume is first created. If you change it after that, the database keeps the old one and `migrate` fails to log in: put the old value back (or change it inside the database first). `POSTGRES_APP_PASSWORD` can be changed at any time; the next start of `migrate` applies it.
+5. Optional, for phone alerts: in Telegram, message **@BotFather**, send `/newbot`, follow the steps and copy the token. Then send any message to your new bot and open `https://api.telegram.org/bot<token>/getUpdates` in your browser; the number after `"chat":{"id":` is your chat id. In `.env`, remove the `# ` in front of these two lines (the setup script leaves them commented out; add them yourself if your `.env` is older) and fill them in:
    ```
    TELEGRAM_BOT_TOKEN=<token>
    TELEGRAM_CHAT_ID=<chat id>

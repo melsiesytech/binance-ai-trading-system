@@ -1,6 +1,6 @@
 # Project Status
 
-**Status:** Phase 0 approved 2026-12-11. Phase 1 (engineering foundation) implemented on branch `feat/phase-1-foundation`, awaiting owner review. No trading logic exists. **Repository:** melsiesytech/binance-ai-trading-system (private).
+**Status (verified fact, GitHub `main` at f9f2d4a, 2026-12-11):** Phases 0 to 7 are merged into `main` (PRs #1 to #7, CI green). Development, backtesting and dry-run only; every strategy is DRAFT, so the dry-run bot makes zero trades until the owner promotes one. A Phase 7 setup fix (app role password, `scripts/init_env.ps1`) is prepared and awaiting owner approval. **Repository:** melsiesytech/binance-ai-trading-system (private).
 
 ## Owner decisions
 - Integration model: ADR-0001 option A (single Freqtrade bot + conductor adapter).
@@ -21,7 +21,7 @@
 ## Current constraints
 Development, backtesting and dry-run only. No API keys, no live orders, Spot only.
 
-## Phase 1 implementation status (verified 2026-12-11, after owner review findings)
+## Phase 1 implementation status (verified 2026-12-11, merged into main in PR #1)
 
 **Implemented and tested**
 - 119 automated tests pass on Python 3.12, 3.13 and 3.14; ruff and mypy clean; `pip-audit`: no known vulnerabilities.
@@ -33,10 +33,10 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 - `ConductorStrategy` and its fail-closed wrappers; risk engine (Phase 2 and 4).
 
 **Verification limits**
-- Local Docker builds ran in the development sandbox with a temporary build file that only adds the sandbox's TLS proxy certificate; the repository Dockerfile itself is built unmodified by the new CI job, which has not run yet (changes uncommitted).
+- Local Docker builds ran in the development sandbox with a temporary build file that only adds the sandbox's TLS proxy certificate; the repository Dockerfile itself is built unmodified by the CI docker job, which passes on `main`.
 - arm64 was tested under QEMU emulation, not on real ARM hardware.
 
-## Phase 2 implementation status (2026-12-11, branch feat/phase-2-freqtrade, uncommitted)
+## Phase 2 implementation status (2026-12-11, merged into main from feat/phase-2-freqtrade)
 
 **Implemented and tested offline**
 - Freqtrade 2026.11 dry-run config (`config/freqtrade/config.json`): Binance Spot, 100 USDT paper wallet, one open trade, 1h, proposed 8-pair allowlist, API on 127.0.0.1.
@@ -47,9 +47,9 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 
 **Not yet verified**
 - Real Binance data download, data quality, backtest and dry-run start on the owner's Windows computer (runbook: `docs/OPERATIONS_RUNBOOK.md`).
-- Verified afterwards: PR 2 merged with CI green; the runbook passed on the owner's Windows computer on 2026-12-11 (8 pairs downloaded, data quality all OK, backtest 0 trades, dry-run running on 127.0.0.1:8080).
+- Verified afterwards: PR 2 merged with CI green. Owner-reported on 2026-12-11 (Windows, Docker Desktop 4.101.0): data download for 8 pairs without errors, `data-quality` on 1h all OK (no gaps, no duplicates), backtest 2025-01-01 to 2025-12-01 with 0 trades. Not yet reported: the dry-run start (runbook §4/§8) and the date range of each data file (`list-data --show-timerange`).
 
-## Phase 3 implementation status (2026-12-11, branch feat/phase-3-domain-ledger, uncommitted)
+## Phase 3 implementation status (2026-12-11, merged into main from feat/phase-3-domain-ledger)
 
 **Implemented and tested**
 - Domain records for all core models (`trading_system.domain`), with lifecycle rules for strategy status and order status.
@@ -60,7 +60,7 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 **Not yet**
 - Nothing writes to the ledger at runtime yet: the risk engine (Phase 4) and the pipeline (Phase 5) will.
 
-## Phase 4 implementation status (2026-12-11, branch feat/phase-4-risk-engine, uncommitted)
+## Phase 4 implementation status (2026-12-11, merged into main from feat/phase-4-risk-engine)
 
 **Implemented and tested**
 - Deterministic risk engine (`trading_system.risk`): position sizing, all 24 mandatory checks plus `RISK_ENGINE_FAULT`, outcomes APPROVED / REJECTED / DEFERRED / REQUIRES_REVIEW (worst failed check wins). 100% branch coverage, enforced in CI.
@@ -72,7 +72,7 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 **Not yet**
 - Nothing proposes trades (Phase 5), so the bot still makes zero trades; correlation data (Phase 6).
 
-## Phase 5 implementation status (2026-12-11, branch feat/phase-5-simulation, uncommitted)
+## Phase 5 implementation status (2026-12-11, merged into main from feat/phase-5-simulation)
 
 **Implemented and tested** (verified fact: unit, integration on SQLite and PostgreSQL, and contract tests on the real Freqtrade 2026.11 backtester)
 - End-to-end research workflow: closed 1h candles → features (4h context resampled from 1h) → rule-based regime with confidence and abstention → three DRAFT baseline strategies → selection and ranking → portfolio snapshot → `RiskGate` → simulated fill → ledger, with full lineage for every decision.
@@ -86,7 +86,7 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 - No strategy is validated, so dry-run still makes zero trades. Promotion needs the owner's logged decision (D-31, D-32).
 - Correlation data and ML models (Phase 6).
 
-## Phase 6 implementation status (2026-12-11, branch feat/phase-6-intelligence, uncommitted)
+## Phase 6 implementation status (2026-12-11, merged into main from feat/phase-6-intelligence)
 
 Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selection, portfolio intelligence.
 
@@ -103,10 +103,10 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - Promotion thresholds need owner approval (D-31); no strategy can be promoted until then.
 - No ML model: only the harness and the rule baseline (by design).
 
-## Phase 7 implementation status (2026-12-11, branch feat/phase-7-continuous-paper, uncommitted)
+## Phase 7 implementation status (2026-12-11, merged into main from feat/phase-7-continuous-paper)
 - **Verified fact (tests):** restart recovery (bot without ledger makes no proposals and reconnects), app role cannot update/delete/truncate/alter/drop (PostgreSQL), scheduler catch-up and restart behaviour, Telegram send-only and token never logged, health checks, SQLite backup consistency, ledger dump/restore with the real sidecar script, daily report numbers at the Cairo day boundary, drift pause/clear and its effect on dry-run evidence.
 - **Not verified here:** Docker Desktop autostart, Windows sleep behaviour and real Telegram delivery (owner's PC); the 8-week dry-run itself (starts after a promotion).
 - **Owner decisions:** PC now, server later (D-03); drift → pause entries and alert (D-39). Provisional ops values in D-38.
 
 ## Next milestone
-Owner updates `.env` (app role password, optional Telegram), starts the stack (runbook §8), decides D-31 and D-32, validates and promotes a strategy; the 8-week dry-run then runs on the Phase 7 machinery. Phase 8 (live-readiness assessment) stays blocked on D-09/D-10.
+Owner approves the Phase 7 setup fix, runs `scripts\init_env.ps1` (adds the app role password without touching existing values), optionally enables Telegram, checks `docker compose config --quiet`, re-downloads 1h data for 1100 days (runbook §2), starts the stack (runbook §8), decides D-31 and D-32, validates and promotes a strategy; the 8-week dry-run then runs on the Phase 7 machinery. Phase 8 (live-readiness assessment) stays blocked on D-09/D-10.

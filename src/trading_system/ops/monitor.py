@@ -105,7 +105,8 @@ class HealthMonitor:
             return CheckState(
                 "critical",
                 "connected as a database role that can change ledger rows (D-24): set "
-                "DATABASE_URL in .env to the trading_app user and restart.",
+                "DATABASE_URL to the trading_app user (docker compose builds it from "
+                "POSTGRES_APP_PASSWORD) and restart.",
             )
         return _ok()
 
