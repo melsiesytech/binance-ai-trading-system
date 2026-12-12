@@ -60,10 +60,11 @@ docker compose build freqtrade
 ```powershell
 mkdir reports\validation -Force
 foreach ($s in "trend-pullback", "range-reversion", "vol-breakout") {
-  docker compose run --rm --no-deps -v "${PWD}\reports:/freqtrade/user_data/reports" --entrypoint python freqtrade -m trading_system validate --strategy $s --datadir /freqtrade/user_data/data/binance --end 20261211 --user-data-dir /freqtrade/user_data --config /freqtrade/config/freqtrade/config.json --out /freqtrade/user_data/reports/validation
+  docker compose run --rm --no-deps -v "${PWD}\reports:/freqtrade/user_data/reports" --entrypoint python freqtrade -m trading_system validate --strategy $s --datadir /freqtrade/user_data/data/binance --end 20261211 --user-data-dir /freqtrade/user_data --config /freqtrade/config/freqtrade/config.json --out /freqtrade/user_data/reports/validation --jobs 4
 }
 ```
-**Success looks like:** for each strategy, a line such as `{"paths": [...], "holdout": null, "gate_passed": false}`, and files `<strategy>-1.0.0-<date>.md` and `.json` plus `evidence.json` in `reports\validation`. **Send all files in that folder back.** Each run takes several minutes (about ten backtests).
+`--jobs 4` runs four of a strategy's backtests at once, one CPU core each; the results are the same for any value. Use about one less than the cores Docker can use (`docker run --rm alpine nproc`), and lower it if Docker runs out of memory (each backtest needs roughly 1 GB).
+**Success looks like:** for each strategy, a line such as `{"paths": [...], "holdout": null, "gate_passed": false}`, and files `<strategy>-1.0.0-<date>.md` and `.json` plus `evidence.json` in `reports\validation`. **Send all files in that folder back.** Each strategy runs 10 to 14 backtests; with `--jobs` several run side by side.
 
 - These are research backtests: the strategies are still DRAFT, so they may trade only here, never in dry-run. A good result is not evidence of future profit, and nothing is promoted automatically.
 - Do **not** add `--holdout` yet. The most recent six months are kept back and can be used only once per strategy version; we will decide together when to use them (D-32).

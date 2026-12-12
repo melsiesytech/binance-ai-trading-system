@@ -3,9 +3,11 @@ append-only behaviour on populated tables."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -428,3 +430,49 @@ def test_proposal_key_must_match_its_content(ledger: Ledger) -> None:
     with pytest.raises(ValueError, match="idempotency_key"):
         ledger.record(wrong)
     assert ledger.get(TradeProposal, wrong.id) is None
+
+
+def test_open_trade_ids_follow_the_newest_position_row(ledger: Ledger) -> None:
+    chain = build_chain()
+    _record_until_proposal(ledger, chain)
+    ledger.record(chain.order)
+    assert ledger.open_trade_ids() == set()
+    assert ledger.current_positions() == []
+    ledger.record(chain.position)
+    second = chain.position.model_copy(
+        update={
+            "id": uuid.uuid4(),
+            "freqtrade_trade_id": 2,
+            "recorded_at": T0 + timedelta(minutes=5),
+        }
+    )
+    ledger.record(second)
+    assert ledger.open_trade_ids() == {1, 2}
+    closed = chain.position.model_copy(
+        update={
+            "id": uuid.uuid4(),
+            "recorded_at": T0 + timedelta(hours=1),
+            "status": PositionStatus.CLOSED,
+            "exit_price": Decimal("61000"),
+            "realised_pnl": Decimal("0.31"),
+        }
+    )
+    ledger.record(closed)
+    assert ledger.open_trade_ids() == {2}
+    current = ledger.current_positions()
+    assert {p.freqtrade_trade_id: p for p in current} == {1: closed, 2: second}
+    assert ledger.open_trade_ids() == {
+        p.freqtrade_trade_id for p in current if p.status is PositionStatus.OPEN
+    }
+
+
+def test_scratch_engine_skips_disk_sync_only_when_asked(tmp_path: Path) -> None:
+    durable = make_engine(f"sqlite:///{tmp_path / 'durable.sqlite'}")
+    scratch = make_engine(f"sqlite:///{tmp_path / 'scratch.sqlite'}", durable=False)
+    with durable.connect() as conn:
+        assert conn.execute(text("PRAGMA synchronous")).scalar() != 0
+    with scratch.connect() as conn:
+        assert conn.execute(text("PRAGMA synchronous")).scalar() == 0
+        assert conn.execute(text("PRAGMA journal_mode")).scalar() == "memory"
+    durable.dispose()
+    scratch.dispose()

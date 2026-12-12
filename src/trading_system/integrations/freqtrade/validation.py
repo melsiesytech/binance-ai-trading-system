@@ -554,6 +554,46 @@ def _range(lo: datetime, hi: datetime) -> str:
     return f"{lo:%Y%m%d}-{hi:%Y%m%d}"
 
 
+# spawn, not fork: this process may already run threads (Freqtrade, SQLAlchemy), and a
+# forked child can deadlock on a lock one of them held. Each worker starts fresh and is
+# reused for the next backtest.
+_START_METHOD = "spawn"
+
+
+@dataclass(frozen=True)
+class BacktestSpec:
+    """One research backtest of a validation run; see ``run_backtest``."""
+
+    timerange: str
+    params: dict[str, float] | None = None
+    fee: float = BASE_FEE
+
+
+def _run_spec(base_config: dict[str, Any], strategy_key: str, spec: BacktestSpec) -> RunOutput:
+    return run_backtest(base_config, strategy_key, spec.timerange, params=spec.params, fee=spec.fee)
+
+
+def run_backtests(
+    base_config: dict[str, Any], strategy_key: str, specs: Sequence[BacktestSpec], jobs: int = 1
+) -> list[RunOutput]:
+    """Run independent backtests, results in the order of ``specs``. Each backtest writes
+    its own research ledger, so they can run side by side: ``jobs`` > 1 uses that many
+    worker processes (one CPU core each). ``jobs=1`` runs them one by one in this process.
+    The results do not depend on ``jobs``."""
+    if jobs < 1:
+        raise ValueError("jobs must be at least 1")
+    if jobs == 1 or len(specs) < 2:
+        return [_run_spec(base_config, strategy_key, s) for s in specs]
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    with ProcessPoolExecutor(
+        max_workers=min(jobs, len(specs)), mp_context=mp.get_context(_START_METHOD)
+    ) as pool:
+        futures = [pool.submit(_run_spec, base_config, strategy_key, s) for s in specs]
+        return [f.result() for f in futures]
+
+
 def _btc(datadir: Path, lo: datetime, hi: datetime) -> tuple[float, float] | None:
     path = datadir / "BTC_USDT-1h.feather"
     if not path.is_file():
@@ -589,6 +629,7 @@ def run_validation(
     window_months: int = 3,
     start_equity: float = 100.0,
     now: datetime | None = None,
+    jobs: int = 1,
 ) -> dict[str, Any]:
     at = now or datetime.now(UTC)
     item = registry[strategy_key]
@@ -605,25 +646,37 @@ def run_validation(
         return compute_metrics(trades, start_equity, lo, hi, _btc(datadir, lo, hi), run.rejected)
 
     insample = _range(start, split)
-    base_run = run_backtest(base_config, strategy_key, insample)
-    stress_run = run_backtest(base_config, strategy_key, insample, fee=BASE_FEE * FEE_STRESS)
+    varied = [
+        (name, value * factor)
+        for name, value in sorted(item.params.items())
+        for factor in (1 - SENSITIVITY, 1 + SENSITIVITY)
+    ]
+    runs = run_backtests(
+        base_config,
+        strategy_key,
+        [
+            BacktestSpec(insample),
+            BacktestSpec(insample, fee=BASE_FEE * FEE_STRESS),
+            *(BacktestSpec(insample, params={name: value}) for name, value in varied),
+        ],
+        jobs,
+    )
+    base_run, stress_run, sensitivity_runs = runs[0], runs[1], runs[2:]
     base = metrics_for(base_run, start, split, BASE_SLIPPAGE)
     stressed = metrics_for(stress_run, start, split, BASE_SLIPPAGE * SLIPPAGE_STRESS)
     periods = windows(apply_slippage(base_run.trades, BASE_SLIPPAGE), start, split, window_months)
     sensitivity = []
-    for name, value in sorted(item.params.items()):
-        for factor in (1 - SENSITIVITY, 1 + SENSITIVITY):
-            run = run_backtest(base_config, strategy_key, insample, params={name: value * factor})
-            m = metrics_for(run, start, split, BASE_SLIPPAGE)
-            sensitivity.append(
-                {
-                    "parameter": name,
-                    "value": value * factor,
-                    "trades": m["trades"],
-                    "net_return": m["net_return"],
-                    "profit_factor": m["profit_factor"],
-                }
-            )
+    for (name, value), run in zip(varied, sensitivity_runs, strict=True):
+        m = metrics_for(run, start, split, BASE_SLIPPAGE)
+        sensitivity.append(
+            {
+                "parameter": name,
+                "value": value,
+                "trades": m["trades"],
+                "net_return": m["net_return"],
+                "profit_factor": m["profit_factor"],
+            }
+        )
     report: dict[str, Any] = {
         "strategy": strategy_key,
         "version": version,
@@ -646,9 +699,14 @@ def run_validation(
         log = HoldoutLog(out_dir / "holdout-log.jsonl")
         label = log.label(strategy_key, version, config_hash)
         log.record(strategy_key, version, config_hash, at)
-        hold_run = run_backtest(base_config, strategy_key, _range(split, end))
-        hold_stress = run_backtest(
-            base_config, strategy_key, _range(split, end), fee=BASE_FEE * FEE_STRESS
+        hold_run, hold_stress = run_backtests(
+            base_config,
+            strategy_key,
+            [
+                BacktestSpec(_range(split, end)),
+                BacktestSpec(_range(split, end), fee=BASE_FEE * FEE_STRESS),
+            ],
+            jobs,
         )
         report["holdout"] = {
             "label": label,
@@ -710,7 +768,13 @@ def main(args: Any) -> int:
     end = datetime.strptime(args.end, "%Y%m%d").replace(tzinfo=UTC)
     cfg = base_config(Path(args.datadir), Path(args.user_data_dir), Path(args.config))
     report = run_validation(
-        cfg, args.strategy, end, holdout=args.holdout, out_dir=Path(args.out), registry=registry
+        cfg,
+        args.strategy,
+        end,
+        holdout=args.holdout,
+        out_dir=Path(args.out),
+        registry=registry,
+        jobs=args.jobs,
     )
     print(
         json.dumps(

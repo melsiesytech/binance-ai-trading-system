@@ -15,11 +15,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, TypeVar
 
-from sqlalchemy import JSON, Engine, Table, insert, select
+from sqlalchemy import JSON, Engine, Table, and_, insert, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from trading_system.data.quality import timeframe_delta
 from trading_system.domain.decisions import Opportunity, RiskDecision, TradeProposal
+from trading_system.domain.enums import PositionStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Position
 from trading_system.domain.intelligence import (
@@ -161,16 +162,54 @@ class Ledger:
             row = conn.execute(query).first()
         return None if row is None else from_row(SystemEvent, row)
 
+    def open_trade_ids(self) -> set[int]:
+        """Freqtrade trade ids whose newest position row is OPEN. Same answer as filtering
+        ``current_positions()``, without building every closed position: the portfolio
+        snapshot asks this every candle."""
+        table = _table(Position)
+        newer = table.alias("newer")
+        superseded = (
+            select(newer.c.id)
+            .where(newer.c.freqtrade_trade_id == table.c.freqtrade_trade_id)
+            .where(
+                or_(
+                    newer.c.recorded_at > table.c.recorded_at,
+                    and_(newer.c.recorded_at == table.c.recorded_at, newer.c.id > table.c.id),
+                )
+            )
+            .exists()
+        )
+        query = (
+            select(table.c.freqtrade_trade_id)
+            .where(~superseded)
+            .where(table.c.status == PositionStatus.OPEN.value)
+        )
+        with self._engine.connect() as conn:
+            return {int(r[0]) for r in conn.execute(query)}
+
     def current_positions(self) -> list[Position]:
         """The newest row of every position (one per Freqtrade trade id), newest first."""
+        # The database keeps only each trade's newest row (no newer row for the same trade
+        # id, by recorded_at then id), so the cost does not grow with the trade's history:
+        # this runs every candle in a backtest (0004 indexes).
         table = _table(Position)
-        query = select(table).order_by(table.c.recorded_at.desc(), table.c.id.desc())
-        newest: dict[int, Position] = {}
+        newer = table.alias("newer")
+        superseded = (
+            select(newer.c.id)
+            .where(newer.c.freqtrade_trade_id == table.c.freqtrade_trade_id)
+            .where(
+                or_(
+                    newer.c.recorded_at > table.c.recorded_at,
+                    and_(newer.c.recorded_at == table.c.recorded_at, newer.c.id > table.c.id),
+                )
+            )
+            .exists()
+        )
+        query = (
+            select(table).where(~superseded).order_by(table.c.recorded_at.desc(), table.c.id.desc())
+        )
         with self._engine.connect() as conn:
-            for row in conn.execute(query):
-                pos = from_row(Position, row)
-                newest.setdefault(pos.freqtrade_trade_id, pos)
-        return list(newest.values())
+            return [from_row(Position, row) for row in conn.execute(query)]
 
     def lineage(self, decision_id: uuid.UUID) -> Lineage:
         decision = self._need(RiskDecision, decision_id)
