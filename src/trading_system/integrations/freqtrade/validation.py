@@ -789,7 +789,8 @@ def run_validation(
     rows_without_r = sum(1 for t in base_run.trades if t.r_multiple is None)
     stem = f"{strategy_key}-{version}-{at:%Y%m%d}"  # not with_suffix: the version has dots
     json_path, md_path = out_dir / f"{stem}.json", out_dir / f"{stem}.md"
-    daily_path = out_dir / f"{stem}-daily-r.csv"
+    # unique per run (second + spec prefix): a re-run never overwrites an earlier trial's file
+    daily_path = out_dir / f"{strategy_key}-{version}-{spec[:8]}-{at:%Y%m%dT%H%M%S}-daily-r.csv"
     report: dict[str, Any] = {
         "schema": SCHEMA,
         "strategy": strategy_key,

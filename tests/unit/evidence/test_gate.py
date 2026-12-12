@@ -473,3 +473,37 @@ def test_extra_independent_trials_raise_the_dsr_bar() -> None:
 def test_extra_independent_trials_must_not_be_negative() -> None:
     with pytest.raises(ValueError, match="extra_independent_trials"):
         _run(_inputs(extra_independent_trials=-1))
+
+
+def test_single_series_still_deflates_with_extra_trials() -> None:
+    """With one Sharpe series the variance floor 1 / n_obs keeps the deflation alive."""
+    plain = _run(_inputs())
+    crowded = _run(_inputs(extra_independent_trials=20))
+    assert float(_check(crowded, "dsr")["measured"]) < float(  # type: ignore[arg-type]
+        _check(plain, "dsr")["measured"]  # type: ignore[arg-type]
+    )
+
+
+def test_variance_floor_does_not_bind_when_observed_variance_is_larger() -> None:
+    from trading_system.evidence import gate as g
+    from trading_system.evidence.overfit import deflated_sharpe_probability, effective_trials
+
+    cols = 12
+    data = np.column_stack(
+        [_daily(0.5, 200)]
+        + [_daily(s, 200, seed=3 + i) for i, s in enumerate(np.linspace(-1.0, 1.0, cols - 1))]
+    )
+    daily = pd.DataFrame(data, columns=["cand"] + [f"v{i}" for i in range(cols - 1)])
+    sharpes = [g._sharpe(daily[c].to_numpy(dtype=float)) for c in daily.columns]
+    observed = float(np.var(sharpes, ddof=1))
+    assert observed > 1.0 / len(daily)
+    column = daily["cand"].to_numpy(dtype=float)
+    expected = deflated_sharpe_probability(
+        g._sharpe(column),
+        len(column),
+        float(g.stats.skew(column)),
+        float(g.stats.kurtosis(column, fisher=False)),
+        effective_trials(daily, cut=0.7),
+        observed,
+    )
+    assert g._dsr(_inputs(all_selecting_daily=daily), 0.7) == expected

@@ -477,6 +477,37 @@ def test_every_backtest_registers_a_trial(
     assert len(holdout_trials) == 2
 
 
+def test_reruns_on_the_same_day_keep_every_daily_r_file(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+    first = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
+    second = v.run_validation(
+        cfg,
+        "trend-pullback",
+        DATA_END,
+        holdout=False,
+        out_dir=tmp_path / "out",
+        registry=load_registry(ROOT / "config" / "strategies"),
+        ledger=ledger,
+        gate=gate_cfg,
+        now=NOW + timedelta(seconds=5),
+    )
+    assert first["daily_r_path"] != second["daily_r_path"]
+    files = sorted((tmp_path / "out").glob("*-daily-r.csv"))
+    assert len(files) == 2
+    for report in (first, second):
+        path = Path(report["daily_r_path"])
+        assert path.name.startswith("trend-pullback-")
+        assert report["spec_hash"][:8] in path.name
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == report["daily_r_sha256"]
+    selecting = [t for t in _trials(ledger) if t.selecting]
+    assert len(selecting) == 2
+    for t in selecting:
+        assert t.daily_r_path is not None and t.daily_r_sha256 is not None
+        assert hashlib.sha256(Path(t.daily_r_path).read_bytes()).hexdigest() == t.daily_r_sha256
+
+
 def test_validate_refuses_while_a_strategy_is_validated(
     ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

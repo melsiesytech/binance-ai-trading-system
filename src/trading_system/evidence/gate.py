@@ -210,13 +210,18 @@ def _dsr(inputs: GateInputs, cut: float) -> float | None:
         return None
     sharpes = [_sharpe(daily[name].to_numpy(dtype=float)) for name in daily.columns]
     variance = float(np.var(sharpes, ddof=1)) if len(sharpes) > 1 else 0.0
+    trials = effective_trials(daily, cut=cut) + inputs.extra_independent_trials
+    if trials > 1:
+        # 1 / n_obs is the sampling variance of a Sharpe estimate under the null: a
+        # conservative floor, so trials still deflate when few series are observed.
+        variance = max(variance, 1.0 / len(column))
     try:
         return deflated_sharpe_probability(
             _sharpe(column),
             len(column),
             float(stats.skew(column)),
             float(stats.kurtosis(column, fisher=False)),
-            effective_trials(daily, cut=cut) + inputs.extra_independent_trials,
+            trials,
             variance,
         )
     except ValueError:
