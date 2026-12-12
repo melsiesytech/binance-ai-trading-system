@@ -123,7 +123,7 @@ def test_import_same_spec_new_report_file_is_a_new_trial(ledger: Ledger, tmp_pat
     assert import_legacy_reports(ledger, tmp_path, T0) == 2
 
 
-def test_migration_0004_up_down(tmp_path: Path) -> None:
+def test_migration_0005_up_down(tmp_path: Path) -> None:
     url = f"sqlite:///{tmp_path / 'm.db'}"
     run_migrations(url)
     eng = make_engine(url)
