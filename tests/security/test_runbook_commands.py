@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-LEDGER_COMMANDS = r"(risk |strategy |evaluate capital|ops )"
+LEDGER_COMMANDS = r"(risk |strategy |evaluate capital|ops |evidence )"
 
 
 def test_ledger_commands_run_in_the_ops_container() -> None:
@@ -20,3 +20,14 @@ def test_ledger_commands_run_in_the_ops_container() -> None:
         "docker compose exec ops python -m trading_system strategy promote trend-pullback "
         "--report /freqtrade/reports/validation/" in text
     )
+
+
+def test_evidence_commands_run_in_the_ops_container() -> None:
+    text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+    for command in (
+        "evidence calibrate --out /freqtrade/reports/calibration",
+        "evidence import-legacy --reports /freqtrade/reports/validation",
+        "evidence sign --result /freqtrade/reports/calibration/",
+        "evidence trials",
+    ):
+        assert f"docker compose exec ops python -m trading_system {command}" in text

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-12 — Phase 8: evidence gate (gate v2)
+- Owner approved the Phase 8 design (spec `docs/superpowers/specs/2026-12-12-autonomous-research-design.md`). New package `trading_system.evidence`: block-bootstrap confidence bounds in R (whole UTC weeks), effective trials, deflated Sharpe, PBO (CSCV), the gate, a trial registry and holdout access log in the ledger, and a calibration harness (null and power tests).
+- Validation reports are schema 2: raw per-trade R, a daily-R CSV with its sha256, single and pairwise ±20% perturbations, the one-slot run (`max_open_trades` 1, 100 USDT) and the `gate_v2` verdict. `strategy promote` recomputes the gate from these and refuses schema-1 reports. `promotion.yaml` and `strategy thresholds-hash` are removed; values are in `config/intelligence/gate.yaml` (D-40).
+- New commands: `evidence calibrate`, `evidence sign`, `evidence trials`, `evidence import-legacy`. The holdout guard (D-32) refuses a second look at the same spec and the 11th in a window, and records the refusal.
+- CLAUDE.md rule changed with owner approval: a strategy's status changes only under the owner-signed rule set or by explicit owner command.
+- Verified fact: calibration with the D-40 values fails the power target (23/100), so the gate cannot be signed and promotion stays closed (D-42, owner decision needed). D-43 to D-45 recorded.
+- No change to risk limits, `config/risk/*`, Freqtrade config, the risk engine, entry/exit logic or `dry_run`. No live trading.
+
 ## 2026-12-12 — Faster validation: ledger indexes, parallel backtests
 - Owner request: validation was too slow, and missing indexes should be fixed.
 - Migration 0004 adds the lookup indexes the ledger queries use and had no index for: orders by Freqtrade order id and by proposal, positions by Freqtrade trade id and by entry order, risk decisions by proposal, portfolio snapshots by `as_of`, fundamental assessments by pair and `as_of`, system events by kind and time, and newest-row indexes for positions, snapshots and decisions. Indexes only; no data or columns change.

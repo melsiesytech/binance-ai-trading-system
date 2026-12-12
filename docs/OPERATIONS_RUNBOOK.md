@@ -1,6 +1,6 @@
 # Operations Runbook — paper trading on your own computer (Windows)
 
-**Scope:** Phases 2 to 7. Freqtrade runs in **dry-run (paper) mode only**, through `ConductorStrategy`, which opens a paper trade only for a strategy you have promoted and only after the risk engine approves it; until then it makes zero trades. No exchange keys are used or needed. Commands are for **PowerShell**, run from the project folder.
+**Scope:** Phases 2 to 8. Freqtrade runs in **dry-run (paper) mode only**, through `ConductorStrategy`, which opens a paper trade only for a strategy you have promoted and only after the risk engine approves it; until then it makes zero trades. No exchange keys are used or needed. Commands are for **PowerShell**, run from the project folder.
 
 If a step does not show the "Success looks like" result, stop and send the output back in the project thread.
 
@@ -67,7 +67,8 @@ foreach ($s in "trend-pullback", "range-reversion", "vol-breakout") {
 **Success looks like:** for each strategy, a line such as `{"paths": [...], "holdout": null, "gate_passed": false}`, and files `<strategy>-1.0.0-<date>.md` and `.json` plus `evidence.json` in `reports\validation`. **Send all files in that folder back.** Each strategy runs 10 to 14 backtests; with `--jobs` several run side by side.
 
 - These are research backtests: the strategies are still DRAFT, so they may trade only here, never in dry-run. A good result is not evidence of future profit, and nothing is promoted automatically.
-- Do **not** add `--holdout` yet. The most recent six months are kept back and can be used only once per strategy version; we will decide together when to use them (D-32).
+- Do **not** add `--holdout` yet. The most recent six months are kept back. The holdout guard (D-32) allows one look per strategy spec and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. We will decide together when to use it.
+- Every backtest `validate` runs is recorded as a research trial in the ledger (needs the ledger reachable; section 7 shows the container form).
 
 ## 4. Start paper trading (dry-run)
 
@@ -119,8 +120,22 @@ docker compose exec ops python -m trading_system strategy mark-backtested trend-
 docker compose exec ops python -m trading_system strategy promote trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDD.json --reason "holdout passed"
 docker compose exec ops python -m trading_system strategy suspend trend-pullback --reason "why"
 ```
-These run inside the `ops` container, which reads the configuration built into the image. After you edit anything under `config\` other than `config\fundamentals\` (for example `approved_sha256` in `config\intelligence\promotion.yaml`), rebuild and restart first: `docker compose build` then `docker compose up -d`.
-`promote` refuses until you approve the gate thresholds (D-31: run `python -m trading_system strategy thresholds-hash` and copy the value to `approved_sha256` in `config/intelligence/promotion.yaml`; changing any threshold later withdraws the approval), and also when the report is for another version, config or code, when the holdout was already used, or when either gate fails. It prints every reason.
+These run inside the `ops` container, which reads the configuration built into the image. After you edit anything under `config\` other than `config\fundamentals\`, rebuild and restart first: `docker compose build` then `docker compose up -d`.
+`promote` recomputes the evidence gate from the report's raw per-trade R and the trial registry (it does not trust the report's own verdict). It refuses when the gate (`config/intelligence/gate.yaml`) is not signed or not calibrated for the current risk settings, when the report is an old schema-1 report without per-trade R, when the report is for another version, config or code, or when any gate check fails. It prints every reason. `promotion.yaml` and `strategy thresholds-hash` no longer exist (D-31 is replaced by the gate, D-40).
+
+**Evidence gate (owner only).** The gate must be calibrated and then signed by you before any strategy can be promoted (D-40, D-41). Status (verified fact, D-42): the calibration with the provisional values currently fails the power target, so the gate cannot be signed and promotion stays closed.
+
+```powershell
+docker compose exec ops python -m trading_system evidence import-legacy --reports /freqtrade/reports/validation
+docker compose exec ops python -m trading_system evidence calibrate --out /freqtrade/reports/calibration
+docker compose exec ops python -m trading_system evidence sign --result /freqtrade/reports/calibration/calibration-YYYYMMDDTHHMMSSZ.json
+docker compose exec ops python -m trading_system evidence trials
+```
+- `import-legacy` registers reports made before Phase 8 as one trial each, and `holdout-log.jsonl` as holdout accesses. It prints `{"trials_added": n, "holdout_accesses_added": m}`.
+- `calibrate` runs the null and power tests on the current `gate.yaml` (100 runs by default; `--runs` and `--seed` are optional). On a pass it writes `calibration_sha256`; the exit code is 0 only on a pass. It prints which targets failed.
+- `sign` writes `approved_sha256`, only after a passing calibration for exactly the current thresholds and risk values. Signing authorises autonomous promotion under those thresholds. Editing any value in `gate.yaml` afterwards voids both the calibration and the signature.
+- `trials` prints the selecting trials in the registry as JSON; `--family NAME` narrows it.
+- Assumption (not tested here): `config/` is built into the image, so a hash line written inside the container is lost on rebuild. After `calibrate` or `sign`, copy the new hash line (`calibration_sha256` from the calibration report, `approved_sha256` as printed by `sign`) into `config\intelligence\gate.yaml` on the host and rebuild. Recorded as open question D-45.
 
 **Evaluation reports (change nothing).**
 
