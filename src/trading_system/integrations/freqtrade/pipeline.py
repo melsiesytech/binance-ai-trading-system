@@ -595,11 +595,7 @@ class PipelineProposalSource:
         baseline = controls.peak_baseline_after(
             self._ledger, previous.recorded_at if previous else None
         )
-        ledger_open = {
-            p.freqtrade_trade_id
-            for p in self._ledger.current_positions()
-            if p.status is PositionStatus.OPEN
-        }
+        ledger_open = self._ledger.open_trade_ids()
         snapshot = build_snapshot(
             now,
             self._wallet.cash(),

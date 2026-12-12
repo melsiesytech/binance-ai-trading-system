@@ -44,3 +44,8 @@ A strategy version becomes `VALIDATED` only if, on walk-forward and holdout: pro
 - **Verified fact:** reports now include `code_hash`, a stressed holdout run, holdout evidence per regime and fundamentals coverage.
 - **Verified fact:** `strategy promote` is the only way to VALIDATED. It re-checks the in-sample gate and the first-use holdout (D-36) from the report's measured values against `config/intelligence/promotion.yaml`, requires an owner reason, and records the new status with a `strategy.promoted` event holding the report's sha256 and the holdout evidence. It refuses unless `approved_sha256` in that file equals the hash of its current thresholds (D-31), so any later change to a threshold withdraws the owner's approval. A changed strategy returns to DRAFT and loses that evidence.
 - **Open question:** D-31 thresholds and D-32 holdout timing remain owner decisions.
+
+## Implementation status (speed-up, 2026-12-12)
+
+- **Verified fact:** `validate --jobs N` runs the base, stressed, sensitivity and holdout backtests of one strategy in up to N spawned worker processes. Each backtest writes its own research ledger, so they share no state; the report is the same for any N (contract test `test_parallel_backtests_give_the_same_report`).
+- **Verified fact:** research ledgers are throwaway SQLite files written without a disk sync per write; a crash mid-run loses only that run's ledger, which the next run recreates.

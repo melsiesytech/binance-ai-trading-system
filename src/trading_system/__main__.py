@@ -439,6 +439,12 @@ def main(argv: list[str] | None = None) -> int:
     val.add_argument("--user-data-dir", default="user_data")
     val.add_argument("--config", default="config/freqtrade/config.json")
     val.add_argument("--out", default="reports/validation")
+    val.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="backtests to run side by side (CPU cores to use); results do not change",
+    )
     strat = sub.add_parser("strategy", help="strategy status changes (owner only)")
     strat_sub = strat.add_subparsers(dest="strategy_command", required=True)
     strat_sub.add_parser("status", help="each strategy's current status in the ledger")

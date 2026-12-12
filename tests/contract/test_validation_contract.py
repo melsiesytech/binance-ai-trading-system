@@ -109,3 +109,32 @@ def test_validate_writes_a_complete_report(
     assert second["holdout"]["label"].startswith("in-sample (holdout used")
     assert len((out / "holdout-log.jsonl").read_text().splitlines()) == 2
     assert load_evidence(out / "evidence.json").basis == "in-sample"
+
+
+def test_parallel_backtests_give_the_same_report(
+    research_config: dict[str, Any],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``--jobs`` only changes how many backtests run at once, never the numbers."""
+    # Forked workers inherit the offline-markets patch; spawned ones (the default) would
+    # reach for Binance. The real runs use spawn with the network.
+    monkeypatch.setattr(v, "_START_METHOD", "fork")
+    registry = load_registry(ROOT / "config" / "strategies")
+    kw: dict[str, Any] = {
+        "registry": registry,
+        "holdout_span": timedelta(days=7),
+        "window_months": 1,
+        "now": datetime(2026, 12, 11, tzinfo=UTC),
+        "holdout": False,
+    }
+    end = datetime(2025, 3, 12, tzinfo=UTC)
+    serial = v.run_validation(
+        research_config, "trend-pullback", end, out_dir=tmp_path / "a", jobs=1, **kw
+    )
+    parallel = v.run_validation(
+        research_config, "trend-pullback", end, out_dir=tmp_path / "b", jobs=3, **kw
+    )
+    for key in ("in_sample", "base", "stressed", "windows", "sensitivity", "gate"):
+        assert parallel[key] == serial[key], key
+    assert serial["base"]["trades"] >= 1

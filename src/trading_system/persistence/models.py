@@ -54,6 +54,7 @@ class Base(DeclarativeBase):
 
 class SystemEvent(Base):
     __tablename__ = "system_events"
+    __table_args__ = (Index("ix_system_events_kind_occurred_at", "kind", "occurred_at"),)  # 0004
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
@@ -104,10 +105,17 @@ UNIQUE: dict[str, list[tuple[str, ...]]] = {
 INDEXES: dict[str, list[tuple[str, ...]]] = {
     "market_observations": [("pair", "timeframe", "candle_open_time")],
     "strategy_definitions": [("strategy_key", "recorded_at")],
-    "orders": [("freqtrade_order_id", "recorded_at")],
-    "positions": [("freqtrade_trade_id", "recorded_at")],
-    "portfolio_snapshots": [("as_of",)],
+    # 0004: every per-candle or per-decision lookup (Ledger.latest / recorded_since /
+    # latest_event) has an index, so a backtest's cost no longer grows with ledger size.
+    "orders": [("freqtrade_order_id", "recorded_at"), ("proposal_id", "recorded_at")],
+    "positions": [
+        ("freqtrade_trade_id", "recorded_at"),
+        ("entry_order_id", "recorded_at"),
+        ("recorded_at", "id"),
+    ],
+    "portfolio_snapshots": [("as_of",), ("recorded_at", "id")],
     "fundamental_assessments": [("pair", "as_of")],
+    "risk_decisions": [("proposal_id", "recorded_at"), ("recorded_at", "id")],
 }
 
 

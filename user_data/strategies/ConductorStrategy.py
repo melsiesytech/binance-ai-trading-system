@@ -169,7 +169,8 @@ class ConductorStrategy(IStrategy):
         if url is None:
             return
         self.ledger_url = url
-        self.ledger = Ledger(make_engine(url))
+        # a research run's own SQLite ledger is scratch: no disk sync per commit
+        self.ledger = Ledger(make_engine(url, durable=not self.research))
         gate = RiskGate(
             self.ledger,
             self.risk_config,

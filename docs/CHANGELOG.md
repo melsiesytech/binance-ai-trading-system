@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-12 — Faster validation: ledger indexes, parallel backtests
+- Owner request: validation was too slow, and missing indexes should be fixed.
+- Migration 0004 adds the lookup indexes the ledger queries use and had no index for: orders by Freqtrade order id and by proposal, positions by Freqtrade trade id and by entry order, risk decisions by proposal, portfolio snapshots by `as_of`, fundamental assessments by pair and `as_of`, system events by kind and time, and newest-row indexes for positions, snapshots and decisions. Indexes only; no data or columns change.
+- The per-candle portfolio check asks the ledger only for the trade ids whose newest position row is OPEN (`Ledger.open_trade_ids`), instead of loading every position; `current_positions()` now selects the newest row per trade in the database.
+- Research backtests write their throwaway SQLite ledger without a disk sync on every write (`make_engine(durable=False)`). Dry-run and the Postgres ledger are unchanged and stay durable.
+- `validate --jobs N` runs a strategy's backtests side by side in N worker processes (spawned, not forked). Default 1. Results do not depend on N; a contract test compares `--jobs 1` and `--jobs 3` reports.
+- Verified fact (sandbox benchmark, synthetic 8-pair 1h data, 240 days, trend-pullback): one backtest 51.4 s → 31.2 s with identical trades (53) and rejections (10); a whole validation (10 backtests, 4 cores) 404.5 s → 77.7 s with `--jobs 4`, report identical to the old code.
+- Runbook §3 adds `--jobs 4`. No change to risk limits, pairs, strategy statuses, gates or owner decisions. No live trading.
+
 ## 2026-12-11 — Runbook: extending existing market data
 - Runbook §2: `download-data` now runs with `--prepend` (older history) and then without it (newest candles). Verified fact: on Freqtrade 2026.11 the previous single command could not extend existing files backwards. Added `list-data --show-timerange` and `--no-deps` to the data commands. Runbook §3: `--end` is the day after the last full day (example `20261211`), rebuild the image after a pull, `--no-deps`. Documentation only.
 
