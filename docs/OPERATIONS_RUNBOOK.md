@@ -28,24 +28,39 @@ If a step does not show the "Success looks like" result, stop and send the outpu
 ## 2. Download market data
 
 ```powershell
-docker compose run --rm freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100
+docker compose run --rm --no-deps freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100 --prepend
+docker compose run --rm --no-deps freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100
 ```
-**Success looks like:** one line per pair, ending without errors. The data is kept in the Docker volume `ftdata`, not in the project folder. Only 1h candles are needed: the system builds 4h candles from them. 1100 days covers the 1000-candle warm-up, about two years of in-sample history and the six-month holdout.
+**Success looks like:** one line per pair for each command, ending without errors. The data is kept in the Docker volume `ftdata`, not in the project folder. Only 1h candles are needed: the system builds 4h candles from them. 1100 days covers the 1000-candle warm-up, about two years of in-sample history and the six-month holdout.
+
+- **Why two commands (verified fact, Freqtrade 2026.11):** when a pair already has data, `download-data` only adds candles **after** the last one it has; it does not fetch older history and only logs "Requested start date ... earlier than local data start date". `--prepend` fetches the history **before** your first candle (and adds nothing newer); the second command then adds the newest candles. Both merge with the existing file and drop duplicates, so no candle you already have is deleted. On a first download the first command simply downloads everything. Never use `--erase` (it deletes the existing data).
+- `--no-deps` keeps the database and the other services from starting for a data command.
+
+Check what you have (first and last candle per pair and timeframe; `list-data` has no timeframe filter and lists every timeframe it finds):
+```powershell
+docker compose run --rm --no-deps freqtrade list-data --config /freqtrade/config/freqtrade/config.json --show-timerange
+```
+**Success looks like:** every pair's `1h` row starts at least 1100 days before today.
 
 Check the data quality:
 ```powershell
-docker compose run --rm --entrypoint python freqtrade -m trading_system data-quality --datadir /freqtrade/user_data/data/binance --timeframe 1h --allowlist /freqtrade/config/freqtrade/pairs.json
+docker compose run --rm --no-deps --entrypoint python freqtrade -m trading_system data-quality --datadir /freqtrade/user_data/data/binance --timeframe 1h --allowlist /freqtrade/config/freqtrade/pairs.json
 ```
 **Success looks like:** `"all_ok": true`, with all 8 pairs listed (a pair without data shows `UNAVAILABLE`). Send the output back either way.
 
 ## 3. Validate each strategy (research backtests)
 
-Run once per strategy. Replace `20261210` with the last full day of your downloaded data. The reports are written to the `reports\validation` folder in this project.
+Run once per strategy. `--end` is the day **after** the last full day of your data: it means midnight UTC at the start of that date, and only candles before it are used. Example: data downloaded on 2026-12-11 ends mid-day on the 11th, so the last full day is the 10th and `--end` is `20261211`. The reports are written to the `reports\validation` folder in this project.
+
+After every `git pull`, rebuild the image first so the commands below run the current code (this only builds; it starts nothing):
+```powershell
+docker compose build freqtrade
+```
 
 ```powershell
 mkdir reports\validation -Force
 foreach ($s in "trend-pullback", "range-reversion", "vol-breakout") {
-  docker compose run --rm -v "${PWD}\reports:/freqtrade/user_data/reports" --entrypoint python freqtrade -m trading_system validate --strategy $s --datadir /freqtrade/user_data/data/binance --end 20261210 --user-data-dir /freqtrade/user_data --config /freqtrade/config/freqtrade/config.json --out /freqtrade/user_data/reports/validation
+  docker compose run --rm --no-deps -v "${PWD}\reports:/freqtrade/user_data/reports" --entrypoint python freqtrade -m trading_system validate --strategy $s --datadir /freqtrade/user_data/data/binance --end 20261211 --user-data-dir /freqtrade/user_data --config /freqtrade/config/freqtrade/config.json --out /freqtrade/user_data/reports/validation
 }
 ```
 **Success looks like:** for each strategy, a line such as `{"paths": [...], "holdout": null, "gate_passed": false}`, and files `<strategy>-1.0.0-<date>.md` and `.json` plus `evidence.json` in `reports\validation`. **Send all files in that folder back.** Each run takes several minutes (about ten backtests).
