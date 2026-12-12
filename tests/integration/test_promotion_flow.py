@@ -19,6 +19,7 @@ from trading_system.domain.intelligence import StrategyDefinition, revise
 from trading_system.domain.research import HoldoutAccess
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import load_gate
+from trading_system.evidence.inputs import perturbations
 from trading_system.evidence.trials import spec_hash
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
@@ -45,6 +46,13 @@ SPEC = spec_hash(
 )
 
 
+HOLD_START = datetime(2025, 10, 1, tzinfo=UTC)  # granted window: 20251001-20260401
+PERTURBATIONS = [
+    {"params": p, "bound": 0.3}
+    for p in perturbations(ITEM.params, float(CFG.robustness.perturbation))
+]
+
+
 @pytest.fixture
 def ledger(ledger_url: str) -> Iterator[Ledger]:
     engine = make_engine(ledger_url)
@@ -57,8 +65,8 @@ def seed(ledger: Ledger) -> StrategyDefinition:
         HoldoutAccess(
             recorded_at=T0,
             spec_hash=SPEC,
-            window_start=T0 - timedelta(days=182),
-            window_end=T0,
+            window_start=HOLD_START,
+            window_end=HOLD_START + timedelta(days=182),
             granted=True,
             reason="granted: first access for this spec",
         )
@@ -99,12 +107,12 @@ def write_report(tmp_path: Path, **over: Any) -> Path:
         "missing_r_share": 0.0,
         "daily_r_path": str(tmp_path / "daily.csv"),
         "daily_r_sha256": "f" * 64,
-        "perturbations": [{"params": {"rsi_dip": 32.0}, "bound": 0.3}],
+        "perturbations": PERTURBATIONS,
         "one_slot": {"max_drawdown": 0.02, "trades": 400},
-        "windows": [{"expectancy_r": 0.5}] * 11,
         "gate_v2": {"verdict": "PASS", "checks": []},
         "holdout": {
             "label": "holdout (first use)",
+            "range": "20251001-20260401",
             "metrics": {"expectancy_r": 0.15},
             "evidence": [
                 {

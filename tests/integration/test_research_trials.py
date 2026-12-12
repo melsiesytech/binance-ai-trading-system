@@ -117,6 +117,21 @@ def test_import_counts_each_legacy_report_once(ledger: Ledger, tmp_path: Path) -
     }
 
 
+@pytest.mark.parametrize("schema", [2, 3])
+def test_import_skips_schema_2_reports(ledger: Ledger, tmp_path: Path, schema: int) -> None:
+    """A Phase 8 report already registered its own trials when validate ran: importing it
+    again would double count it as an extra selecting trial."""
+    _report(tmp_path, "alpha", "1.0.0", "20261201", schema=schema)
+    assert import_legacy_reports(ledger, tmp_path, T0) == 0
+    assert selecting_trials(ledger) == []
+
+
+def test_import_skips_per_run_report_names(ledger: Ledger, tmp_path: Path) -> None:
+    _report(tmp_path, "alpha", "1.0.0", "20261201T153000", schema=2)
+    _report(tmp_path, "beta", "1.0.0", "20261201T153000")  # new name form: not legacy
+    assert import_legacy_reports(ledger, tmp_path, T0) == 0
+
+
 def test_import_same_spec_new_report_file_is_a_new_trial(ledger: Ledger, tmp_path: Path) -> None:
     _report(tmp_path, "alpha", "1.0.0", "20261201")
     _report(tmp_path, "alpha", "1.0.0", "20261202")

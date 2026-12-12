@@ -5,18 +5,25 @@ recomputes the gate from the report's raw per-trade R and the ledger, never trus
 ``gate_v2``). Multiple-testing deflation sees every selecting trial in the ledger: those with
 a readable daily R file whose sha256 matches become columns of the daily R frame; those
 without one (imported legacy runs, moved or edited files) count as independent extra
-trials. Fails closed: a malformed report raises ``ValueError``/``KeyError``/``TypeError``."""
+trials. Promotion never reads the report's aggregated fields (``windows``, ``gate``,
+``gate_v2``): the windows are recomputed from the raw base trades, and the perturbation
+runs must be exactly the ones the current strategy parameters call for. Fails closed: a
+report that cannot be evaluated as it stands raises ``ReportRefused`` (its message is the
+reason); a malformed one raises ``ValueError``/``KeyError``/``TypeError``."""
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import math
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from trading_system.domain.enums import StrategyStatus
@@ -30,6 +37,81 @@ SCHEMA = 2
 LEGACY_REPORT = "report predates the Phase 8 gate (schema 1)"
 PHASE_11 = "system comparison with validated strategies: Phase 11"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+class ReportRefused(ValueError):
+    """The report cannot be evaluated as it stands; the message is the refusal reason."""
+
+
+def perturbations(params: Mapping[str, float], size: float) -> list[dict[str, float]]:
+    """Each parameter ±``size`` alone, then each unordered pair with all four sign
+    combinations (spec 6.4 robustness). ``validate`` runs exactly these; promotion requires
+    exactly these."""
+    names = sorted(params)
+    factors = (1 - size, 1 + size)
+    singles = [{name: params[name] * f} for name in names for f in factors]
+    pairs = [
+        {a: params[a] * fa, b: params[b] * fb}
+        for a, b in itertools.combinations(names, 2)
+        for fa in factors
+        for fb in factors
+    ]
+    return singles + pairs
+
+
+def window_bounds(start: datetime, end: datetime, months: int) -> list[tuple[datetime, datetime]]:
+    """Consecutive calendar windows of ``months`` months over [start, end); the last one
+    ends at ``end``."""
+    out = []
+    lo = start
+    while lo < end:
+        hi = min((pd.Timestamp(lo) + pd.DateOffset(months=months)).to_pydatetime(), end)
+        out.append((lo, hi))
+        lo = hi
+    return out
+
+
+def window_expectancies(
+    trades: Sequence[TradeR], start: datetime, end: datetime, months: int
+) -> list[float | None]:
+    """Mean R of the trades closed in each window (``window_bounds``); None when empty."""
+    out: list[float | None] = []
+    for lo, hi in window_bounds(start, end, months):
+        rs = [t.r for t in trades if lo <= t.closed < hi]
+        out.append(float(np.mean(rs)) if rs else None)
+    return out
+
+
+def _params_key(params: Mapping[str, Any]) -> tuple[tuple[str, float], ...]:
+    return tuple(sorted((str(k), float(v)) for k, v in params.items()))
+
+
+def require_perturbations(
+    rows: Sequence[Mapping[str, Any]], params: Mapping[str, float], size: float
+) -> None:
+    """The report's perturbation runs must be exactly ``perturbations(params, size)``: an
+    empty, truncated, padded or stale list would let the robustness check pass vacuously."""
+    expected = Counter(_params_key(p) for p in perturbations(params, size))
+    if not expected:
+        raise ReportRefused("the strategy has no parameters to perturb")
+    if Counter(_params_key(row["params"]) for row in rows) != expected:
+        raise ReportRefused(
+            f"report perturbations are not exactly the single and pairwise +/-{size:g} runs "
+            f"of the current strategy parameters ({len(rows)} given, "
+            f"{sum(expected.values())} expected)"
+        )
+
+
+def require_inside(
+    trades: Sequence[TradeR], lo: datetime, hi: datetime, what: str, where: str
+) -> None:
+    """Every trade must close in [lo, hi): none is silently dropped."""
+    outside = [t for t in trades if not lo <= t.closed < hi]
+    if outside:
+        raise ReportRefused(
+            f"{len(outside)} {what} trade(s) close outside the {where} "
+            f"({lo:%Y-%m-%d} .. {hi:%Y-%m-%d})"
+        )
 
 
 def report_spec_hash(report: Mapping[str, Any]) -> str:
@@ -114,9 +196,15 @@ def require_no_validated(ledger: Ledger) -> None:
 
 
 def gate_inputs_from(
-    report: Mapping[str, Any], ledger: Ledger, gate_cfg: GateConfig, risk_max_drawdown: Decimal
+    report: Mapping[str, Any],
+    ledger: Ledger,
+    gate_cfg: GateConfig,
+    risk_max_drawdown: Decimal,
+    *,
+    params: Mapping[str, float],
 ) -> GateInputs:
-    """GateInputs from the report's raw data and the ledger's selecting trials."""
+    """GateInputs from the report's raw data and the ledger's selecting trials. ``params``
+    are the strategy's parameter values: the report's perturbations must be exactly theirs."""
     if report.get("schema") != SCHEMA:
         raise ValueError(LEGACY_REPORT)
     if not Decimal(0) < risk_max_drawdown <= Decimal(1):
@@ -127,6 +215,11 @@ def gate_inputs_from(
     raw = report["trades_r"]
     base = trades_r(raw["base"])
     stressed = trades_r(raw["stressed"])
+    lo, hi = in_sample_range(report)
+    require_inside(base, lo, hi, "base", "in-sample range")
+    require_inside(stressed, lo, hi, "stressed", "in-sample range")
+    rows = report["perturbations"]
+    require_perturbations(rows, params, float(gate_cfg.robustness.perturbation))
     holdout = None if raw["holdout_stressed"] is None else trades_r(raw["holdout_stressed"])
     own = candidate_daily_r(report)
     every: dict[str, pd.Series] = {candidate: own}
@@ -145,19 +238,14 @@ def gate_inputs_from(
     drawdown = float(report["one_slot"]["max_drawdown"])
     if not (math.isfinite(drawdown) and drawdown >= 0.0):
         raise ValueError(f"one-slot max_drawdown must be a positive fraction, got {drawdown}")
-    perturbation_bounds = [
-        float("nan") if p["bound"] is None else float(p["bound"]) for p in report["perturbations"]
-    ]
+    perturbation_bounds = [float("nan") if p["bound"] is None else float(p["bound"]) for p in rows]
     family_daily = _frame(family)
     return GateInputs(
         candidate=candidate,
         in_sample=base,
         in_sample_stressed=stressed,
         holdout_stressed=holdout,
-        windows_r=[
-            None if w["expectancy_r"] is None else float(w["expectancy_r"])
-            for w in report["windows"]
-        ],
+        windows_r=window_expectancies(base, lo, hi, gate_cfg.robustness.window_months),
         perturbation_bounds=perturbation_bounds,
         family_daily=family_daily,
         all_selecting_daily=_frame(every),

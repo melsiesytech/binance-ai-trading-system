@@ -19,9 +19,11 @@ from trading_system.domain.research import ResearchTrial
 from trading_system.evidence.gate import load_gate
 from trading_system.evidence.inputs import (
     LEGACY_REPORT,
+    ReportRefused,
     candidate_daily_r,
     daily_csv,
     gate_inputs_from,
+    perturbations,
     read_daily,
     report_spec_hash,
 )
@@ -35,6 +37,8 @@ CFG = load_gate(ROOT / "config/intelligence/gate.yaml")
 RISK_DD = Decimal("0.05")
 T0 = datetime(2026, 12, 12, tzinfo=UTC)
 H = "c" * 64
+PARAMS = {"a": 10.0, "b": 4.0}
+SIZE = float(CFG.robustness.perturbation)
 
 
 def _rows(n: int, start: datetime) -> list[dict[str, Any]]:
@@ -61,11 +65,11 @@ def _report(**over: Any) -> dict[str, Any]:
         "missing_r_share": 0.025,
         "daily_r_sha256": "d" * 64,
         "perturbations": [
-            {"params": {"a": 1.0}, "bound": 0.2},
-            {"params": {"a": 2.0}, "bound": None},
+            {"params": p, "bound": None if i == 1 else 0.2}
+            for i, p in enumerate(perturbations(PARAMS, SIZE))
         ],
         "one_slot": {"max_drawdown": 0.01, "trades": 40},
-        "windows": [{"expectancy_r": 0.5}, {"expectancy_r": None}],
+        "windows": [{"expectancy_r": 99.0}],  # old field: never read
     } | over
 
 
@@ -125,18 +129,25 @@ def _trial(
 
 def test_legacy_report_is_refused() -> None:
     with pytest.raises(ValueError, match=r"report predates the Phase 8 gate \(schema 1\)"):
-        gate_inputs_from({"strategy": "x"}, None, CFG, RISK_DD)  # type: ignore[arg-type]
+        gate_inputs_from({"strategy": "x"}, None, CFG, RISK_DD, params=PARAMS)  # type: ignore[arg-type]
     assert LEGACY_REPORT == "report predates the Phase 8 gate (schema 1)"
 
 
 def test_inputs_come_from_the_raw_report(ledger: Ledger) -> None:
     report = _report()
-    inputs = gate_inputs_from(report, ledger, CFG, RISK_DD)
+    inputs = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS)
     candidate = report_spec_hash(report)
     assert inputs.candidate == candidate == spec_hash("trend-pullback", "1.0.0", H, H)
     assert len(inputs.in_sample) == 40 and inputs.in_sample[0].r == 2.0
     assert inputs.holdout_stressed is None
-    assert inputs.windows_r == [0.5, None]
+    # windows recomputed from the base trades over the in-sample range (3-month windows)
+    rs = [t.r for t in inputs.in_sample]
+    first = [t.r for t in inputs.in_sample if t.closed < datetime(2024, 4, 1, tzinfo=UTC)]
+    second = rs[len(first) :]
+    assert inputs.windows_r == [
+        pytest.approx(sum(first) / len(first)),
+        pytest.approx(sum(second) / len(second)),
+    ]
     assert inputs.perturbation_bounds[0] == 0.2 and math.isnan(inputs.perturbation_bounds[1])
     assert inputs.one_slot.max_drawdown == 0.01 and inputs.one_slot.trades == inputs.in_sample
     assert inputs.baseline is None and inputs.missing_r_share == 0.025
@@ -157,7 +168,7 @@ def test_selecting_trials_become_columns_or_extra_trials(ledger: Ledger, tmp_pat
     (tmp_path / "moved.csv").unlink()
     _trial(ledger, tmp_path, "not-selecting", series=_series(6), selecting=False)
     report = _report()
-    inputs = gate_inputs_from(report, ledger, CFG, RISK_DD)
+    inputs = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS)
     candidate = report_spec_hash(report)
     every = inputs.all_selecting_daily
     assert set(every.columns) == {candidate, str(same_family.id), str(other_family.id)}
@@ -194,7 +205,7 @@ def test_the_runs_own_trial_is_the_candidate_column(ledger: Ledger, tmp_path: Pa
             daily_r_sha256=sha,
         )
     )
-    inputs = gate_inputs_from(_report(daily_r_sha256=sha), ledger, CFG, RISK_DD)
+    inputs = gate_inputs_from(_report(daily_r_sha256=sha), ledger, CFG, RISK_DD, params=PARAMS)
     assert list(inputs.all_selecting_daily.columns) == [report_spec_hash(report)]
     assert inputs.extra_independent_trials == 0
 
@@ -220,7 +231,7 @@ def test_validated_strategy_raises_phase_11(ledger: Ledger) -> None:
     )
     ledger.record(row)
     with pytest.raises(NotImplementedError, match="Phase 11"):
-        gate_inputs_from(_report(), ledger, CFG, RISK_DD)
+        gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS)
     # a later non-VALIDATED row of that strategy lifts it
     ledger.record(
         row.model_copy(
@@ -231,17 +242,84 @@ def test_validated_strategy_raises_phase_11(ledger: Ledger) -> None:
             }
         )
     )
-    assert gate_inputs_from(_report(), ledger, CFG, RISK_DD).baseline is None
+    assert gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS).baseline is None
 
 
 @pytest.mark.parametrize("dd", [-0.01, float("nan")])
 def test_one_slot_drawdown_must_be_a_positive_fraction(ledger: Ledger, dd: float) -> None:
     with pytest.raises(ValueError, match="positive fraction"):
-        gate_inputs_from(_report(one_slot={"max_drawdown": dd, "trades": 1}), ledger, CFG, RISK_DD)
+        gate_inputs_from(
+            _report(one_slot={"max_drawdown": dd, "trades": 1}), ledger, CFG, RISK_DD, params=PARAMS
+        )
 
 
 def test_naive_close_time_is_rejected(ledger: Ledger) -> None:
     rows = [{"pair": "P/USDT", "closed": "2024-01-02T00:00:00", "r": 1.0}]
     raw = {"base": rows, "stressed": rows, "holdout_stressed": None}
     with pytest.raises(ValueError, match="timezone"):
-        gate_inputs_from(_report(trades_r=raw), ledger, CFG, RISK_DD)
+        gate_inputs_from(_report(trades_r=raw), ledger, CFG, RISK_DD, params=PARAMS)
+
+
+def test_windows_follow_the_gate_window_months(ledger: Ledger) -> None:
+    one_month = CFG.model_copy(
+        update={"robustness": CFG.robustness.model_copy(update={"window_months": 1})}
+    )
+    inputs = gate_inputs_from(_report(), ledger, one_month, RISK_DD, params=PARAMS)
+    assert len(inputs.windows_r) == 5  # 2024-01 .. 2024-05
+
+
+def test_empty_window_is_none(ledger: Ledger) -> None:
+    rows = [{"pair": "P/USDT", "closed": "2024-01-05T00:00:00+00:00", "r": 1.0}]
+    raw = {"base": rows, "stressed": rows, "holdout_stressed": None}
+    inputs = gate_inputs_from(_report(trades_r=raw), ledger, CFG, RISK_DD, params=PARAMS)
+    assert inputs.windows_r == [1.0, None]
+
+
+@pytest.mark.parametrize("which", ["base", "stressed"])
+@pytest.mark.parametrize("closed", ["2023-12-31T23:00:00+00:00", "2024-06-01T00:00:00+00:00"])
+def test_in_sample_trades_outside_the_range_are_refused(
+    ledger: Ledger, which: str, closed: str
+) -> None:
+    report = _report()
+    report["trades_r"] = dict(report["trades_r"])
+    report["trades_r"][which] = [
+        *report["trades_r"][which],
+        {"pair": "P/USDT", "closed": closed, "r": 1.0},
+    ]
+    with pytest.raises(ReportRefused, match="outside the in-sample range"):
+        gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],  # empty: all([]) would pass the robustness check
+        "truncated",
+        "duplicated",
+        "other values",
+    ],
+)
+def test_perturbations_must_be_exactly_the_expected_set(ledger: Ledger, rows: Any) -> None:
+    expected = [{"params": p, "bound": 0.2} for p in perturbations(PARAMS, SIZE)]
+    if rows == "truncated":
+        rows = expected[:-1]
+    elif rows == "duplicated":
+        rows = [*expected[:-1], expected[0]]
+    elif rows == "other values":
+        rows = [*expected[:-1], {"params": {"a": 1.0, "b": 1.0}, "bound": 0.2}]
+    with pytest.raises(ReportRefused, match="perturbations"):
+        gate_inputs_from(_report(perturbations=rows), ledger, CFG, RISK_DD, params=PARAMS)
+    # the same report for other strategy parameters is refused too
+    with pytest.raises(ReportRefused, match="perturbations"):
+        gate_inputs_from(_report(), ledger, CFG, RISK_DD, params={"a": 11.0, "b": 4.0})
+
+
+def test_reordered_perturbations_are_accepted(ledger: Ledger) -> None:
+    rows = [{"params": p, "bound": 0.2} for p in reversed(perturbations(PARAMS, SIZE))]
+    inputs = gate_inputs_from(_report(perturbations=rows), ledger, CFG, RISK_DD, params=PARAMS)
+    assert len(inputs.perturbation_bounds) == 2 * 2 + 1 * 4
+
+
+def test_a_strategy_without_parameters_is_refused(ledger: Ledger) -> None:
+    with pytest.raises(ReportRefused, match="no parameters"):
+        gate_inputs_from(_report(perturbations=[]), ledger, CFG, RISK_DD, params={})

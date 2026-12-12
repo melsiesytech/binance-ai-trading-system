@@ -609,6 +609,7 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     from trading_system.domain.research import HoldoutAccess
     from trading_system.domain.versions import ConfigVersion
     from trading_system.evidence.gate import load_gate
+    from trading_system.evidence.inputs import perturbations
     from trading_system.evidence.trials import spec_hash
     from trading_system.strategies import promotion as pr
 
@@ -640,8 +641,8 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
         HoldoutAccess(
             recorded_at=t,
             spec_hash=spec,
-            window_start=t - timedelta(days=182),
-            window_end=t,
+            window_start=datetime(2025, 10, 1, tzinfo=UTC),
+            window_end=datetime(2026, 4, 1, tzinfo=UTC),
             granted=True,
             reason="granted: first access for this spec",
         )
@@ -675,11 +676,14 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
                 "missing_r_share": 0.0,
                 "daily_r_path": str(tmp_path / "daily.csv"),
                 "daily_r_sha256": "f" * 64,
-                "perturbations": [{"params": {"rsi_dip": 32.0}, "bound": 0.3}],
+                "perturbations": [
+                    {"params": p, "bound": 0.3}
+                    for p in perturbations(row.parameters["values"], 0.2)
+                ],
                 "one_slot": {"max_drawdown": 0.02, "trades": 400},
-                "windows": [{"expectancy_r": 0.5}] * 11,
                 "holdout": {
                     "label": "holdout (first use)",
+                    "range": "20251001-20260401",
                     "metrics": {"expectancy_r": 0.2},
                     "evidence": [
                         {

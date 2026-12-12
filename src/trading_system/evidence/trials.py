@@ -47,6 +47,8 @@ def _trial_from_report(path: Path, now: datetime) -> ResearchTrial | None:
         return None
     try:
         data = json.loads(path.read_text())
+        if "schema" in data:
+            return None  # Phase 8 report: validate registered its trials when it ran
         window = _IN_SAMPLE.match(str(data["in_sample"]))
         if window is None:
             return None
@@ -73,7 +75,9 @@ def _trial_from_report(path: Path, now: datetime) -> ResearchTrial | None:
 
 
 def import_legacy_reports(ledger: Ledger, report_dir: Path, now: datetime) -> int:
-    """Register one imported, selecting trial per pre-Phase-8 validate report. Idempotent:
+    """Register one imported, selecting trial per pre-Phase-8 validate report (named
+    ``<key>-<version>-YYYYmmdd.json``, no ``schema`` field); Phase 8 reports are skipped,
+    their trials are already in the ledger. Idempotent:
     a report already registered (same spec hash and file name) is skipped. Returns the
     number of trials added."""
     known = {

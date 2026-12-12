@@ -424,7 +424,7 @@ def test_insufficient_perturbation_bound_is_null_and_fails_closed(
     report = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
     (entry,) = [p for p in report["perturbations"] if p["params"] == short]
     assert entry["bound"] is None
-    inputs = gate_inputs_from(report, ledger, gate_cfg, Decimal("0.05"))
+    inputs = gate_inputs_from(report, ledger, gate_cfg, Decimal("0.05"), params=params)
     assert sum(1 for b in inputs.perturbation_bounds if math.isnan(b)) == 1
     check = next(c for c in report["gate_v2"]["checks"] if c["check"] == "perturbations")
     assert check["passed"] is False and check["measured"] is None  # NaN written as null
@@ -496,6 +496,11 @@ def test_reruns_on_the_same_day_keep_every_daily_r_file(
     assert first["daily_r_path"] != second["daily_r_path"]
     files = sorted((tmp_path / "out").glob("*-daily-r.csv"))
     assert len(files) == 2
+    # the JSON and markdown reports are per run too: the first one is not overwritten
+    assert first["paths"] != second["paths"]
+    assert Path(first["paths"][0]).name == "trend-pullback-1.0.0-20261212T153000.json"
+    assert Path(second["paths"][1]).name == "trend-pullback-1.0.0-20261212T153005.md"
+    assert json.loads(Path(first["paths"][0]).read_text())["generated_at"] == NOW.isoformat()
     for report in (first, second):
         path = Path(report["daily_r_path"])
         assert path.name.startswith("trend-pullback-")
@@ -556,3 +561,48 @@ def test_cli_prints_the_gate_v2_verdict(
     assert main(args) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["verdict"] == "INSUFFICIENT"
+
+
+def test_windows_use_the_gate_window_months_and_match_promotion(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+    six = gate_cfg.model_copy(
+        update={"robustness": gate_cfg.robustness.model_copy(update={"window_months": 6})}
+    )
+    report = _validate(cfg, ledger, six, tmp_path, holdout=False)
+    # 2024-01-01 .. 2026-06-13 in 6-month windows
+    assert len(report["windows"]) == 5
+    item = load_registry(ROOT / "config" / "strategies")["trend-pullback"]
+    inputs = gate_inputs_from(report, ledger, six, Decimal("0.05"), params=item.params)
+    assert inputs.windows_r == [w["expectancy_r"] for w in report["windows"]]
+
+
+def test_in_sample_starts_at_the_utc_day_of_the_first_candle(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+    monkeypatch.setattr(v, "_first_date", lambda *_: FIRST + timedelta(hours=4))
+    report = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
+    assert report["windows"][0]["start"] == FIRST.isoformat()
+    assert report["in_sample"].startswith("20240101-")
+
+
+def test_report_is_written_even_when_the_gate_evaluation_fails(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+
+    def broken(*_: Any, **__: Any) -> Any:
+        raise ValueError("boom")
+
+    monkeypatch.setattr(v, "gate_inputs_from", broken)
+    with pytest.raises(ValueError, match="boom"):
+        _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
+    (json_path,) = (tmp_path / "out").glob("trend-pullback-*.json")
+    on_disk = json.loads(json_path.read_text())
+    assert on_disk["schema"] == 2 and on_disk["trades_r"]["base"]
+    assert on_disk["gate_v2"] == {"verdict": "ERROR", "error": "ValueError: boom", "checks": []}
+    assert "ERROR" in json_path.with_suffix(".md").read_text()
+    # the trials it registered point at the report that is on disk
+    assert {t.metrics["report"] for t in _trials(ledger)} == {json_path.name}

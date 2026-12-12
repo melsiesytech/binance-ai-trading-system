@@ -6,10 +6,11 @@ ledger as a new strategy row plus a ``strategy.*`` system event. Promotion to VA
 refused unless the evidence gate (config/intelligence/gate.yaml) is signed by the owner and
 calibrated for the current risk settings, the report (schema 2) belongs to exactly the
 current strategy version, config and code, the ledger holds a granted holdout access for
-that spec, and the gate, recomputed here from the report's raw per-trade R and the trial
-registry, passes. The report's own verdict is never trusted. The holdout evidence stored
-with the promotion is what dry-run ranking uses; a changed strategy goes back to DRAFT and
-loses it."""
+that spec whose window is the report's holdout (every holdout trade inside it), the
+perturbation runs are exactly those of the current parameters, and the gate, recomputed
+here from the report's raw per-trade R and the trial registry, passes. The report's own
+verdict is never trusted. The holdout evidence stored with the promotion is what dry-run
+ranking uses; a changed strategy goes back to DRAFT and loses it."""
 
 from __future__ import annotations
 
@@ -29,8 +30,11 @@ from trading_system.evidence.gate import GateConfig, Verdict, evaluate_gate
 from trading_system.evidence.inputs import (
     LEGACY_REPORT,
     SCHEMA,
+    ReportRefused,
     gate_inputs_from,
     report_spec_hash,
+    require_inside,
+    trades_r,
 )
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
@@ -83,13 +87,23 @@ def check_promotion(
             reasons.append(f"holdout is not a first use ({hold.get('label')})")
         if not hold.get("evidence"):
             reasons.append("holdout evidence is missing")
+    params = current.parameters.get("values")
+    if not isinstance(params, dict):
+        reasons.append("the current strategy has no parameter values")
+        return reasons
     try:
         spec = report_spec_hash(report)
-        if ledger.latest(HoldoutAccess, spec_hash=spec, granted=True) is None:
+        access = ledger.latest(HoldoutAccess, spec_hash=spec, granted=True)
+        if access is None:
             reasons.append(NO_HOLDOUT_ACCESS)
-        inputs = gate_inputs_from(report, ledger, cfg, risk_max_drawdown)
+        else:
+            reasons += _holdout_window_reasons(report, access)
+        inputs = gate_inputs_from(report, ledger, cfg, risk_max_drawdown, params=params)
         result = evaluate_gate(inputs, cfg, risk_max_drawdown)
     except NotImplementedError as exc:  # fail closed until Phase 11
+        reasons.append(str(exc))
+        return reasons
+    except ReportRefused as exc:
         reasons.append(str(exc))
         return reasons
     except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as exc:
@@ -100,6 +114,24 @@ def check_promotion(
         reasons.append(
             f"evidence gate verdict {result.verdict.value}; failing checks: {', '.join(failing)}"
         )
+    return reasons
+
+
+def _holdout_window_reasons(report: dict[str, Any], access: HoldoutAccess) -> list[str]:
+    """The report's holdout must be the window the ledger granted for this spec, and every
+    holdout trade must close inside it."""
+    lo, hi = access.window_start, access.window_end
+    granted = f"{lo:%Y%m%d}-{hi:%Y%m%d}"
+    reasons = []
+    shown = (report.get("holdout") or {}).get("range")
+    if shown != granted:
+        reasons.append(f"report holdout range {shown} is not the granted window {granted}")
+    rows = report["trades_r"]["holdout_stressed"]
+    if rows is not None:
+        try:
+            require_inside(trades_r(rows), lo, hi, "holdout", "granted holdout window")
+        except ReportRefused as exc:
+            reasons.append(str(exc))
     return reasons
 
 

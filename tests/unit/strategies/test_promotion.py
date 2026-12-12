@@ -15,6 +15,7 @@ import pytest
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.research import HoldoutAccess
 from trading_system.evidence.gate import GateConfig, load_gate
+from trading_system.evidence.inputs import perturbations
 from trading_system.evidence.trials import spec_hash
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
@@ -40,6 +41,13 @@ SPEC = spec_hash(
     ITEM.definition.code_hash,
 )
 IN_SAMPLE_START = datetime(2023, 1, 2, 9, tzinfo=UTC)
+HOLD_START = datetime(2025, 10, 1, tzinfo=UTC)  # the granted window (182 days)
+HOLD_END = HOLD_START + timedelta(days=182)
+SIZE = float(SIGNED.robustness.perturbation)
+
+
+def _perturbations(bound: float | None = 0.3) -> list[dict[str, Any]]:
+    return [{"params": p, "bound": bound} for p in perturbations(ITEM.params, SIZE)]
 
 
 def _rows(n: int, start: datetime, step_hours: float = 60.0) -> list[dict[str, Any]]:
@@ -73,12 +81,13 @@ def report(**over: Any) -> dict[str, Any]:
         "missing_r_share": 0.0,
         "daily_r_path": "/nowhere/daily.csv",
         "daily_r_sha256": "f" * 64,
-        "perturbations": [{"params": {"rsi_dip": 32.0}, "bound": 0.3}],
+        "perturbations": _perturbations(),
         "one_slot": {"max_drawdown": 0.02, "trades": 400},
-        "windows": [{"expectancy_r": 0.5}] * 11,
+        "windows": [{"expectancy_r": -1.0}] * 11,  # old field: never read
         "gate_v2": {"verdict": "PASS", "checks": []},
         "holdout": {
             "label": "holdout (first use)",
+            "range": "20251001-20260401",
             "metrics": {"trades": 80, "expectancy_r": 1.0},
             "evidence": [
                 {
@@ -120,8 +129,8 @@ def grant(ledger: Ledger, spec: str, granted: bool = True) -> None:
         HoldoutAccess(
             recorded_at=T0,
             spec_hash=spec,
-            window_start=T0 - timedelta(days=182),
-            window_end=T0,
+            window_start=HOLD_START,
+            window_end=HOLD_END,
             granted=granted,
             reason="granted: first access for this spec" if granted else "refused: test",
         )
@@ -171,7 +180,9 @@ def test_promotion_recomputes_gate_from_trades(ledger: Ledger) -> None:
 
 
 def test_failing_checks_are_listed(ledger: Ledger) -> None:
-    reasons = refusals(report(perturbations=[{"params": {"rsi_dip": 32.0}, "bound": None}]), ledger)
+    rows = _perturbations()
+    rows[3] = {**rows[3], "bound": None}
+    reasons = refusals(report(perturbations=rows), ledger)
     assert len(reasons) == 1
     assert "FAIL" in reasons[0] and "perturbations" in reasons[0]
 
@@ -230,7 +241,23 @@ def test_validated_strategy_in_ledger_refuses(ledger: Ledger) -> None:
         ({"holdout__evidence": []}, "evidence"),
         ({"trades_r__holdout_stressed": None}, "holdout_present"),
         ({"one_slot__max_drawdown": 0.041}, "one_slot_drawdown"),
-        ({"windows": [{"expectancy_r": None}] * 11}, "positive_windows"),
+        ({"holdout__label": "holdout (second use)"}, "first use"),
+        # every base trade in the first 3-month window: the others are empty
+        (
+            {"trades_r__base": _rows(400, IN_SAMPLE_START, 5.0)},
+            "positive_windows",
+        ),
+        ({"perturbations": []}, "not exactly the single and pairwise"),
+        ({"perturbations": _perturbations()[:-1]}, "not exactly the single and pairwise"),
+        ({"holdout__range": "20250901-20260301"}, "granted window"),
+        (
+            {"trades_r__holdout_stressed": _rows(80, datetime(2026, 1, 6, tzinfo=UTC), 48.0)},
+            "outside the granted holdout window",
+        ),
+        (
+            {"trades_r__base": _rows(400, datetime(2023, 1, 1, tzinfo=UTC), 60.0)},
+            "outside the in-sample range",
+        ),
     ],
 )
 def test_each_refusal(ledger: Ledger, override: dict[str, Any], fragment: str) -> None:
@@ -257,3 +284,21 @@ def test_malformed_report_is_refused_not_crashed(ledger: Ledger, drop: str) -> N
 def test_negative_one_slot_drawdown_is_malformed(ledger: Ledger) -> None:
     reasons = refusals(report(one_slot__max_drawdown=-0.02), ledger)
     assert any("malformed" in r and "positive fraction" in r for r in reasons), reasons
+
+
+def test_perturbations_of_other_parameter_values_are_refused(ledger: Ledger) -> None:
+    """A report made before a parameter change does not cover the current parameters."""
+    moved = current().model_copy(
+        update={
+            "parameters": ITEM.definition.parameters | {"values": {**ITEM.params, "atr_mult": 9.0}}
+        }
+    )
+    reasons = refusals(report(), ledger, cur=moved)
+    assert len(reasons) == 1 and "not exactly the single and pairwise" in reasons[0], reasons
+
+
+def test_holdout_checks_name_the_granted_window(ledger: Ledger) -> None:
+    reasons = refusals(report(holdout__range="20250901-20260301"), ledger)
+    assert reasons[0] == (
+        "report holdout range 20250901-20260301 is not the granted window 20251001-20260401"
+    )

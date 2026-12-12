@@ -40,14 +40,16 @@ def test_validate_writes_a_complete_report(
     ledger = Ledger(engine)
     gate_cfg = load_gate(ROOT / "config" / "intelligence" / "gate.yaml")
     gate_cfg = gate_cfg.model_copy(
-        update={"holdout": gate_cfg.holdout.model_copy(update={"span_days": 7})}
+        update={
+            "holdout": gate_cfg.holdout.model_copy(update={"span_days": 7}),
+            "robustness": gate_cfg.robustness.model_copy(update={"window_months": 1}),
+        }
     )
     kw: dict[str, Any] = {
         "out_dir": out,
         "registry": registry,
         "ledger": ledger,
         "gate": gate_cfg,
-        "window_months": 1,
     }
     # first use anchors the holdout at 2025-03-12: window 2025-03-05 .. 2025-03-12
     first = v.run_validation(
@@ -106,6 +108,10 @@ def test_validate_writes_a_complete_report(
     )
     assert not any("malformed" in r or "does not match" in r for r in reasons), reasons
     assert not any("holdout access" in r for r in reasons), reasons
+    # a real report holds exactly the expected perturbations, in-range trades, the granted
+    # holdout window
+    assert not any("not exactly" in r or "outside the" in r for r in reasons), reasons
+    assert not any("granted window" in r for r in reasons), reasons
     # 2025 data: no fundamentals source covers it, and the report says so
     assert first["fundamentals"] == {
         "exchange_events": "not covered",
@@ -113,7 +119,7 @@ def test_validate_writes_a_complete_report(
         "macro": "not covered",
     }
     md, js = Path(first["paths"][1]), Path(first["paths"][0])
-    assert md.name == "trend-pullback-1.0.0-20250312.md"
+    assert md.name == "trend-pullback-1.0.0-20250312T180000.md"
     assert "not evidence of future profit" in md.read_text()
     assert "Fundamentals coverage" in md.read_text()
     assert json.loads(js.read_text())["base"]["trades"] == first["base"]["trades"]
@@ -166,13 +172,15 @@ def test_parallel_backtests_give_the_same_report(
     run_migrations(url)
     gate_cfg = load_gate(ROOT / "config" / "intelligence" / "gate.yaml")
     gate_cfg = gate_cfg.model_copy(
-        update={"holdout": gate_cfg.holdout.model_copy(update={"span_days": 7})}
+        update={
+            "holdout": gate_cfg.holdout.model_copy(update={"span_days": 7}),
+            "robustness": gate_cfg.robustness.model_copy(update={"window_months": 1}),
+        }
     )
     kw: dict[str, Any] = {
         "registry": registry,
         "ledger": Ledger(make_engine(url)),
         "gate": gate_cfg,
-        "window_months": 1,
         "now": datetime(2025, 3, 12, 18, tzinfo=UTC),
         "holdout": False,
     }

@@ -21,7 +21,6 @@ from __future__ import annotations
 import copy
 import dataclasses
 import hashlib
-import itertools
 import json
 import math
 from collections import Counter
@@ -45,7 +44,9 @@ from trading_system.evidence.inputs import (
     candidate_daily_r,
     daily_csv,
     gate_inputs_from,
+    perturbations,
     require_no_validated,
+    window_bounds,
 )
 from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
 from trading_system.evidence.trials import register_trial, spec_hash
@@ -252,9 +253,7 @@ def windows(
     """Consecutive calendar windows of ``months`` months. The baselines have no fitted
     state, so each window is the out-of-sample test of rules fixed beforehand."""
     out = []
-    lo = start
-    while lo < end:
-        hi = min((pd.Timestamp(lo) + pd.DateOffset(months=months)).to_pydatetime(), end)
+    for lo, hi in window_bounds(start, end, months):  # the same windows promotion uses
         group = [t for t in trades if lo <= t.closed < hi]
         rs = [t.r_multiple for t in group if t.r_multiple is not None]
         out.append(
@@ -266,7 +265,6 @@ def windows(
                 "expectancy_r": float(np.mean(rs)) if rs else None,
             }
         )
-        lo = hi
     return out
 
 
@@ -372,6 +370,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines += [
             f"## Evidence gate (Phase 8): {gate_v2['verdict']}",
             "",
+            *([f"Evaluation failed: {gate_v2['error']}", ""] if gate_v2.get("error") else []),
             "Recomputed from the raw trades by `strategy promote`; thresholds in "
             "config/intelligence/gate.yaml (provisional until signed).",
             "",
@@ -635,21 +634,6 @@ def _first_date(datadir: Path, pairs: Iterable[str]) -> datetime:
     return first
 
 
-def perturbations(params: dict[str, float], size: float) -> list[dict[str, float]]:
-    """Each parameter ±``size`` alone, then each unordered pair with all four sign
-    combinations (spec 6.4 robustness)."""
-    names = sorted(params)
-    factors = (1 - size, 1 + size)
-    singles = [{name: params[name] * f} for name in names for f in factors]
-    pairs = [
-        {a: params[a] * fa, b: params[b] * fb}
-        for a, b in itertools.combinations(names, 2)
-        for fa in factors
-        for fb in factors
-    ]
-    return singles + pairs
-
-
 def _r_rows(trades: Sequence[TradeResult]) -> list[dict[str, Any]]:
     """``{pair, closed, r}`` of every trade with an R; trades without one are left out."""
     return [
@@ -695,7 +679,6 @@ def run_validation(
     registry: dict[str, Any],
     ledger: Ledger,
     gate: GateConfig,
-    window_months: int = 3,
     start_equity: float = 100.0,
     now: datetime | None = None,
     jobs: int = 1,
@@ -708,7 +691,10 @@ def run_validation(
     Every backtest (base, stressed, each perturbation, holdout) is registered as a research
     trial; only the base in-sample run is selecting. The report (schema 2) carries the raw
     per-trade R the evidence gate is computed from, and that gate's verdict (``gate_v2``).
-    ``risk_max_drawdown`` defaults to config/risk/provisional.yaml."""
+    ``risk_max_drawdown`` defaults to config/risk/provisional.yaml. The rolling windows are
+    gate.yaml ``robustness.window_months`` long, the same windows promotion recomputes. The
+    JSON and markdown reports are named per run (``<key>-<version>-YYYYmmddTHHMMSS``) and
+    are written even when the gate evaluation fails (``gate_v2`` then says ERROR)."""
     at = now or datetime.now(UTC)
     risk_dd = _provisional_max_drawdown() if risk_max_drawdown is None else risk_max_drawdown
     item = registry[strategy_key]
@@ -717,7 +703,10 @@ def run_validation(
     code_hash = item.definition.code_hash
     spec = spec_hash(strategy_key, version, config_hash, code_hash)
     datadir = Path(base_config["datadir"])
-    start = _first_date(datadir, base_config["exchange"]["pair_whitelist"])
+    # the backtest timerange is whole UTC days: in-sample starts at the first candle's day
+    first = _first_date(datadir, base_config["exchange"]["pair_whitelist"])
+    first = first.replace(tzinfo=UTC) if first.tzinfo is None else first.astimezone(UTC)
+    start = datetime(first.year, first.month, first.day, tzinfo=UTC)
     window = current_window(
         anchor_end(ledger, at),
         at,
@@ -758,7 +747,7 @@ def run_validation(
     stressed_trades = apply_slippage(stress_run.trades, stress_slip)
     base = metrics_for(base_run, start, split, BASE_SLIPPAGE)
     stressed = metrics_for(stress_run, start, split, stress_slip)
-    periods = windows(base_trades, start, split, window_months)
+    periods = windows(base_trades, start, split, gate.robustness.window_months)
     boot = gate.bootstrap
     confidence = float(gate.in_sample.lower_bound_confidence)
     perturbation_rows: list[dict[str, Any]] = []
@@ -787,7 +776,8 @@ def run_validation(
                 }
             )
     rows_without_r = sum(1 for t in base_run.trades if t.r_multiple is None)
-    stem = f"{strategy_key}-{version}-{at:%Y%m%d}"  # not with_suffix: the version has dots
+    # per run, like the daily R file: a same-day re-run never overwrites an earlier report
+    stem = f"{strategy_key}-{version}-{at:%Y%m%dT%H%M%S}"  # not with_suffix: version has dots
     json_path, md_path = out_dir / f"{stem}.json", out_dir / f"{stem}.md"
     # unique per run (second + spec prefix): a re-run never overwrites an earlier trial's file
     daily_path = out_dir / f"{strategy_key}-{version}-{spec[:8]}-{at:%Y%m%dT%H%M%S}-daily-r.csv"
@@ -890,10 +880,21 @@ def run_validation(
         trial(spec, config_hash, window.start, window.end, hold_trades)
         trial(spec, config_hash, window.start, window.end, hold_stressed)
 
-    verdict = evaluate_gate(gate_inputs_from(report, ledger, gate, risk_dd), gate, risk_dd)
-    report["gate_v2"] = _finite({"verdict": verdict.verdict.value, "checks": verdict.checks})
-    json_path.write_text(json.dumps(report, indent=2, default=str))
-    md_path.write_text(render_markdown(report))
+    # the trials above name this report: it is written whatever the gate evaluation does
+    try:
+        inputs = gate_inputs_from(report, ledger, gate, risk_dd, params=item.params)
+        verdict = evaluate_gate(inputs, gate, risk_dd)
+        report["gate_v2"] = _finite({"verdict": verdict.verdict.value, "checks": verdict.checks})
+    except Exception as exc:
+        report["gate_v2"] = {
+            "verdict": "ERROR",
+            "error": f"{type(exc).__name__}: {exc}",
+            "checks": [],
+        }
+        raise
+    finally:
+        json_path.write_text(json.dumps(report, indent=2, default=str))
+        md_path.write_text(render_markdown(report))
     report["paths"] = [str(json_path), str(md_path)]
     return report
 
