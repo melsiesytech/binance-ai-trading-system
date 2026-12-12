@@ -125,16 +125,24 @@ def test_evidence_round_trips_into_rank(tmp_path: Path) -> None:
     assert {e["strategy_key"] for e in data["entries"]} == {"trend-pullback", "range-reversion"}
 
 
-def test_holdout_log(tmp_path: Path) -> None:
-    log = v.HoldoutLog(tmp_path / "holdout.jsonl")
-    assert log.label("trend-pullback", "1.0.0", "a" * 64) == "holdout (first use)"
-    log.record("trend-pullback", "1.0.0", "a" * 64, T0)
-    assert log.label("trend-pullback", "1.0.0", "a" * 64).startswith("in-sample (holdout used")
-    # Spec: once per strategy version. A config or code change without a new version
-    # does not get a fresh holdout; a new version does.
-    assert log.label("trend-pullback", "1.0.0", "b" * 64).startswith("in-sample (holdout used")
-    assert log.label("trend-pullback", "1.1.0", "b" * 64) == "holdout (first use)"
-    assert log.label("breakout", "1.0.0", "a" * 64) == "holdout (first use)"
+def test_holdout_log_file_is_gone() -> None:
+    # the holdout guard (evidence.holdout, ledger-backed) replaced the jsonl log
+    assert not hasattr(v, "HoldoutLog")
+
+
+def test_cli_fails_closed_without_a_ledger(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from trading_system.__main__ import main
+    from trading_system.config import settings
+
+    def broken(**_: object) -> None:
+        raise settings.ConfigurationError("no database")
+
+    monkeypatch.setattr(settings, "load_app_settings", broken)
+    args = ["validate", "--strategy", "trend-pullback", "--datadir", "x", "--end", "20260101"]
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "ledger unavailable: ConfigurationError"
 
 
 def test_markdown_states_the_disclaimer() -> None:

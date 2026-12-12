@@ -3,7 +3,8 @@
 
 For one strategy: an in-sample run (everything before the holdout), its trades split into
 rolling 3-month windows, fee ×2 and slippage ×3 stress, ±20% on each parameter, and — only
-with ``--holdout`` — the locked holdout, logged per strategy version. The report is not
+with ``--holdout`` — the guarded holdout window (``evidence.holdout``: one access per
+spec hash, a capped number per window, every request recorded in the ledger). The report is not
 evidence of future profit, and every promotion-gate threshold is provisional until the
 owner approves it. It never changes a strategy's status.
 
@@ -22,20 +23,27 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
 from trading_system.domain.enums import RegimeLabel
+from trading_system.evidence.holdout import anchor_end, current_window, request_access
+from trading_system.evidence.trials import spec_hash
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
+from trading_system.persistence.ledger import Ledger
+
+if TYPE_CHECKING:
+    from sqlalchemy import Engine
+
+    from trading_system.evidence.gate import GateConfig
 
 BASE_FEE = 0.001  # Binance taker, per side (STRATEGY_BASELINES.md)
 BASE_SLIPPAGE = 0.0005  # per side
 FEE_STRESS = 2.0
 SLIPPAGE_STRESS = 3.0
 SENSITIVITY = 0.20
-HOLDOUT = timedelta(days=182)  # "the most recent 6 months, locked"
 MONTE_CARLO_RUNS = 1000
 DISCLAIMER = (
     "This report is research output. A backtest is not evidence of future profit. "
@@ -263,6 +271,9 @@ def gate(
     ]
 
 
+_report_gate = gate  # run_validation's ``gate`` parameter (the evidence gate) shadows it
+
+
 def evidence_entries(trades: Sequence[TradeResult]) -> list[EvidenceEntry]:
     """Expectancy in R per strategy and regime; trades without a regime are skipped."""
     trades = [t for t in trades if t.regime in RegimeLabel.__members__]
@@ -304,37 +315,6 @@ def write_evidence(path: Path, trades: Sequence[TradeResult], basis: str) -> Evi
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(evidence.model_dump_json(indent=2))
     return evidence
-
-
-class HoldoutLog:
-    """Append-only record of holdout use (one line per run). The holdout is used once per
-    strategy version (BACKTESTING_AND_VALIDATION.md): any later run of that version, even
-    with changed config or code, is labelled in-sample. The config hash is kept for audit."""
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-
-    def _uses(self) -> list[dict[str, Any]]:
-        if not self._path.is_file():
-            return []
-        return [json.loads(line) for line in self._path.read_text().splitlines() if line]
-
-    def label(self, key: str, version: str, config_hash: str) -> str:
-        for u in self._uses():
-            if (u["strategy"], u["version"]) == (key, version):
-                return f"in-sample (holdout used {u['at']})"
-        return "holdout (first use)"
-
-    def record(self, key: str, version: str, config_hash: str, at: datetime) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        line = {
-            "strategy": key,
-            "version": version,
-            "config_hash": config_hash,
-            "at": at.isoformat(),
-        }
-        with self._path.open("a") as fh:
-            fh.write(json.dumps(line) + "\n")
 
 
 def _fmt(value: Any) -> str:
@@ -442,7 +422,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     holdout = report.get("holdout")
     lines += ["", "## Holdout", ""]
     if holdout is None:
-        lines.append("Not run (use `--holdout`; it is used once per strategy version).")
+        lines.append("Not run (use `--holdout`; it is granted once per strategy spec).")
     else:
         lines += [
             f"Label: **{holdout['label']}**",
@@ -625,21 +605,42 @@ def run_validation(
     holdout: bool,
     out_dir: Path,
     registry: dict[str, Any],
-    holdout_span: timedelta = HOLDOUT,
+    ledger: Ledger,
+    gate: GateConfig,
     window_months: int = 3,
     start_equity: float = 100.0,
     now: datetime | None = None,
     jobs: int = 1,
 ) -> dict[str, Any]:
+    """In-sample is data start .. holdout window start; the holdout is the current window
+    of the guard. With ``holdout``, access is requested before any backtest runs, so a
+    refusal (``HoldoutRefused``, recorded in ``ledger``) runs nothing."""
     at = now or datetime.now(UTC)
     item = registry[strategy_key]
     version = item.definition.version
     config_hash = item.config_version.config_hash
+    code_hash = item.definition.code_hash
     datadir = Path(base_config["datadir"])
     start = _first_date(datadir, base_config["exchange"]["pair_whitelist"])
-    split = end - holdout_span
+    window = current_window(
+        anchor_end(ledger, at),
+        at,
+        timedelta(days=gate.holdout.span_days),
+        timedelta(days=gate.holdout.roll_days),
+    )
+    if end < window.end:
+        raise ValueError("data ends before the holdout window ends")
+    split = window.start
     if split <= start:
         raise ValueError("not enough history before the holdout")
+    if holdout:
+        request_access(
+            ledger,
+            spec_hash(strategy_key, version, config_hash, code_hash),
+            window,
+            at,
+            gate.holdout.max_accesses_per_window,
+        )
 
     def metrics_for(run: RunOutput, lo: datetime, hi: datetime, slip: float) -> dict[str, Any]:
         trades = apply_slippage(run.trades, slip)
@@ -681,7 +682,7 @@ def run_validation(
         "strategy": strategy_key,
         "version": version,
         "config_hash": config_hash,
-        "code_hash": item.definition.code_hash,
+        "code_hash": code_hash,
         "generated_at": at.isoformat(),
         "disclaimer": DISCLAIMER,
         "in_sample": insample,
@@ -689,38 +690,35 @@ def run_validation(
         "stressed": stressed,
         "windows": periods,
         "sensitivity": sensitivity,
-        "gate": gate(base, stressed, periods),
+        "gate": _report_gate(base, stressed, periods),
         "holdout": None,
         "fundamentals": _fundamentals_coverage(base_config, start, end),
     }
     evidence_trades = apply_slippage(base_run.trades, BASE_SLIPPAGE)
     basis = "in-sample"
     if holdout:
-        log = HoldoutLog(out_dir / "holdout-log.jsonl")
-        label = log.label(strategy_key, version, config_hash)
-        log.record(strategy_key, version, config_hash, at)
+        lo, hi = window.start, window.end
         hold_run, hold_stress = run_backtests(
             base_config,
             strategy_key,
             [
-                BacktestSpec(_range(split, end)),
-                BacktestSpec(_range(split, end), fee=BASE_FEE * FEE_STRESS),
+                BacktestSpec(_range(lo, hi)),
+                BacktestSpec(_range(lo, hi), fee=BASE_FEE * FEE_STRESS),
             ],
             jobs,
         )
         report["holdout"] = {
-            "label": label,
-            "range": _range(split, end),
-            "metrics": metrics_for(hold_run, split, end, BASE_SLIPPAGE),
-            "stressed": metrics_for(hold_stress, split, end, BASE_SLIPPAGE * SLIPPAGE_STRESS),
+            "label": "holdout (first use)",
+            "range": _range(lo, hi),
+            "metrics": metrics_for(hold_run, lo, hi, BASE_SLIPPAGE),
+            "stressed": metrics_for(hold_stress, lo, hi, BASE_SLIPPAGE * SLIPPAGE_STRESS),
             "evidence": [
                 e.model_dump(mode="json")
                 for e in evidence_entries(apply_slippage(hold_run.trades, BASE_SLIPPAGE))
             ],
         }
-        if label == "holdout (first use)":
-            evidence_trades = apply_slippage(hold_run.trades, BASE_SLIPPAGE)
-            basis = "holdout"
+        evidence_trades = apply_slippage(hold_run.trades, BASE_SLIPPAGE)
+        basis = "holdout"
     write_evidence(out_dir / "evidence.json", evidence_trades, basis)
     stem = f"{strategy_key}-{version}-{at:%Y%m%d}"  # not with_suffix: the version has dots
     json_path, md_path = out_dir / f"{stem}.json", out_dir / f"{stem}.md"
@@ -758,7 +756,25 @@ def base_config(datadir: Path, user_data_dir: Path, config_file: Path) -> dict[s
     return cfg
 
 
+def _open_ledger() -> tuple[Ledger, Engine] | None:
+    """The persistent project ledger (holdout accesses live there), opened as
+    ``python -m trading_system`` does elsewhere. Fails closed: no ledger, no validation."""
+    from trading_system.config.settings import load_app_settings
+    from trading_system.persistence.db import make_engine
+
+    try:
+        env = Path(".env")
+        settings = load_app_settings(env_file=env if env.is_file() else None)
+        engine = make_engine(settings.database_url.get_secret_value())
+    except Exception as exc:  # never print the URL
+        print(json.dumps({"error": f"ledger unavailable: {type(exc).__name__}"}))
+        return None
+    return Ledger(engine), engine
+
+
 def main(args: Any) -> int:
+    from trading_system.evidence.gate import load_gate
+    from trading_system.evidence.holdout import HoldoutRefused
     from trading_system.strategies.registry import load_registry
 
     registry = load_registry(_config_dir() / "strategies")
@@ -766,16 +782,32 @@ def main(args: Any) -> int:
         print(json.dumps({"error": f"unknown strategy {args.strategy!r}"}))
         return 1
     end = datetime.strptime(args.end, "%Y%m%d").replace(tzinfo=UTC)
-    cfg = base_config(Path(args.datadir), Path(args.user_data_dir), Path(args.config))
-    report = run_validation(
-        cfg,
-        args.strategy,
-        end,
-        holdout=args.holdout,
-        out_dir=Path(args.out),
-        registry=registry,
-        jobs=args.jobs,
-    )
+    gate_cfg = load_gate(_config_dir() / "intelligence" / "gate.yaml")
+    opened = _open_ledger()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        cfg = base_config(Path(args.datadir), Path(args.user_data_dir), Path(args.config))
+        report = run_validation(
+            cfg,
+            args.strategy,
+            end,
+            holdout=args.holdout,
+            out_dir=Path(args.out),
+            registry=registry,
+            ledger=ledger,
+            gate=gate_cfg,
+            jobs=args.jobs,
+        )
+    except HoldoutRefused as exc:
+        print(json.dumps({"error": f"holdout {exc}"}))
+        return 1
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    finally:
+        engine.dispose()
     print(
         json.dumps(
             {

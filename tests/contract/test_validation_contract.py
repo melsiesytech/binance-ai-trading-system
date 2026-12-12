@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +12,13 @@ import pytest
 pytest.importorskip("freqtrade")
 
 from trading_system.domain.enums import RegimeLabel  # noqa: E402
+from trading_system.domain.research import HoldoutAccess  # noqa: E402
+from trading_system.evidence.gate import load_gate  # noqa: E402
+from trading_system.evidence.holdout import HoldoutRefused  # noqa: E402
 from trading_system.integrations.freqtrade import validation as v  # noqa: E402
 from trading_system.intelligence.selection import Candidate, load_evidence, rank  # noqa: E402
+from trading_system.persistence.db import make_engine, run_migrations  # noqa: E402
+from trading_system.persistence.ledger import Ledger  # noqa: E402
 from trading_system.strategies.registry import load_registry  # noqa: E402
 
 from .test_pipeline_contract import research_config  # noqa: E402, F401
@@ -29,18 +34,28 @@ def test_validate_writes_a_complete_report(
     registry = load_registry(ROOT / "config" / "strategies")
     out = tmp_path / "reports"
     end = datetime(2025, 3, 12, tzinfo=UTC)
+    url = f"sqlite:///{tmp_path / 'project-ledger.db'}"
+    run_migrations(url)
+    engine = make_engine(url)
+    ledger = Ledger(engine)
+    gate_cfg = load_gate(ROOT / "config" / "intelligence" / "gate.yaml")
+    gate_cfg = gate_cfg.model_copy(
+        update={"holdout": gate_cfg.holdout.model_copy(update={"span_days": 7})}
+    )
     kw: dict[str, Any] = {
         "out_dir": out,
         "registry": registry,
-        "holdout_span": timedelta(days=7),
+        "ledger": ledger,
+        "gate": gate_cfg,
         "window_months": 1,
     }
+    # first use anchors the holdout at 2025-03-12: window 2025-03-05 .. 2025-03-12
     first = v.run_validation(
         research_config,
         "trend-pullback",
         end,
         holdout=True,
-        now=datetime(2026, 12, 11, tzinfo=UTC),
+        now=datetime(2025, 3, 12, 18, tzinfo=UTC),
         **kw,
     )
     for key in v.REQUIRED_METRICS:
@@ -75,12 +90,15 @@ def test_validate_writes_a_complete_report(
         "macro": "not covered",
     }
     md, js = Path(first["paths"][1]), Path(first["paths"][0])
-    assert md.name == "trend-pullback-1.0.0-20261211.md"
+    assert md.name == "trend-pullback-1.0.0-20250312.md"
     assert "not evidence of future profit" in md.read_text()
     assert "Fundamentals coverage" in md.read_text()
     assert json.loads(js.read_text())["base"]["trades"] == first["base"]["trades"]
-    log = (out / "holdout-log.jsonl").read_text().splitlines()
-    assert len(log) == 1 and json.loads(log[0])["strategy"] == "trend-pullback"
+    assert first["holdout"]["range"] == "20250305-20250312"
+    assert first["in_sample"].endswith("-20250305")
+    accesses = ledger.recorded_since(HoldoutAccess, datetime(1970, 1, 1, tzinfo=UTC))
+    assert [a.granted for a in accesses] == [True]
+    assert not (out / "holdout-log.jsonl").exists()
 
     ev = load_evidence(out / "evidence.json")
     entry = ev.lookup("trend-pullback", RegimeLabel.TREND_UP)
@@ -98,16 +116,16 @@ def test_validate_writes_a_complete_report(
     (ranked,) = rank([c], ev, research=False)
     assert ranked.basis == "evidence" and ranked.components["expected_edge"] != 0
 
+    # the same spec again: refused and recorded; a run without --holdout is in-sample
+    later = datetime(2025, 3, 13, tzinfo=UTC)
+    with pytest.raises(HoldoutRefused):
+        v.run_validation(research_config, "trend-pullback", end, holdout=True, now=later, **kw)
+    accesses = ledger.recorded_since(HoldoutAccess, datetime(1970, 1, 1, tzinfo=UTC))
+    assert sorted(a.granted for a in accesses) == [False, True]
     second = v.run_validation(
-        research_config,
-        "trend-pullback",
-        end,
-        holdout=True,
-        now=datetime(2026, 12, 12, tzinfo=UTC),
-        **kw,
+        research_config, "trend-pullback", end, holdout=False, now=later, **kw
     )
-    assert second["holdout"]["label"].startswith("in-sample (holdout used")
-    assert len((out / "holdout-log.jsonl").read_text().splitlines()) == 2
+    assert second["holdout"] is None
     assert load_evidence(out / "evidence.json").basis == "in-sample"
 
 
@@ -121,11 +139,18 @@ def test_parallel_backtests_give_the_same_report(
     # reach for Binance. The real runs use spawn with the network.
     monkeypatch.setattr(v, "_START_METHOD", "fork")
     registry = load_registry(ROOT / "config" / "strategies")
+    url = f"sqlite:///{tmp_path / 'project-ledger.db'}"
+    run_migrations(url)
+    gate_cfg = load_gate(ROOT / "config" / "intelligence" / "gate.yaml")
+    gate_cfg = gate_cfg.model_copy(
+        update={"holdout": gate_cfg.holdout.model_copy(update={"span_days": 7})}
+    )
     kw: dict[str, Any] = {
         "registry": registry,
-        "holdout_span": timedelta(days=7),
+        "ledger": Ledger(make_engine(url)),
+        "gate": gate_cfg,
         "window_months": 1,
-        "now": datetime(2026, 12, 11, tzinfo=UTC),
+        "now": datetime(2025, 3, 12, 18, tzinfo=UTC),
         "holdout": False,
     }
     end = datetime(2025, 3, 12, tzinfo=UTC)
