@@ -83,7 +83,7 @@ Development, backtesting and dry-run only. No API keys, no live orders, Spot onl
 
 **Not yet**
 - No real-data results: the sandbox cannot reach Binance. The owner runs `validate` (runbook §3) and sends the reports back.
-- No strategy is validated, so dry-run still makes zero trades. Promotion needs the owner's logged decision (D-31, D-32).
+- No strategy is validated, so dry-run still makes zero trades. Promotion needs the owner's logged decision (the D-31 thresholds were replaced by gate v2 in Phase 8).
 - Correlation data and ML models (Phase 6).
 
 ## Phase 6 implementation status (2026-12-11, merged into main from feat/phase-6-intelligence)
@@ -100,7 +100,7 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - The announcements endpoint is an assumption (the sandbox cannot reach binance.com); the owner checks `fundamentals refresh` on their computer.
 - Macro calendar covers 2026–2027 only; earlier backtests report macro as "not covered".
 - Token unlocks file is empty and must be curated weekly (D-33).
-- Promotion thresholds need owner approval (D-31); no strategy can be promoted until then.
+- Superseded in Phase 8: the old promotion thresholds (D-31) are replaced by evidence gate v2, which is unsigned (D-42); no strategy can be promoted until the owner signs it.
 - No ML model: only the harness and the rule baseline (by design).
 
 ## Phase 7 implementation status (2026-12-11, merged into main from feat/phase-7-continuous-paper)
@@ -108,5 +108,10 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Not verified here:** Docker Desktop autostart, Windows sleep behaviour and real Telegram delivery (owner's PC); the 8-week dry-run itself (starts after a promotion).
 - **Owner decisions:** PC now, server later (D-03); drift → pause entries and alert (D-39). Provisional ops values in D-38.
 
+## Phase 8 implementation status (2026-12-12, branch feat/phase-8-evidence-gate, awaiting owner approval to commit)
+- **Verified fact (tests):** bounds, effective trials, DSR, PBO, the gate, trial registry, holdout guard, report schema 2, promotion recomputation and refusal of old reports, calibration and signature rules.
+- **Verified fact:** calibration with the provisional values fails (power 23/100), so the gate is **unsigned** and promotion is closed until the owner decides D-42.
+- **Open questions:** D-42 (drawdown measure, pair share), D-43 (parallel validations), D-44 (system comparison, Phase 11), D-45 (gate hashes vs the image).
+
 ## Next milestone
-Owner approves the Phase 7 setup fix, runs `scripts\init_env.ps1` (adds the app role password without touching existing values), optionally enables Telegram, checks `docker compose config --quiet`, re-downloads 1h data for 1100 days (runbook §2), starts the stack (runbook §8), decides D-31 and D-32, validates and promotes a strategy; the 8-week dry-run then runs on the Phase 7 machinery. Phase 8 (live-readiness assessment) stays blocked on D-09/D-10.
+Owner approves the Phase 7 setup fix, runs `scripts\init_env.ps1` (adds the app role password without touching existing values), optionally enables Telegram, checks `docker compose config --quiet`, re-downloads 1h data for 1100 days (runbook §2), starts the stack (runbook §8), decides D-42 (the gate must pass calibration and be signed before any promotion), validates and promotes a strategy; the 8-week dry-run then runs on the Phase 7 machinery. The live-readiness assessment, which this document used to call Phase 8, is now Phase 13 in the new roadmap (`docs/superpowers/specs/2026-12-12-autonomous-research-design.md`); it stays separate, blocked on D-09/D-10 and needs explicit owner authorisation. Phase 8 is now the evidence gate.

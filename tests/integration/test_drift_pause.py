@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_promotion_flow import APPROVED, T0, S, seed, write_report
+from test_promotion_flow import APPROVED, RISK, T0, S, seed, write_report
 
 from trading_system.domain.intelligence import StrategyDefinition
 from trading_system.intelligence.evaluation.trades import TradeOutcome
@@ -37,7 +37,7 @@ def promoted(ledger: Ledger, tmp_path: Path) -> StrategyDefinition:
     seed(ledger)
     report = write_report(tmp_path)
     pr.mark_backtested(ledger, KEY, report, "r", T0 + S)
-    return pr.promote(ledger, KEY, report, "ok", APPROVED, T0 + 2 * S)
+    return pr.promote(ledger, KEY, report, "ok", APPROVED, *RISK, T0 + 2 * S)
 
 
 def losses(row: StrategyDefinition, n: int, start: int = 1, key: str = KEY) -> list[TradeOutcome]:

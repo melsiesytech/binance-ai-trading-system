@@ -1,10 +1,15 @@
-"""Owner-controlled strategy status changes (BACKTESTING_AND_VALIDATION.md, D-31).
+"""Owner-controlled strategy status changes (BACKTESTING_AND_VALIDATION.md; the Phase 8
+evidence gate replaces D-31).
 
 Nothing here runs by itself: every change is an owner command with a reason, written to the
 ledger as a new strategy row plus a ``strategy.*`` system event. Promotion to VALIDATED is
-refused unless the owner has approved the gate thresholds, the report belongs to exactly the
-current strategy version, config and code, the in-sample gate passes, and the first use of
-the holdout passes too. The holdout evidence stored with the promotion is what dry-run
+refused unless the evidence gate (config/intelligence/gate.yaml) is signed by the owner and
+calibrated for the current risk settings, the report (schema 2) belongs to exactly the
+current strategy version, config and code, the ledger holds a granted holdout access for
+that spec whose window is the report's holdout (every holdout trade inside it), the
+perturbation runs are exactly those of the current parameters, and the gate, recomputed
+here from the report's raw per-trade R and the trial registry, passes. The report's own
+verdict is never trusted. The holdout evidence stored with the promotion is what dry-run
 ranking uses; a changed strategy goes back to DRAFT and loses it."""
 
 from __future__ import annotations
@@ -16,19 +21,29 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field
-
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.intelligence import InvalidTransition, StrategyDefinition, transition
+from trading_system.domain.research import HoldoutAccess
 from trading_system.domain.versions import ConfigVersion
+from trading_system.evidence.gate import GateConfig, Verdict, evaluate_gate
+from trading_system.evidence.inputs import (
+    LEGACY_REPORT,
+    SCHEMA,
+    ReportRefused,
+    gate_inputs_from,
+    report_spec_hash,
+    require_inside,
+    trades_r,
+)
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
 
 FIRST_USE = "holdout (first use)"
 _EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 PROMOTED = "strategy.promoted"
+UNSIGNED = "gate not signed or not calibrated for the current risk settings"
+NO_HOLDOUT_ACCESS = "no granted holdout access for this spec in the ledger"
 
 
 class PromotionRefused(ValueError):
@@ -37,72 +52,22 @@ class PromotionRefused(ValueError):
         self.reasons = reasons
 
 
-class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-class InSampleGate(_Strict):
-    min_profit_factor_stressed: Decimal = Field(gt=0)
-    max_drawdown: Decimal = Field(gt=0, le=1)
-    min_trades: int = Field(ge=1)
-    min_positive_windows: int = Field(ge=0)
-    max_trade_share: Decimal = Field(gt=0, le=1)
-
-
-class HoldoutGate(_Strict):
-    min_profit_factor_stressed: Decimal = Field(gt=0)
-    max_drawdown: Decimal = Field(gt=0, le=1)
-    min_expectancy_r: Decimal
-
-
-class PromotionConfig(_Strict):
-    """``approved_sha256`` is the owner's sign-off on these exact thresholds: any later
-    change to them, however small, withdraws the approval until the owner signs again."""
-
-    approved_sha256: str | None = None
-    in_sample: InSampleGate
-    holdout: HoldoutGate
-
-    def thresholds_sha256(self) -> str:
-        block = self.model_dump(mode="json", include={"in_sample", "holdout"})
-        return hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
-
-    @property
-    def owner_approved(self) -> bool:
-        return self.approved_sha256 == self.thresholds_sha256()
-
-
-def load_promotion(path: Path) -> PromotionConfig:
-    return PromotionConfig.model_validate(yaml.safe_load(path.read_text()))
-
-
-def _num(value: Any) -> Decimal | None:
-    return None if value is None else Decimal(str(value))
-
-
-def _gt(value: Any, limit: Decimal) -> bool:
-    v = _num(value)
-    return v is not None and v > limit
-
-
-def _lt(value: Any, limit: Decimal) -> bool:
-    v = _num(value)
-    return v is not None and v < limit
-
-
 def check_promotion(
     report: dict[str, Any],
     current: StrategyDefinition,
     config_hash: str,
-    cfg: PromotionConfig,
+    cfg: GateConfig,
+    ledger: Ledger,
+    risk_max_drawdown: Decimal,
+    risk_per_trade: Decimal,
 ) -> list[str]:
-    """Every reason the report cannot promote ``current``; empty means it may. Measured
-    values are re-checked here against ``cfg``, never taken from the report's own verdict."""
+    """Every reason the report cannot promote ``current``; empty means it may. The gate is
+    re-evaluated from the report's raw trades and the ledger; ``gate_v2`` is ignored."""
+    if report.get("schema") != SCHEMA:
+        return [LEGACY_REPORT]
     reasons: list[str] = []
-    if not cfg.owner_approved:
-        reasons.append(
-            "promotion thresholds (D-31) are not approved by the owner, or changed since"
-        )
+    if not (cfg.owner_approved and cfg.calibrated_for(risk_max_drawdown, risk_per_trade)):
+        reasons.append(UNSIGNED)
     if current.status is not StrategyStatus.BACKTESTED:
         reasons.append(f"status is {current.status.value}; only BACKTESTED can be promoted")
     for field, expected in (
@@ -114,41 +79,59 @@ def check_promotion(
         if report.get(field) != expected:
             label = field.replace("_", " ")
             reasons.append(f"report {label} does not match the current strategy")
-    try:
-        g, h = cfg.in_sample, cfg.holdout
-        base, stressed = report["base"], report["stressed"]
-        positive = sum(1 for w in report["windows"] if (w.get("expectancy_r") or 0) > 0)
-        checks = [
-            (
-                "profit_factor_stressed",
-                _gt(stressed["profit_factor"], g.min_profit_factor_stressed),
-            ),
-            ("max_drawdown", _lt(stressed["max_drawdown"], g.max_drawdown)),
-            ("min_trades", int(base["trades"]) >= g.min_trades),
-            ("positive_windows", positive >= g.min_positive_windows),
-            (
-                "max_trade_share",
-                (s := _num(base["max_trade_share"])) is not None and s <= g.max_trade_share,
-            ),
-        ]
-        reasons += [f"in-sample {name} fails the gate" for name, ok in checks if not ok]
-        hold = report.get("holdout")
-        if not hold:
-            reasons.append("no holdout run in the report")
-            return reasons
+    hold = report.get("holdout")
+    if not hold:
+        reasons.append("no holdout run in the report")
+    else:
         if hold.get("label") != FIRST_USE:
             reasons.append(f"holdout is not a first use ({hold.get('label')})")
-        hs, hm = hold["stressed"], hold["metrics"]
-        if not _gt(hs["profit_factor"], h.min_profit_factor_stressed):
-            reasons.append("holdout profit_factor_stressed fails the gate")
-        if not _lt(hs["max_drawdown"], h.max_drawdown):
-            reasons.append("holdout max_drawdown fails the gate")
-        if not _gt(hm["expectancy_r"], h.min_expectancy_r):
-            reasons.append("holdout expectancy fails the gate")
         if not hold.get("evidence"):
             reasons.append("holdout evidence is missing")
-    except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+    params = current.parameters.get("values")
+    if not isinstance(params, dict):
+        reasons.append("the current strategy has no parameter values")
+        return reasons
+    try:
+        spec = report_spec_hash(report)
+        access = ledger.latest(HoldoutAccess, spec_hash=spec, granted=True)
+        if access is None:
+            reasons.append(NO_HOLDOUT_ACCESS)
+        else:
+            reasons += _holdout_window_reasons(report, access)
+        inputs = gate_inputs_from(report, ledger, cfg, risk_max_drawdown, params=params)
+        result = evaluate_gate(inputs, cfg, risk_max_drawdown)
+    except NotImplementedError as exc:  # fail closed until Phase 11
+        reasons.append(str(exc))
+        return reasons
+    except ReportRefused as exc:
+        reasons.append(str(exc))
+        return reasons
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as exc:
         reasons.append(f"report is malformed: {type(exc).__name__}: {exc}")
+        return reasons
+    if result.verdict is not Verdict.PASS:
+        failing = [str(c["check"]) for c in result.checks if not c["passed"]]
+        reasons.append(
+            f"evidence gate verdict {result.verdict.value}; failing checks: {', '.join(failing)}"
+        )
+    return reasons
+
+
+def _holdout_window_reasons(report: dict[str, Any], access: HoldoutAccess) -> list[str]:
+    """The report's holdout must be the window the ledger granted for this spec, and every
+    holdout trade must close inside it."""
+    lo, hi = access.window_start, access.window_end
+    granted = f"{lo:%Y%m%d}-{hi:%Y%m%d}"
+    reasons = []
+    shown = (report.get("holdout") or {}).get("range")
+    if shown != granted:
+        reasons.append(f"report holdout range {shown} is not the granted window {granted}")
+    rows = report["trades_r"]["holdout_stressed"]
+    if rows is not None:
+        try:
+            require_inside(trades_r(rows), lo, hi, "holdout", "granted holdout window")
+        except ReportRefused as exc:
+            reasons.append(str(exc))
     return reasons
 
 
@@ -244,7 +227,9 @@ def promote(
     key: str,
     report_path: Path,
     reason: str,
-    cfg: PromotionConfig,
+    cfg: GateConfig,
+    risk_max_drawdown: Decimal,
+    risk_per_trade: Decimal,
     now: datetime,
 ) -> StrategyDefinition:
     """BACKTESTED → VALIDATED, only through ``check_promotion``. Stores the holdout
@@ -252,7 +237,9 @@ def promote(
     why = _require_reason(reason)
     row = _current(ledger, key)
     report, digest = _read_report(report_path)
-    refused = check_promotion(report, row, _config_hash(ledger, row), cfg)
+    refused = check_promotion(
+        report, row, _config_hash(ledger, row), cfg, ledger, risk_max_drawdown, risk_per_trade
+    )
     if refused:
         raise PromotionRefused(refused)
     evidence = [
@@ -268,6 +255,7 @@ def promote(
         "reason": why,
         "evidence": evidence,
         "holdout_metrics": report["holdout"].get("metrics", {}),
+        "gate_thresholds_sha256": cfg.thresholds_sha256(),
         "thresholds": cfg.model_dump(mode="json"),
     }
     return _change(ledger, row, StrategyStatus.VALIDATED, PROMOTED, payload, now)

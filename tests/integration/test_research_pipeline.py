@@ -606,7 +606,11 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
 
     from trading_system.domain.enums import RegimeLabel, StrategyStatus
     from trading_system.domain.intelligence import StrategyDefinition, transition
+    from trading_system.domain.research import HoldoutAccess
     from trading_system.domain.versions import ConfigVersion
+    from trading_system.evidence.gate import load_gate
+    from trading_system.evidence.inputs import perturbations
+    from trading_system.evidence.trials import spec_hash
     from trading_system.strategies import promotion as pr
 
     file_evidence = Evidence.model_validate(
@@ -632,20 +636,55 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     cv = ledger.get(ConfigVersion, row.config_version_id)
     assert cv is not None
     report = tmp_path / "r.json"
+    spec = spec_hash("trend-pullback", row.version, cv.config_hash, row.code_hash)
+    ledger.record(
+        HoldoutAccess(
+            recorded_at=t,
+            spec_hash=spec,
+            window_start=datetime(2025, 10, 1, tzinfo=UTC),
+            window_end=datetime(2026, 4, 1, tzinfo=UTC),
+            granted=True,
+            reason="granted: first access for this spec",
+        )
+    )
+
+    def rows(n: int, start: datetime, step_hours: float) -> list[dict[str, Any]]:
+        return [
+            {
+                "pair": f"P{i % 8}/USDT",
+                "closed": (start + timedelta(hours=step_hours * i)).isoformat(),
+                "r": -1.0 if i % 3 == 2 else 2.0,
+            }
+            for i in range(n)
+        ]
+
+    base = rows(400, datetime(2023, 1, 2, 9, tzinfo=UTC), 60.0)
     report.write_text(
         json.dumps(
             {
+                "schema": 2,
                 "strategy": "trend-pullback",
                 "version": row.version,
                 "config_hash": cv.config_hash,
                 "code_hash": row.code_hash,
-                "base": {"trades": 80, "max_trade_share": 0.1},
-                "stressed": {"profit_factor": 1.5, "max_drawdown": 0.01},
-                "windows": [{"expectancy_r": 0.1}, {"expectancy_r": 0.1}],
+                "in_sample": "20230102-20251001",
+                "trades_r": {
+                    "base": base,
+                    "stressed": base,
+                    "holdout_stressed": rows(80, datetime(2025, 10, 6, tzinfo=UTC), 48.0),
+                },
+                "missing_r_share": 0.0,
+                "daily_r_path": str(tmp_path / "daily.csv"),
+                "daily_r_sha256": "f" * 64,
+                "perturbations": [
+                    {"params": p, "bound": 0.3}
+                    for p in perturbations(row.parameters["values"], 0.2)
+                ],
+                "one_slot": {"max_drawdown": 0.02, "trades": 400},
                 "holdout": {
                     "label": "holdout (first use)",
+                    "range": "20251001-20260401",
                     "metrics": {"expectancy_r": 0.2},
-                    "stressed": {"profit_factor": 1.5, "max_drawdown": 0.01},
                     "evidence": [
                         {
                             "strategy_key": "trend-pullback",
@@ -658,9 +697,15 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
             }
         )
     )
-    shipped = pr.load_promotion(ROOT / "config/intelligence/promotion.yaml")
-    cfg = shipped.model_copy(update={"approved_sha256": shipped.thresholds_sha256()})
-    pr.promote(ledger, "trend-pullback", report, "test", cfg, t + timedelta(seconds=2))
+    shipped = load_gate(ROOT / "config/intelligence/gate.yaml")
+    risk = (Decimal("0.05"), Decimal("0.0025"))
+    cfg = shipped.model_copy(
+        update={
+            "approved_sha256": shipped.thresholds_sha256(),
+            "calibration_sha256": shipped.calibration_key(*risk),
+        }
+    )
+    pr.promote(ledger, "trend-pullback", report, "test", cfg, *risk, t + timedelta(seconds=2))
     ev = src.current_evidence(t + timedelta(seconds=3))
     assert [e.strategy_key for e in ev.entries] == ["trend-pullback"]
     assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 30  # type: ignore[union-attr]

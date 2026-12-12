@@ -6,7 +6,7 @@ Personal Binance **Spot** trading system. Freqtrade is the framework; our packag
 - Enable or implement live trading, use or request exchange API keys, or set `dry_run` false.
 - Add Futures, Margin, leverage, borrowing, transfers or withdrawals.
 - Let any model, strategy or LLM output reach an order without passing the risk engine.
-- Change a risk limit, an owner decision or a strategy's validation status without explicit owner approval.
+- Change a risk limit or an owner decision without explicit owner approval, or a strategy's status other than under the owner-signed rule set or by explicit owner command.
 - Claim a strategy is profitable without validation evidence.
 - Commit or push without explicit owner approval.
 - Modify or fork Freqtrade; only `trading_system.integrations.freqtrade` and `user_data/strategies/` may import it.
@@ -19,4 +19,4 @@ Personal Binance **Spot** trading system. Freqtrade is the framework; our packag
 - Record unresolved choices in `docs/OPEN_TECHNICAL_DECISIONS.md`.
 
 ## Owner decisions so far
-ADR-0001 option A · one open trade at a time · paper wallet 100 USDT · goal: slow, steady, capital-preserving growth.
+ADR-0001 option A · one open trade at a time · paper wallet 100 USDT · goal: slow, steady, capital-preserving growth · promotion happens only under the owner-signed evidence gate (`config/intelligence/gate.yaml`, D-40 to D-42); it is not signed yet.

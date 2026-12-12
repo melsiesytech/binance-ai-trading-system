@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-LEDGER_COMMANDS = r"(risk |strategy |evaluate capital|ops )"
+LEDGER_COMMANDS = r"(risk |strategy |evaluate capital|ops |evidence )"
 
 
 def test_ledger_commands_run_in_the_ops_container() -> None:
@@ -20,3 +20,28 @@ def test_ledger_commands_run_in_the_ops_container() -> None:
         "docker compose exec ops python -m trading_system strategy promote trend-pullback "
         "--report /freqtrade/reports/validation/" in text
     )
+
+
+def test_evidence_commands_run_in_the_ops_container() -> None:
+    text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+    for command in (
+        "evidence calibrate --out /freqtrade/reports/calibration",
+        "evidence import-legacy --reports /freqtrade/reports/validation",
+        "evidence sign --result /freqtrade/reports/calibration/",
+        "evidence trials",
+    ):
+        assert f"docker compose exec ops python -m trading_system {command}" in text
+
+
+def test_validate_runs_in_container_form_with_the_ledger_up() -> None:
+    """validate opens the ledger (holdout guard, trial registry), so the runbook command must
+    start its dependencies (no --no-deps) and write where the ops container can read."""
+    text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+    lines = [ln.strip() for ln in text.splitlines() if "-m trading_system validate" in ln]
+    assert lines, "the runbook has no validate command"
+    for line in lines:
+        assert line.startswith("docker compose run --rm "), line
+        assert "--no-deps" not in line, line
+        assert "--entrypoint python freqtrade -m trading_system validate" in line, line
+        assert "--out /freqtrade/reports/validation" in line, line
+        assert ":/freqtrade/reports" in line, line

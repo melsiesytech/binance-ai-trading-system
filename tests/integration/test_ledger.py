@@ -42,6 +42,7 @@ from trading_system.domain.intelligence import (
 )
 from trading_system.domain.market import MarketObservation
 from trading_system.domain.portfolio import PerformanceRecord, PortfolioSnapshot
+from trading_system.domain.research import HoldoutAccess, ResearchTrial
 from trading_system.domain.types import Record
 from trading_system.domain.versions import ConfigVersion, ModelVersion
 from trading_system.persistence.db import make_engine, run_migrations
@@ -72,6 +73,8 @@ class Chain:
     performance: PerformanceRecord
     event: SystemEvent
     fundamentals: FundamentalAssessment
+    trial: ResearchTrial
+    holdout: HoldoutAccess
 
     def records(self) -> list[Record]:
         return list(vars(self).values())
@@ -244,6 +247,27 @@ def build_chain() -> Chain:
             ],
             valid_until=T0 + timedelta(hours=1),
             version="1.0.0",
+        ),
+        ResearchTrial(
+            recorded_at=T0,
+            spec_hash="a" * 64,
+            strategy_key="s1",
+            version="1.0.0",
+            config_hash="a" * 64,
+            family="s1",
+            data_from=T0,
+            data_to=T0,
+            engine="freqtrade",
+            selecting=True,
+            metrics={"trades": 3},
+        ),
+        HoldoutAccess(
+            recorded_at=T0,
+            spec_hash="a" * 64,
+            window_start=T0,
+            window_end=T0,
+            granted=True,
+            reason="first access",
         ),
     )
 

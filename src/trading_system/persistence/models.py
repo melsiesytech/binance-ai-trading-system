@@ -43,6 +43,7 @@ from trading_system.domain.intelligence import (
 )
 from trading_system.domain.market import MarketObservation
 from trading_system.domain.portfolio import PerformanceRecord, PortfolioSnapshot
+from trading_system.domain.research import HoldoutAccess, ResearchTrial
 from trading_system.domain.types import Record
 from trading_system.domain.versions import ConfigVersion, ModelVersion
 from trading_system.persistence.types import ExactDecimal, UtcDateTime
@@ -92,6 +93,8 @@ LEDGER_RECORDS: dict[str, tuple[type[Record], dict[str, str]]] = {
     "positions": (Position, {"entry_order_id": "orders"}),
     "performance_records": (PerformanceRecord, {"strategy_definition_id": "strategy_definitions"}),
     "fundamental_assessments": (FundamentalAssessment, {}),
+    "research_trials": (ResearchTrial, {}),
+    "holdout_accesses": (HoldoutAccess, {}),
 }
 LEDGER_TABLES: tuple[str, ...] = (*LEDGER_RECORDS, "system_events")
 TABLE_FOR: dict[type[Record], str] = {rec: name for name, (rec, _) in LEDGER_RECORDS.items()}
@@ -116,6 +119,8 @@ INDEXES: dict[str, list[tuple[str, ...]]] = {
     "portfolio_snapshots": [("as_of",), ("recorded_at", "id")],
     "fundamental_assessments": [("pair", "as_of")],
     "risk_decisions": [("proposal_id", "recorded_at"), ("recorded_at", "id")],
+    "research_trials": [("spec_hash",), ("family",)],
+    "holdout_accesses": [("spec_hash",), ("window_start",)],
 }
 
 

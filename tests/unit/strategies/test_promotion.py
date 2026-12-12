@@ -1,44 +1,100 @@
-"""The promotion gate check: every refusal reason, and the happy path."""
+"""The promotion check against the Phase 8 evidence gate: every refusal reason, and the
+happy path. The gate is recomputed from the report's raw per-trade R and the ledger."""
 
 from __future__ import annotations
 
 import copy
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from trading_system.domain.enums import StrategyStatus
-from trading_system.strategies.promotion import PromotionConfig, check_promotion, load_promotion
+from trading_system.domain.research import HoldoutAccess
+from trading_system.evidence.gate import GateConfig, load_gate
+from trading_system.evidence.inputs import perturbations
+from trading_system.evidence.trials import spec_hash
+from trading_system.persistence.db import make_engine, run_migrations
+from trading_system.persistence.ledger import Ledger
+from trading_system.strategies.promotion import check_promotion
 from trading_system.strategies.registry import load_registry
 
 ROOT = Path(__file__).resolve().parents[3]
 ITEM = load_registry(ROOT / "config/strategies")["trend-pullback"]
 T0 = datetime(2026, 12, 11, tzinfo=UTC)
-SHIPPED = load_promotion(ROOT / "config/intelligence/promotion.yaml")
-APPROVED = SHIPPED.model_copy(update={"approved_sha256": SHIPPED.thresholds_sha256()})
+RISK_DD = Decimal("0.05")
+RISK_PER_TRADE = Decimal("0.0025")
+SHIPPED = load_gate(ROOT / "config/intelligence/gate.yaml")
+SIGNED = SHIPPED.model_copy(
+    update={
+        "approved_sha256": SHIPPED.thresholds_sha256(),
+        "calibration_sha256": SHIPPED.calibration_key(RISK_DD, RISK_PER_TRADE),
+    }
+)
+SPEC = spec_hash(
+    "trend-pullback",
+    ITEM.definition.version,
+    ITEM.config_version.config_hash,
+    ITEM.definition.code_hash,
+)
+IN_SAMPLE_START = datetime(2023, 1, 2, 9, tzinfo=UTC)
+HOLD_START = datetime(2025, 10, 1, tzinfo=UTC)  # the granted window (182 days)
+HOLD_END = HOLD_START + timedelta(days=182)
+SIZE = float(SIGNED.robustness.perturbation)
+
+
+def _perturbations(bound: float | None = 0.3) -> list[dict[str, Any]]:
+    return [{"params": p, "bound": bound} for p in perturbations(ITEM.params, SIZE)]
+
+
+def _rows(n: int, start: datetime, step_hours: float = 60.0) -> list[dict[str, Any]]:
+    """+2, +2, -1 repeating (mean 1 R) over 8 pairs and many weeks."""
+    return [
+        {
+            "pair": f"P{i % 8}/USDT",
+            "closed": (start + timedelta(hours=step_hours * i)).isoformat(),
+            "r": -1.0 if i % 3 == 2 else 2.0,
+        }
+        for i in range(n)
+    ]
 
 
 def report(**over: Any) -> dict[str, Any]:
+    """A schema-2 report whose raw trades pass every gate check."""
+    base = _rows(400, IN_SAMPLE_START)
     r: dict[str, Any] = {
+        "schema": 2,
         "strategy": "trend-pullback",
         "version": ITEM.definition.version,
         "config_hash": ITEM.config_version.config_hash,
         "code_hash": ITEM.definition.code_hash,
-        "base": {"trades": 80, "max_trade_share": 0.1, "max_drawdown": 0.02, "profit_factor": 1.6},
-        "stressed": {"profit_factor": 1.3, "max_drawdown": 0.03},
-        "windows": [{"expectancy_r": 0.2}, {"expectancy_r": 0.1}, {"expectancy_r": -0.1}],
+        "spec_hash": SPEC,
+        "in_sample": "20230102-20251001",
+        "trades_r": {
+            "base": base,
+            "stressed": base,
+            "holdout_stressed": _rows(80, datetime(2025, 10, 6, tzinfo=UTC), 48.0),
+        },
+        "missing_r_share": 0.0,
+        "daily_r_path": "/nowhere/daily.csv",
+        "daily_r_sha256": "f" * 64,
+        "perturbations": _perturbations(),
+        "one_slot": {"max_drawdown": 0.02, "trades": 400},
+        "windows": [{"expectancy_r": -1.0}] * 11,  # old field: never read
+        "gate_v2": {"verdict": "PASS", "checks": []},
         "holdout": {
             "label": "holdout (first use)",
-            "metrics": {"trades": 20, "expectancy_r": 0.15, "max_drawdown": 0.02},
-            "stressed": {"profit_factor": 1.25, "max_drawdown": 0.025},
+            "range": "20251001-20260401",
+            "metrics": {"trades": 80, "expectancy_r": 1.0},
             "evidence": [
                 {
                     "strategy_key": "trend-pullback",
                     "regime": "TREND_UP",
-                    "expectancy_r": 0.15,
-                    "trades": 20,
+                    "expectancy_r": 1.0,
+                    "trades": 80,
                 }
             ],
         },
@@ -52,40 +108,126 @@ def report(**over: Any) -> dict[str, Any]:
     return r
 
 
+def _sqlite(tmp_path: Path) -> str:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    url = f"sqlite:///{tmp_path / 'ledger.db'}"
+    run_migrations(url)
+    return url
+
+
+@pytest.fixture
+def ledger(tmp_path: Path) -> Iterator[Ledger]:
+    engine = make_engine(_sqlite(tmp_path))
+    led = Ledger(engine)
+    grant(led, SPEC)
+    yield led
+    engine.dispose()
+
+
+def grant(ledger: Ledger, spec: str, granted: bool = True) -> None:
+    ledger.record(
+        HoldoutAccess(
+            recorded_at=T0,
+            spec_hash=spec,
+            window_start=HOLD_START,
+            window_end=HOLD_END,
+            granted=granted,
+            reason="granted: first access for this spec" if granted else "refused: test",
+        )
+    )
+
+
 def current(status: StrategyStatus = StrategyStatus.BACKTESTED) -> Any:
     return ITEM.definition.model_copy(update={"status": status, "recorded_at": T0})
 
 
-def refusals(r: dict[str, Any], cfg: PromotionConfig = APPROVED, **kw: Any) -> list[str]:
+def refusals(r: dict[str, Any], ledger: Ledger, cfg: GateConfig = SIGNED, **kw: Any) -> list[str]:
     return check_promotion(
-        r, kw.get("cur", current()), kw.get("config_hash", ITEM.config_version.config_hash), cfg
+        r,
+        kw.get("cur", current()),
+        kw.get("config_hash", ITEM.config_version.config_hash),
+        cfg,
+        ledger,
+        kw.get("risk_dd", RISK_DD),
+        kw.get("risk_per_trade", RISK_PER_TRADE),
     )
 
 
-def test_a_passing_report_may_be_promoted() -> None:
-    assert refusals(report()) == []
+def test_a_passing_report_may_be_promoted(ledger: Ledger) -> None:
+    assert refusals(report(), ledger) == []
 
 
-def test_repository_thresholds_ship_unapproved() -> None:
-    shipped = load_promotion(ROOT / "config/intelligence/promotion.yaml")
-    assert shipped.approved_sha256 is None and shipped.owner_approved is False
-    assert any("not approved" in r for r in refusals(report(), shipped))
+def test_legacy_report_refused_with_reason(ledger: Ledger) -> None:
+    legacy = {
+        "strategy": "trend-pullback",
+        "version": ITEM.definition.version,
+        "config_hash": ITEM.config_version.config_hash,
+        "code_hash": ITEM.definition.code_hash,
+        "base": {"trades": 80},
+        "stressed": {"profit_factor": 1.3},
+        "holdout": {"label": "holdout (first use)", "evidence": [{"x": 1}]},
+    }
+    assert refusals(legacy, ledger) == ["report predates the Phase 8 gate (schema 1)"]
 
 
-def test_thresholds_loosened_after_approval_are_refused() -> None:
-    looser = APPROVED.in_sample.model_copy(update={"min_trades": 5})
-    changed = APPROVED.model_copy(update={"in_sample": looser})
-    assert changed.owner_approved is False
-    assert any("not approved" in r for r in refusals(report(), changed))
-    assert refusals(report(), APPROVED) == []
+def test_promotion_recomputes_gate_from_trades(ledger: Ledger) -> None:
+    few = _rows(100, IN_SAMPLE_START)
+    claimed_pass = report(trades_r__base=few, trades_r__stressed=few)
+    assert claimed_pass["gate_v2"]["verdict"] == "PASS"
+    reasons = refusals(claimed_pass, ledger)
+    assert len(reasons) == 1
+    assert "INSUFFICIENT" in reasons[0] and "in_sample_trades" in reasons[0]
 
 
-def test_thresholds_hash_ignores_formatting_but_not_values() -> None:
-    same = PromotionConfig.model_validate(
-        {**SHIPPED.model_dump(mode="json"), "approved_sha256": None}
+def test_failing_checks_are_listed(ledger: Ledger) -> None:
+    rows = _perturbations()
+    rows[3] = {**rows[3], "bound": None}
+    reasons = refusals(report(perturbations=rows), ledger)
+    assert len(reasons) == 1
+    assert "FAIL" in reasons[0] and "perturbations" in reasons[0]
+
+
+def test_unsigned_gate_refuses(ledger: Ledger) -> None:
+    reason = "gate not signed or not calibrated for the current risk settings"
+    assert reason in refusals(report(), ledger, SHIPPED)
+    unsigned = SIGNED.model_copy(update={"approved_sha256": None})
+    assert reason in refusals(report(), ledger, unsigned)
+    uncalibrated = SIGNED.model_copy(update={"calibration_sha256": None})
+    assert reason in refusals(report(), ledger, uncalibrated)
+    # calibrated for other risk values than the current ones
+    assert reason in refusals(report(), ledger, risk_dd=Decimal("0.06"))
+    assert reason in refusals(report(), ledger, risk_per_trade=Decimal("0.005"))
+    # thresholds edited after signing
+    looser = SIGNED.sample.model_copy(update={"min_in_sample_trades": 5})
+    assert reason in refusals(report(), ledger, SIGNED.model_copy(update={"sample": looser}))
+
+
+def test_no_granted_holdout_access_refuses(tmp_path: Path) -> None:
+    engine = make_engine(_sqlite(tmp_path / "bare"))
+    try:
+        bare = Ledger(engine)
+        grant(bare, SPEC, granted=False)
+        grant(bare, "a" * 64)
+        reasons = refusals(report(), bare)
+    finally:
+        engine.dispose()
+    assert reasons == ["no granted holdout access for this spec in the ledger"]
+
+
+def test_validated_strategy_in_ledger_refuses(ledger: Ledger) -> None:
+    item = load_registry(ROOT / "config/strategies")["range-reversion"]
+    cv = ledger.record(item.config_version.model_copy(update={"recorded_at": T0}))
+    ledger.record(
+        item.definition.model_copy(
+            update={
+                "recorded_at": T0,
+                "config_version_id": cv.id,
+                "status": StrategyStatus.VALIDATED,
+            }
+        )
     )
-    assert same.thresholds_sha256() == SHIPPED.thresholds_sha256()
-    assert len(SHIPPED.thresholds_sha256()) == 64
+    reasons = refusals(report(), ledger)
+    assert reasons == ["system comparison with validated strategies: Phase 11"]
 
 
 @pytest.mark.parametrize(
@@ -95,35 +237,68 @@ def test_thresholds_hash_ignores_formatting_but_not_values() -> None:
         ({"code_hash": "1" * 64}, "code hash"),
         ({"version": "9.9.9"}, "version"),
         ({"strategy": "range-reversion"}, "strategy"),
-        ({"stressed__profit_factor": 1.1}, "profit_factor_stressed"),
-        ({"stressed__profit_factor": None}, "profit_factor_stressed"),
-        ({"stressed__max_drawdown": 0.06}, "max_drawdown"),
-        ({"base__trades": 49}, "min_trades"),
-        ({"windows": [{"expectancy_r": 0.2}, {"expectancy_r": None}]}, "positive_windows"),
-        ({"base__max_trade_share": 0.3}, "max_trade_share"),
         ({"holdout": None}, "holdout"),
-        ({"holdout__label": "in-sample (holdout used 2026-01-01)"}, "first use"),
-        ({"holdout__stressed__profit_factor": 1.0}, "holdout profit_factor_stressed"),
-        ({"holdout__stressed__max_drawdown": 0.07}, "holdout max_drawdown"),
-        ({"holdout__metrics__expectancy_r": 0.0}, "holdout expectancy"),
         ({"holdout__evidence": []}, "evidence"),
+        ({"trades_r__holdout_stressed": None}, "holdout_present"),
+        ({"one_slot__max_drawdown": 0.041}, "one_slot_drawdown"),
+        ({"holdout__label": "holdout (second use)"}, "first use"),
+        # every base trade in the first 3-month window: the others are empty
+        (
+            {"trades_r__base": _rows(400, IN_SAMPLE_START, 5.0)},
+            "positive_windows",
+        ),
+        ({"perturbations": []}, "not exactly the single and pairwise"),
+        ({"perturbations": _perturbations()[:-1]}, "not exactly the single and pairwise"),
+        ({"holdout__range": "20250901-20260301"}, "granted window"),
+        (
+            {"trades_r__holdout_stressed": _rows(80, datetime(2026, 1, 6, tzinfo=UTC), 48.0)},
+            "outside the granted holdout window",
+        ),
+        (
+            {"trades_r__base": _rows(400, datetime(2023, 1, 1, tzinfo=UTC), 60.0)},
+            "outside the in-sample range",
+        ),
     ],
 )
-def test_each_refusal(override: dict[str, Any], fragment: str) -> None:
-    reasons = refusals(report(**override))
+def test_each_refusal(ledger: Ledger, override: dict[str, Any], fragment: str) -> None:
+    reasons = refusals(report(**override), ledger)
     assert any(fragment in r for r in reasons), reasons
 
 
-def test_wrong_status_refused() -> None:
+def test_wrong_status_refused(ledger: Ledger) -> None:
     for status in (StrategyStatus.DRAFT, StrategyStatus.VALIDATED, StrategyStatus.RETIRED):
-        assert any("BACKTESTED" in r for r in refusals(report(), cur=current(status)))
+        assert any("BACKTESTED" in r for r in refusals(report(), ledger, cur=current(status)))
 
 
-def test_ledger_config_hash_must_match() -> None:
-    assert any("config hash" in r for r in refusals(report(), config_hash="2" * 64))
+def test_ledger_config_hash_must_match(ledger: Ledger) -> None:
+    assert any("config hash" in r for r in refusals(report(), ledger, config_hash="2" * 64))
 
 
-def test_malformed_report_is_refused_not_crashed() -> None:
+@pytest.mark.parametrize("drop", ["trades_r", "one_slot", "perturbations", "missing_r_share"])
+def test_malformed_report_is_refused_not_crashed(ledger: Ledger, drop: str) -> None:
     broken = copy.deepcopy(report())
-    del broken["stressed"]
-    assert any("malformed" in r for r in refusals(broken))
+    del broken[drop]
+    assert any("malformed" in r for r in refusals(broken, ledger))
+
+
+def test_negative_one_slot_drawdown_is_malformed(ledger: Ledger) -> None:
+    reasons = refusals(report(one_slot__max_drawdown=-0.02), ledger)
+    assert any("malformed" in r and "positive fraction" in r for r in reasons), reasons
+
+
+def test_perturbations_of_other_parameter_values_are_refused(ledger: Ledger) -> None:
+    """A report made before a parameter change does not cover the current parameters."""
+    moved = current().model_copy(
+        update={
+            "parameters": ITEM.definition.parameters | {"values": {**ITEM.params, "atr_mult": 9.0}}
+        }
+    )
+    reasons = refusals(report(), ledger, cur=moved)
+    assert len(reasons) == 1 and "not exactly the single and pairwise" in reasons[0], reasons
+
+
+def test_holdout_checks_name_the_granted_window(ledger: Ledger) -> None:
+    reasons = refusals(report(holdout__range="20250901-20260301"), ledger)
+    assert reasons[0] == (
+        "report holdout range 20250901-20260301 is not the granted window 20251001-20260401"
+    )

@@ -7,6 +7,7 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Engine
 
@@ -16,6 +17,10 @@ from trading_system.core.logging import configure_logging
 from trading_system.monitoring.health import check_health
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
+
+if TYPE_CHECKING:
+    from trading_system.config.risk import RiskConfig
+    from trading_system.evidence.gate import GateConfig
 
 
 def _health() -> int:
@@ -161,6 +166,23 @@ def _ledger_from_settings() -> tuple[Ledger, Engine] | None:
     return Ledger(engine), engine
 
 
+def _gate_and_risk(config_dir: Path) -> tuple[GateConfig, RiskConfig]:
+    """gate.yaml and the provisional risk limits for ``strategy promote``; unusable files
+    refuse the promotion."""
+    import yaml
+
+    from trading_system.config.risk import load_risk_config
+    from trading_system.evidence.gate import load_gate
+    from trading_system.strategies.promotion import PromotionRefused
+
+    try:
+        gate_cfg = load_gate(config_dir / "intelligence" / "gate.yaml")
+        risk_cfg = load_risk_config(config_dir / "risk" / "provisional.yaml")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise PromotionRefused([f"gate or risk config unusable: {exc}"]) from exc
+    return gate_cfg, risk_cfg
+
+
 def _strategy(args: argparse.Namespace) -> int:
     """Owner-only strategy status changes; nothing here changes a strategy by itself."""
     from trading_system.domain.intelligence import StrategyDefinition
@@ -183,14 +205,6 @@ def _strategy(args: argparse.Namespace) -> int:
         finally:
             engine.dispose()
         print(json.dumps({"strategy": args.key, "pause_cleared": True}))
-        return 0
-    if args.strategy_command == "thresholds-hash":
-        cfg = pr.load_promotion(_config_dir() / "intelligence" / "promotion.yaml")
-        print(
-            json.dumps(
-                {"thresholds_sha256": cfg.thresholds_sha256(), "approved": cfg.owner_approved}
-            )
-        )
         return 0
     opened = _ledger_from_settings()
     if opened is None:
@@ -216,8 +230,17 @@ def _strategy(args: argparse.Namespace) -> int:
         if args.strategy_command == "mark-backtested":
             row = pr.mark_backtested(ledger, args.key, args.report, args.reason, now)
         elif args.strategy_command == "promote":
-            cfg = pr.load_promotion(_config_dir() / "intelligence" / "promotion.yaml")
-            row = pr.promote(ledger, args.key, args.report, args.reason, cfg, now)
+            gate_cfg, risk_cfg = _gate_and_risk(_config_dir())
+            row = pr.promote(
+                ledger,
+                args.key,
+                args.report,
+                args.reason,
+                gate_cfg,
+                risk_cfg.max_drawdown,
+                risk_cfg.risk_per_trade,
+                now,
+            )
         elif args.strategy_command == "suspend":
             row = pr.suspend(ledger, args.key, args.reason, now)
         else:
@@ -233,6 +256,106 @@ def _strategy(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _evidence(args: argparse.Namespace) -> int:
+    """Gate calibration, the owner's signature, the trial registry and legacy imports.
+    An unusable gate.yaml or risk file prints a JSON error and exits 1 (as ``validate`` and
+    ``strategy promote`` do)."""
+    from datetime import timedelta
+
+    import yaml
+    from pydantic import ValidationError
+
+    from trading_system.config.risk import load_risk_config
+    from trading_system.evidence import calibration as cal
+    from trading_system.evidence.gate import load_gate
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    gate_path = _config_dir() / "intelligence" / "gate.yaml"
+    risk_path = _config_dir() / "risk" / "provisional.yaml"
+    unusable = (OSError, ValueError, yaml.YAMLError, ValidationError)
+
+    def config_error(exc: Exception) -> int:
+        print(json.dumps({"error": f"gate or risk config unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+
+    if args.evidence_command == "calibrate":
+        try:
+            cfg = load_gate(gate_path)
+            risk = load_risk_config(risk_path)
+        except unusable as exc:
+            return config_error(exc)
+        runs = cfg.calibration.runs if args.runs is None else args.runs
+        result = cal.calibrate(
+            cfg, risk.max_drawdown, risk.risk_per_trade, runs=runs, seed=args.seed
+        )
+        json_path, md_path = cal.write_reports(cfg, result, args.seed, args.out, datetime.now(UTC))
+        out: dict[str, Any] = {
+            "passed": result.passed,
+            "null_single_pass": result.null_single_pass,
+            "null_best_of_50_pass": result.null_best_of_50_pass,
+            "null_clustered_pass": result.null_clustered_pass,
+            "power_pass": result.power_pass,
+            "runs": result.runs,
+            "risk_max_drawdown": result.risk_max_drawdown,
+            "risk_per_trade": result.risk_per_trade,
+            "failed": cal.failed_targets(cfg, result),
+            "report": str(json_path),
+            "markdown": str(md_path),
+        }
+        if result.passed:
+            try:
+                cal.record_calibration(gate_path, result)
+            except cal.CalibrationWriteRefused as exc:
+                print(json.dumps(out | {"refused": f"calibration_sha256 not written: {exc}"}))
+                return 1
+        print(json.dumps(out))
+        return 0 if result.passed else 1
+    if args.evidence_command == "sign":
+        print(
+            "WARNING (owner only): signing authorises autonomous promotion of strategies "
+            "under these gate thresholds.",
+            file=sys.stderr,
+        )
+        try:
+            risk = load_risk_config(risk_path)
+            signed = cal.sign_gate(gate_path, args.result, risk.max_drawdown, risk.risk_per_trade)
+        except cal.SignRefused as exc:  # a ValueError too: caught first
+            print(json.dumps({"refused": str(exc)}))
+            return 1
+        except unusable as exc:
+            return config_error(exc)
+        print(json.dumps({"approved_sha256": signed}))
+        return 0
+    from trading_system.evidence.holdout import import_holdout_log
+    from trading_system.evidence.trials import import_legacy_reports, selecting_trials
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        if args.evidence_command == "trials":
+            rows = selecting_trials(ledger, args.family)
+            print(json.dumps([t.model_dump(mode="json") for t in rows]))
+            return 0
+        try:
+            cfg = load_gate(gate_path)
+        except unusable as exc:
+            return config_error(exc)
+        trials_added = import_legacy_reports(ledger, args.reports, datetime.now(UTC))
+        log = args.reports / "holdout-log.jsonl"
+        accesses = import_holdout_log(
+            ledger,
+            log,
+            timedelta(days=cfg.holdout.span_days),
+            timedelta(days=cfg.holdout.roll_days),
+        )
+        print(json.dumps({"trials_added": trials_added, "holdout_accesses_added": accesses}))
+        return 0
+    finally:
+        engine.dispose()
 
 
 def _write_report(out_dir: Path, name: str, report: dict[str, object]) -> int:
@@ -448,12 +571,13 @@ def main(argv: list[str] | None = None) -> int:
     strat = sub.add_parser("strategy", help="strategy status changes (owner only)")
     strat_sub = strat.add_subparsers(dest="strategy_command", required=True)
     strat_sub.add_parser("status", help="each strategy's current status in the ledger")
-    strat_sub.add_parser(
-        "thresholds-hash", help="the value the owner copies to approved_sha256 (D-31)"
-    )
     for name, text in (
         ("mark-backtested", "DRAFT -> BACKTESTED from a validation report of this version"),
-        ("promote", "BACKTESTED -> VALIDATED; refused unless the gate and holdout pass"),
+        (
+            "promote",
+            "BACKTESTED -> VALIDATED; refused unless the signed evidence gate passes "
+            "(recomputed from the report's raw trades and the trial registry)",
+        ),
     ):
         cmd = strat_sub.add_parser(name, help=text)
         cmd.add_argument("key")
@@ -500,6 +624,24 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--no-ping", action="store_true", help="skip the Freqtrade ping")
     rep = ops_sub.add_parser("report", help="write the daily report for one day")
     rep.add_argument("--date", required=True, help="YYYY-MM-DD (the owner's day)")
+    evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
+    evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
+    calib = evid_sub.add_parser(
+        "calibrate", help="null and power tests of gate.yaml; sets calibration_sha256 on pass"
+    )
+    calib.add_argument("--runs", type=int, default=None, help="default: gate.yaml runs")
+    calib.add_argument("--seed", type=int, default=0)
+    calib.add_argument("--out", type=Path, required=True, help="report directory")
+    sign = evid_sub.add_parser(
+        "sign", help="owner only: approve gate.yaml after a passing calibration"
+    )
+    sign.add_argument("--result", type=Path, required=True, help="calibration .json report")
+    trials = evid_sub.add_parser("trials", help="selecting trials in the registry (JSON)")
+    trials.add_argument("--family", default=None)
+    legacy = evid_sub.add_parser(
+        "import-legacy", help="register pre-Phase-8 reports and holdout-log.jsonl"
+    )
+    legacy.add_argument("--reports", type=Path, required=True, help="e.g. reports/validation")
     args = parser.parse_args(argv)
     if args.command == "ops":
         return _ops(args)
@@ -523,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
         return _strategy(args)
     if args.command == "fundamentals":
         return _fundamentals(args)
+    if args.command == "evidence":
+        return _evidence(args)
     return 2  # pragma: no cover
 
 
