@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from trading_system.evidence import TradeR, expectancy_lower_bound
+from trading_system.evidence.gate import (
+    GateConfig,
+    GateInputs,
+    GateVerdict,
+    OneSlotResult,
+    Verdict,
+    evaluate_gate,
+    load_gate,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+CFG = load_gate(ROOT / "config/intelligence/gate.yaml")
+RISK_DD = Decimal("0.05")
+START = datetime(2023, 1, 2, 9, tzinfo=UTC)
+ALL_CHECKS = {
+    "in_sample_trades",
+    "holdout_trades",
+    "missing_r_share",
+    "holdout_present",
+    "in_sample_lower_bound",
+    "dsr",
+    "pbo",
+    "holdout_expectancy",
+    "holdout_lower_bound",
+    "positive_windows",
+    "perturbations",
+    "trade_share",
+    "pair_share",
+    "one_slot_drawdown",
+    "one_slot_lower_bound",
+    "one_slot_vs_baseline",
+    "parity",
+}
+
+
+def _trades(n: int, start: datetime = START, step_hours: float = 60.0) -> list[TradeR]:
+    """+2, +2, -1 repeating (mean 1 R), spread over 8 pairs and many weeks."""
+    return [
+        TradeR(
+            f"P{i % 8}/USDT", start + timedelta(hours=step_hours * i), -1.0 if i % 3 == 2 else 2.0
+        )
+        for i in range(n)
+    ]
+
+
+def _daily(sr: float, rows: int = 1000, seed: int = 1) -> np.ndarray:
+    x = np.random.default_rng(seed).normal(size=rows)
+    return (x - x.mean()) / x.std(ddof=1) + sr
+
+
+def _noise(cols: int, rows: int = 1000, seed: int = 2) -> np.ndarray:
+    return np.random.default_rng(seed).normal(size=(rows, cols))
+
+
+def _family(rows: int = 1000) -> pd.DataFrame:
+    data = np.column_stack([_daily(0.5, rows), _noise(15, rows)])
+    return pd.DataFrame(data, columns=["cand"] + [f"v{i}" for i in range(15)])
+
+
+def _inputs(**changes: object) -> GateInputs:
+    trades = _trades(400)
+    base = GateInputs(
+        candidate="cand",
+        in_sample=trades,
+        in_sample_stressed=trades,
+        holdout_stressed=_trades(80, START + timedelta(days=1100)),
+        windows_r=[0.5] * 12,
+        perturbation_bounds=[0.3, 0.2],
+        family_daily=_family(),
+        all_selecting_daily=pd.DataFrame({"cand": _daily(0.1)}),
+        family_size=16,
+        one_slot=OneSlotResult(trades=trades, max_drawdown=0.02),
+        baseline=None,
+        missing_r_share=0.0,
+    )
+    return replace(base, **changes)  # type: ignore[arg-type]
+
+
+def _run(inputs: GateInputs, risk: Decimal = RISK_DD, cfg: GateConfig = CFG) -> GateVerdict:
+    return evaluate_gate(inputs, cfg, risk)
+
+
+def _check(result: GateVerdict, name: str) -> dict[str, object]:
+    return next(c for c in result.checks if c["check"] == name)
+
+
+def _failed(result: GateVerdict) -> set[str]:
+    return {str(c["check"]) for c in result.checks if not c["passed"]}
+
+
+def test_fixture_passes_and_lists_every_check() -> None:
+    result = _run(_inputs())
+    assert _failed(result) == set()
+    assert result.verdict is Verdict.PASS
+    assert {c["check"] for c in result.checks} == ALL_CHECKS
+    assert all(set(c) == {"check", "threshold", "measured", "passed"} for c in result.checks)
+    assert _check(result, "parity")["measured"] == "not applicable: Freqtrade-only evidence"
+
+
+def test_too_few_trades_is_insufficient() -> None:
+    trades = _trades(299)
+    result = _run(_inputs(in_sample=trades, in_sample_stressed=trades))
+    assert result.verdict is Verdict.INSUFFICIENT
+    assert _check(result, "in_sample_trades") == {
+        "check": "in_sample_trades",
+        "threshold": ">= 300",
+        "measured": 299,
+        "passed": False,
+    }
+    assert {c["check"] for c in result.checks} == ALL_CHECKS
+
+
+def test_too_few_holdout_trades_is_insufficient() -> None:
+    result = _run(_inputs(holdout_stressed=_trades(29, START + timedelta(days=1100))))
+    assert result.verdict is Verdict.INSUFFICIENT
+    assert "holdout_trades" in _failed(result)
+
+
+def test_insufficient_wins_over_fail() -> None:
+    trades = _trades(299)
+    result = _run(_inputs(in_sample=trades, in_sample_stressed=trades, perturbation_bounds=[-1.0]))
+    assert result.verdict is Verdict.INSUFFICIENT
+
+
+def test_bootstrap_with_one_week_is_insufficient() -> None:
+    trades = _trades(400, step_hours=0.25)  # 100 hours: all inside one Monday-start week
+    result = _run(_inputs(in_sample=trades, in_sample_stressed=trades))
+    assert result.verdict is Verdict.INSUFFICIENT
+    check = _check(result, "in_sample_lower_bound")
+    assert check["measured"] is None and check["passed"] is False
+
+
+def test_lower_bound_must_be_positive() -> None:
+    stressed = [replace(t, r=t.r - 1.2) for t in _trades(400)]
+    result = _run(_inputs(in_sample_stressed=stressed))
+    assert result.verdict is Verdict.FAIL
+    assert _failed(result) == {"in_sample_lower_bound"}
+    assert float(_check(result, "in_sample_lower_bound")["measured"]) <= 0  # type: ignore[arg-type]
+
+
+def test_lower_bound_uses_configured_bootstrap() -> None:
+    result = _run(_inputs())
+    expected = expectancy_lower_bound(_trades(400), 0.95, n_boot=10_000, seed=0)
+    assert _check(result, "in_sample_lower_bound")["measured"] == pytest.approx(expected)
+
+
+def test_dsr_uses_effective_not_raw_trials() -> None:
+    cand = _daily(0.1)
+    identical = pd.DataFrame({"cand": cand} | {f"v{i}": cand for i in range(49)})
+    noisy = pd.DataFrame(
+        np.column_stack([cand, _noise(49)]), columns=["cand"] + [f"v{i}" for i in range(49)]
+    )
+    same = _run(_inputs(all_selecting_daily=identical))
+    independent = _run(_inputs(all_selecting_daily=noisy))
+    assert same.verdict is Verdict.PASS
+    assert independent.verdict is Verdict.FAIL
+    assert _failed(independent) == {"dsr"}
+
+
+def test_small_family_needs_stricter_dsr() -> None:
+    selecting = pd.DataFrame({"cand": _daily(0.056)})
+    ok = _run(_inputs(all_selecting_daily=selecting))
+    dsr = float(_check(ok, "dsr")["measured"])  # type: ignore[arg-type]
+    assert 0.95 < dsr < 0.975  # about 0.96
+    assert ok.verdict is Verdict.PASS
+    small = _run(_inputs(all_selecting_daily=selecting, family_size=15))
+    assert small.verdict is Verdict.FAIL
+    assert _failed(small) == {"dsr"}
+    assert _check(small, "dsr")["threshold"] == ">= 0.975"
+
+
+def test_pbo_above_limit_fails() -> None:
+    noise = pd.DataFrame(_noise(16, seed=7), columns=[f"v{i}" for i in range(16)])
+    result = _run(_inputs(family_daily=noise))
+    assert result.verdict is Verdict.FAIL
+    assert _failed(result) == {"pbo"}
+    assert float(_check(result, "pbo")["measured"]) > 0.2  # type: ignore[arg-type]
+
+
+def test_pbo_not_applicable_for_small_family() -> None:
+    noise = pd.DataFrame(_noise(16, seed=7), columns=[f"v{i}" for i in range(16)])
+    result = _run(_inputs(family_daily=noise, family_size=15))
+    check = _check(result, "pbo")
+    assert check["passed"] is True
+    assert check["measured"] == "not applicable: family < 16 (stricter DSR applies)"
+
+
+def test_holdout_needs_point_and_80pct_bound() -> None:
+    at = START + timedelta(days=1100)
+    losing = [replace(t, r=t.r - 1.5) for t in _trades(80, at)]
+    result = _run(_inputs(holdout_stressed=losing))
+    assert result.verdict is Verdict.FAIL
+    assert _failed(result) == {"holdout_expectancy", "holdout_lower_bound"}
+
+    # Positive point mean, but too noisy for the one-sided 80% bound.
+    noisy = [
+        TradeR("P0/USDT", at + timedelta(days=6 * i), 3.0 if i % 2 == 0 else -2.9)
+        for i in range(30)
+    ]
+    assert np.mean([t.r for t in noisy]) > 0
+    assert expectancy_lower_bound(noisy, 0.80) <= 0
+    result = _run(_inputs(holdout_stressed=noisy))
+    assert result.verdict is Verdict.FAIL
+    assert _failed(result) == {"holdout_lower_bound"}
+
+
+def test_missing_holdout_fails() -> None:
+    result = _run(_inputs(holdout_stressed=None))
+    assert result.verdict is Verdict.FAIL
+    assert "holdout_present" in _failed(result)
+    assert {c["check"] for c in result.checks} == ALL_CHECKS
+
+
+def test_windows_60pct_positive() -> None:
+    ok = _run(_inputs(windows_r=[1.0, 1.0, 1.0, -1.0, None]))
+    assert ok.verdict is Verdict.PASS
+    assert _check(ok, "positive_windows")["measured"] == pytest.approx(0.6)
+    bad = _run(_inputs(windows_r=[1.0, 1.0, None, 0.0, -1.0]))
+    assert bad.verdict is Verdict.FAIL
+    assert _failed(bad) == {"positive_windows"}
+
+
+def test_perturbation_bound_negative_fails() -> None:
+    result = _run(_inputs(perturbation_bounds=[0.3, -0.01, 0.0]))
+    assert result.verdict is Verdict.FAIL
+    assert _failed(result) == {"perturbations"}
+    assert _run(_inputs(perturbation_bounds=[0.0])).verdict is Verdict.PASS
+    assert _run(_inputs(perturbation_bounds=[])).verdict is Verdict.PASS
+
+
+def test_single_trade_share_over_10pct_fails() -> None:
+    trades = _trades(400)
+    trades[0] = replace(trades[0], r=60.0)
+    result = _run(_inputs(in_sample=trades))
+    assert result.verdict is Verdict.FAIL
+    assert _failed(result) == {"trade_share"}
+
+
+def test_trade_share_fails_without_positive_net() -> None:
+    losing = [replace(t, r=-1.0) for t in _trades(400)]
+    result = _run(_inputs(in_sample=losing))
+    assert {"trade_share", "pair_share"} <= _failed(result)
+
+
+def test_single_pair_share_over_30pct_fails() -> None:
+    trades = [replace(t, pair="BIG/USDT") if i < 140 else t for i, t in enumerate(_trades(400))]
+    result = _run(_inputs(in_sample=trades))
+    assert result.verdict is Verdict.FAIL
+    assert _failed(result) == {"pair_share"}
+
+
+def test_one_slot_drawdown_limit_is_80pct_of_risk_limit() -> None:
+    trades = _trades(400)
+    bad = _run(_inputs(one_slot=OneSlotResult(trades, 0.041)), Decimal("0.05"))
+    assert bad.verdict is Verdict.FAIL
+    assert _failed(bad) == {"one_slot_drawdown"}
+    assert _check(bad, "one_slot_drawdown")["threshold"] == "<= 0.040"
+    ok = _run(_inputs(one_slot=OneSlotResult(trades, 0.039)), Decimal("0.05"))
+    assert ok.verdict is Verdict.PASS
+
+
+def test_one_slot_lower_bound_must_be_positive() -> None:
+    losing = [replace(t, r=t.r - 1.2) for t in _trades(400)]
+    result = _run(_inputs(one_slot=OneSlotResult(losing, 0.02)))
+    assert "one_slot_lower_bound" in _failed(result)
+
+
+def test_candidate_must_not_worsen_baseline() -> None:
+    trades = _trades(400)
+    better = [replace(t, r=t.r + 0.5) for t in trades]
+    worse = [replace(t, r=t.r - 0.5) for t in trades]
+    lowers_expectancy = _run(_inputs(baseline=OneSlotResult(better, 0.02)))
+    assert _failed(lowers_expectancy) == {"one_slot_vs_baseline"}
+    raises_drawdown = _run(_inputs(baseline=OneSlotResult(worse, 0.01)))
+    assert _failed(raises_drawdown) == {"one_slot_vs_baseline"}
+    improves = _run(_inputs(baseline=OneSlotResult(worse, 0.02)))
+    assert improves.verdict is Verdict.PASS
+
+
+def test_empty_baseline_compares_with_cash() -> None:
+    result = _run(_inputs(baseline=None))
+    check = _check(result, "one_slot_vs_baseline")
+    assert check["passed"] is True and check["measured"] == "vs cash"
+    losing = [replace(t, r=-0.1) for t in _trades(400)]
+    result = _run(_inputs(baseline=None, one_slot=OneSlotResult(losing, 0.02)))
+    assert result.verdict is Verdict.FAIL
+    assert "one_slot_lower_bound" in _failed(result)
+
+
+def test_missing_r_over_5pct_is_insufficient() -> None:
+    assert _run(_inputs(missing_r_share=0.05)).verdict is Verdict.PASS
+    result = _run(_inputs(missing_r_share=0.06))
+    assert result.verdict is Verdict.INSUFFICIENT
+    assert _failed(result) == {"missing_r_share"}
+
+
+def test_thresholds_hash_ignores_signatures() -> None:
+    signed = CFG.model_copy(update={"approved_sha256": "a" * 64, "calibration_sha256": "b" * 64})
+    assert signed.thresholds_sha256() == CFG.thresholds_sha256()
+    edited = CFG.model_copy(
+        update={"sample": CFG.sample.model_copy(update={"min_in_sample_trades": 301})}
+    )
+    assert edited.thresholds_sha256() != CFG.thresholds_sha256()
+    reseeded = CFG.model_copy(update={"bootstrap": CFG.bootstrap.model_copy(update={"seed": 1})})
+    assert reseeded.thresholds_sha256() != CFG.thresholds_sha256()
+    assert not CFG.owner_approved and not CFG.calibrated
+    approved = CFG.model_copy(update={"approved_sha256": CFG.thresholds_sha256()})
+    assert approved.owner_approved
+
+
+def test_gate_yaml_loads_and_is_unsigned() -> None:
+    cfg = load_gate(ROOT / "config/intelligence/gate.yaml")
+    assert cfg.approved_sha256 is None and cfg.calibration_sha256 is None
+    assert cfg.sample.min_in_sample_trades == 300
+    assert cfg.sample.min_holdout_trades == 30
+    assert cfg.sample.max_missing_r_share == Decimal("0.05")
+    assert (cfg.bootstrap.samples, cfg.bootstrap.seed) == (10_000, 0)
+    assert cfg.in_sample.lower_bound_confidence == Decimal("0.95")
+    assert cfg.in_sample.stress_fee_multiplier == Decimal("2")
+    assert cfg.in_sample.stress_slippage_multiplier == Decimal("3")
+    assert cfg.deflation.min_dsr_probability == Decimal("0.95")
+    assert cfg.deflation.min_dsr_probability_small_family == Decimal("0.975")
+    assert cfg.deflation.small_family_below == 16
+    assert cfg.deflation.max_pbo == Decimal("0.2")
+    assert cfg.deflation.cscv_splits == 16
+    assert cfg.holdout.lower_bound_confidence == Decimal("0.80")
+    assert cfg.holdout.max_accesses_per_window == 10
+    assert cfg.holdout.max_accesses_per_spec == 1
+    assert (cfg.holdout.span_days, cfg.holdout.roll_days) == (182, 91)
+    assert cfg.robustness.window_months == 3
+    assert cfg.robustness.min_positive_window_share == Decimal("0.60")
+    assert cfg.robustness.perturbation == Decimal("0.20")
+    assert cfg.robustness.max_trade_share == Decimal("0.10")
+    assert cfg.robustness.max_pair_share == Decimal("0.30")
+    assert cfg.one_slot.max_drawdown_share_of_risk_limit == Decimal("0.8")
+    assert cfg.one_slot.lower_bound_confidence == Decimal("0.80")
+    assert cfg.calibration.runs == 100
+    assert cfg.calibration.max_null_passes == 5
+    assert cfg.calibration.null_best_of == 50
+    assert cfg.calibration.power_edge_r == Decimal("0.2")
+    assert cfg.calibration.power_trades == 400
+    assert cfg.calibration.min_power_passes == 80
+
+
+def test_gate_yaml_rejects_unknown_keys(tmp_path: Path) -> None:
+    text = (ROOT / "config/intelligence/gate.yaml").read_text() + "surprise: 1\n"
+    path = tmp_path / "gate.yaml"
+    path.write_text(text)
+    with pytest.raises(ValueError):
+        load_gate(path)
+
+
+def test_candidate_must_be_a_selecting_column() -> None:
+    with pytest.raises(ValueError, match="candidate"):
+        _run(_inputs(candidate="missing"))

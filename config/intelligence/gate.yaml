@@ -1,0 +1,59 @@
+# Evidence gate thresholds (Phase 8; spec docs/superpowers/specs/
+# 2026-12-12-autonomous-research-design.md section 6.4). Replaces promotion.yaml (D-31).
+# ALL VALUES ARE PROVISIONAL. Nobody may sign them until a calibration run (Task 6,
+# `python -m trading_system evidence calibrate`) has passed for exactly these values:
+# zero-edge strategies pass in at most 5 of 100 runs (single trial and best-of-50), and a
+# planted 0.2 R edge over 400 in-sample trades passes in at least 80 of 100.
+# calibration_sha256 is written only by a passing calibration; approved_sha256 is the
+# owner's signature (`evidence sign`), refused unless calibration_sha256 equals the hash of
+# the thresholds below. Both hashes cover every value in this file except the two hash
+# lines, so any later edit, however small, voids the calibration and the signature.
+# The one-slot drawdown limit is a share of config/risk/provisional.yaml max_drawdown,
+# which is read there and never changed here. Values are quoted strings so they parse as
+# exact decimals.
+approved_sha256: null
+calibration_sha256: null
+sample:                            # short on any of these -> INSUFFICIENT
+  min_in_sample_trades: 300
+  min_holdout_trades: 30
+  max_missing_r_share: "0.05"      # trades without risk_usdt (no R), share of all trades
+bootstrap:                         # whole UTC calendar weeks (Monday start), all pairs
+  samples: 10000
+  seed: 0
+in_sample:
+  stress_fee_multiplier: "2"
+  stress_slippage_multiplier: "3"
+  lower_bound_confidence: "0.95"   # one-sided, at stressed costs
+  min_lower_bound_r: "0"           # bound must be above this
+deflation:
+  min_dsr_probability: "0.95"
+  min_dsr_probability_small_family: "0.975"
+  small_family_below: 16           # family with fewer variants: stricter DSR, no PBO
+  max_pbo: "0.2"
+  cscv_splits: 16
+holdout:
+  min_expectancy_r: "0"            # point mean R at stressed costs must be above this
+  lower_bound_confidence: "0.80"
+  min_lower_bound_r: "0"           # bound must be above this
+  max_accesses_per_spec: 1
+  max_accesses_per_window: 10      # across all families
+  span_days: 182                   # most recent six months
+  roll_days: 91                    # window rolls forward each quarter
+robustness:
+  window_months: 3
+  min_positive_window_share: "0.60"
+  perturbation: "0.20"             # +/- single and pairwise parameter perturbations
+  min_perturbed_lower_bound_r: "0" # every perturbed bound must be at least this
+  max_trade_share: "0.10"          # of net in-sample R
+  max_pair_share: "0.30"           # of net in-sample R
+one_slot:
+  max_drawdown_share_of_risk_limit: "0.8"
+  lower_bound_confidence: "0.80"
+  min_lower_bound_r: "0"           # bound must be above this
+calibration:
+  runs: 100
+  max_null_passes: 5               # single trial and best-of-N, each
+  null_best_of: 50
+  power_edge_r: "0.2"
+  power_trades: 400
+  min_power_passes: 80

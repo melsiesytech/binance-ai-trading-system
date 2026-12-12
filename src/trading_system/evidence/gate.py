@@ -1,0 +1,384 @@
+"""Evidence gate (spec 6.4): thresholds from config/intelligence/gate.yaml and their evaluation.
+
+Every check is always reported as ``{check, threshold, measured, passed}``. The verdict is
+INSUFFICIENT when the sample is short (too few in-sample or holdout trades, too many trades
+without R, or a bootstrap with fewer than two calendar weeks), otherwise FAIL when any check
+fails, otherwise PASS. The gate reads the risk ``max_drawdown`` from its caller and never
+reads or writes risk configuration itself."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+from scipy import stats
+
+from trading_system.evidence.overfit import deflated_sharpe_probability, effective_trials, pbo_cscv
+from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
+
+PARITY_NA = "not applicable: Freqtrade-only evidence"
+VS_CASH = "vs cash"
+_HASHES = {"approved_sha256", "calibration_sha256"}
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class SampleGate(_Strict):
+    min_in_sample_trades: int = Field(ge=1)
+    min_holdout_trades: int = Field(ge=1)
+    max_missing_r_share: Decimal = Field(ge=0, le=1)
+
+
+class BootstrapConfig(_Strict):
+    samples: int = Field(ge=100)
+    seed: int = Field(ge=0)
+
+
+class InSampleGate(_Strict):
+    stress_fee_multiplier: Decimal = Field(ge=1)
+    stress_slippage_multiplier: Decimal = Field(ge=1)
+    lower_bound_confidence: Decimal = Field(gt=0, lt=1)
+    min_lower_bound_r: Decimal
+
+
+class DeflationGate(_Strict):
+    min_dsr_probability: Decimal = Field(gt=0, lt=1)
+    min_dsr_probability_small_family: Decimal = Field(gt=0, lt=1)
+    small_family_below: int = Field(ge=2)
+    max_pbo: Decimal = Field(ge=0, le=1)
+    cscv_splits: int = Field(ge=2, multiple_of=2)
+
+
+class HoldoutGate(_Strict):
+    min_expectancy_r: Decimal
+    lower_bound_confidence: Decimal = Field(gt=0, lt=1)
+    min_lower_bound_r: Decimal
+    max_accesses_per_spec: int = Field(ge=1)
+    max_accesses_per_window: int = Field(ge=1)
+    span_days: int = Field(ge=1)
+    roll_days: int = Field(ge=1)
+
+
+class RobustnessGate(_Strict):
+    window_months: int = Field(ge=1)
+    min_positive_window_share: Decimal = Field(ge=0, le=1)
+    perturbation: Decimal = Field(gt=0, lt=1)
+    min_perturbed_lower_bound_r: Decimal
+    max_trade_share: Decimal = Field(gt=0, le=1)
+    max_pair_share: Decimal = Field(gt=0, le=1)
+
+
+class OneSlotGate(_Strict):
+    max_drawdown_share_of_risk_limit: Decimal = Field(gt=0, le=1)
+    lower_bound_confidence: Decimal = Field(gt=0, lt=1)
+    min_lower_bound_r: Decimal
+
+
+class CalibrationTargets(_Strict):
+    runs: int = Field(ge=1)
+    max_null_passes: int = Field(ge=0)
+    null_best_of: int = Field(ge=2)
+    power_edge_r: Decimal = Field(gt=0)
+    power_trades: int = Field(ge=1)
+    min_power_passes: int = Field(ge=0)
+
+
+class GateConfig(_Strict):
+    """``calibration_sha256`` is written by a passing calibration of exactly these thresholds;
+    ``approved_sha256`` is the owner's signature. Both void on any threshold change."""
+
+    approved_sha256: str | None = None
+    calibration_sha256: str | None = None
+    sample: SampleGate
+    bootstrap: BootstrapConfig
+    in_sample: InSampleGate
+    deflation: DeflationGate
+    holdout: HoldoutGate
+    robustness: RobustnessGate
+    one_slot: OneSlotGate
+    calibration: CalibrationTargets
+
+    def thresholds_sha256(self) -> str:
+        block = self.model_dump(mode="json", exclude=_HASHES)
+        return hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
+
+    @property
+    def calibrated(self) -> bool:
+        return self.calibration_sha256 == self.thresholds_sha256()
+
+    @property
+    def owner_approved(self) -> bool:
+        return self.approved_sha256 == self.thresholds_sha256()
+
+
+def load_gate(path: Path) -> GateConfig:
+    return GateConfig.model_validate(yaml.safe_load(path.read_text()))
+
+
+@dataclass
+class OneSlotResult:
+    """The one-slot system run (max_open_trades 1, real risk engine); drawdown as a share."""
+
+    trades: list[TradeR]
+    max_drawdown: float
+
+
+@dataclass
+class GateInputs:
+    """``all_selecting_daily``: daily R of every selecting trial (columns), the candidate
+    among them under the name ``candidate``. ``family_daily``: daily R of the candidate's
+    family, used for PBO. Daily frames must be zero-filled (no NaN)."""
+
+    candidate: str
+    in_sample: list[TradeR]
+    in_sample_stressed: list[TradeR]
+    holdout_stressed: list[TradeR] | None
+    windows_r: list[float | None]
+    perturbation_bounds: list[float]
+    family_daily: pd.DataFrame
+    all_selecting_daily: pd.DataFrame
+    family_size: int
+    one_slot: OneSlotResult
+    baseline: OneSlotResult | None
+    missing_r_share: float
+
+
+class Verdict(StrEnum):
+    PASS = "PASS"  # noqa: S105 - a verdict, not a password
+    FAIL = "FAIL"
+    INSUFFICIENT = "INSUFFICIENT"
+
+
+@dataclass
+class GateVerdict:
+    verdict: Verdict
+    checks: list[dict[str, Any]]
+
+
+def _sharpe(column: np.ndarray) -> float:
+    std = float(np.std(column, ddof=1))
+    return 0.0 if std == 0.0 else float(np.mean(column)) / std
+
+
+def _dsr(inputs: GateInputs) -> float | None:
+    """Deflated Sharpe probability of the candidate's daily R, or None when undefined."""
+    daily = inputs.all_selecting_daily
+    column = daily[inputs.candidate].to_numpy(dtype=float)
+    if len(column) < 2 or float(np.std(column, ddof=1)) == 0.0:
+        return None
+    sharpes = [_sharpe(daily[name].to_numpy(dtype=float)) for name in daily.columns]
+    variance = float(np.var(sharpes, ddof=1)) if len(sharpes) > 1 else 0.0
+    try:
+        return deflated_sharpe_probability(
+            _sharpe(column),
+            len(column),
+            float(stats.skew(column)),
+            float(stats.kurtosis(column, fisher=False)),
+            effective_trials(daily),
+            variance,
+        )
+    except ValueError:
+        return None
+
+
+def _mean(trades: Sequence[TradeR]) -> float | None:
+    return float(np.mean([t.r for t in trades])) if trades else None
+
+
+class _Checks:
+    def __init__(self, cfg: GateConfig) -> None:
+        self.cfg = cfg
+        self.rows: list[dict[str, Any]] = []
+        self.short = False
+
+    def add(self, check: str, threshold: str, measured: Any, passed: bool) -> None:
+        self.rows.append(
+            {"check": check, "threshold": threshold, "measured": measured, "passed": passed}
+        )
+
+    def bound(self, trades: Sequence[TradeR], confidence: Decimal) -> float | None:
+        """Bootstrap lower bound; a bootstrap without enough weeks marks the sample short."""
+        boot = self.cfg.bootstrap
+        try:
+            return expectancy_lower_bound(
+                trades, float(confidence), n_boot=boot.samples, seed=boot.seed
+            )
+        except Insufficient:
+            self.short = True
+            return None
+
+
+def _above(value: float | None, limit: Decimal) -> bool:
+    return value is not None and value > float(limit)
+
+
+def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decimal) -> GateVerdict:
+    if inputs.candidate not in inputs.all_selecting_daily.columns:
+        raise ValueError(f"candidate {inputs.candidate!r} is not a column of all_selecting_daily")
+    c = _Checks(cfg)
+    s, ins, dfl, ho, rob, one = (
+        cfg.sample,
+        cfg.in_sample,
+        cfg.deflation,
+        cfg.holdout,
+        cfg.robustness,
+        cfg.one_slot,
+    )
+    holdout = inputs.holdout_stressed
+
+    # Sample conditions: short on any -> INSUFFICIENT.
+    n_in = len(inputs.in_sample)
+    c.add("in_sample_trades", f">= {s.min_in_sample_trades}", n_in, n_in >= s.min_in_sample_trades)
+    n_ho = None if holdout is None else len(holdout)
+    c.add(
+        "holdout_trades",
+        f">= {s.min_holdout_trades}",
+        n_ho,
+        n_ho is not None and n_ho >= s.min_holdout_trades,
+    )
+    missing_ok = Decimal(str(inputs.missing_r_share)) <= s.max_missing_r_share
+    c.add("missing_r_share", f"<= {s.max_missing_r_share}", inputs.missing_r_share, missing_ok)
+    c.short = (
+        n_in < s.min_in_sample_trades
+        or (n_ho is not None and n_ho < s.min_holdout_trades)
+        or not missing_ok
+    )
+    c.add(
+        "holdout_present", "holdout run at stressed costs", holdout is not None, holdout is not None
+    )
+
+    # In-sample expectancy bound at stressed costs.
+    lb = c.bound(inputs.in_sample_stressed, ins.lower_bound_confidence)
+    c.add(
+        "in_sample_lower_bound",
+        f"{ins.lower_bound_confidence} one-sided bound > {ins.min_lower_bound_r} R",
+        lb,
+        _above(lb, ins.min_lower_bound_r),
+    )
+
+    # Multiple testing: deflated Sharpe over effective trials; PBO for large families.
+    small = inputs.family_size < dfl.small_family_below
+    dsr_min = dfl.min_dsr_probability_small_family if small else dfl.min_dsr_probability
+    dsr = _dsr(inputs)
+    c.add("dsr", f">= {dsr_min}", dsr, dsr is not None and dsr >= float(dsr_min))
+    if small:
+        c.add(
+            "pbo",
+            f"<= {dfl.max_pbo}",
+            f"not applicable: family < {dfl.small_family_below} (stricter DSR applies)",
+            True,
+        )
+    else:
+        try:
+            pbo: float | None = pbo_cscv(inputs.family_daily, dfl.cscv_splits)
+        except ValueError:
+            pbo = None
+        c.add("pbo", f"<= {dfl.max_pbo}", pbo, pbo is not None and pbo <= float(dfl.max_pbo))
+
+    # Holdout at stressed costs.
+    ho_mean = None if holdout is None else _mean(holdout)
+    c.add(
+        "holdout_expectancy",
+        f"mean R > {ho.min_expectancy_r}",
+        ho_mean,
+        _above(ho_mean, ho.min_expectancy_r),
+    )
+    ho_lb = None if holdout is None else c.bound(holdout, ho.lower_bound_confidence)
+    c.add(
+        "holdout_lower_bound",
+        f"{ho.lower_bound_confidence} one-sided bound > {ho.min_lower_bound_r} R",
+        ho_lb,
+        _above(ho_lb, ho.min_lower_bound_r),
+    )
+
+    # Robustness.
+    windows = inputs.windows_r
+    share = sum(1 for w in windows if w is not None and w > 0) / len(windows) if windows else None
+    c.add(
+        "positive_windows",
+        f"share >= {rob.min_positive_window_share}",
+        share,
+        share is not None and Decimal(str(share)) >= rob.min_positive_window_share,
+    )
+    worst = min(inputs.perturbation_bounds) if inputs.perturbation_bounds else None
+    c.add(
+        "perturbations",
+        f"every +/-{rob.perturbation} bound >= {rob.min_perturbed_lower_bound_r} R",
+        worst,
+        worst is None or worst >= float(rob.min_perturbed_lower_bound_r),
+    )
+    net = sum(t.r for t in inputs.in_sample)
+    trade_share = max(t.r for t in inputs.in_sample) / net if net > 0 else None
+    c.add(
+        "trade_share",
+        f"<= {rob.max_trade_share} of net R",
+        trade_share,
+        trade_share is not None and trade_share <= float(rob.max_trade_share),
+    )
+    per_pair: dict[str, float] = defaultdict(float)
+    for t in inputs.in_sample:
+        per_pair[t.pair] += t.r
+    pair_share = max(per_pair.values()) / net if net > 0 else None
+    c.add(
+        "pair_share",
+        f"<= {rob.max_pair_share} of net R",
+        pair_share,
+        pair_share is not None and pair_share <= float(rob.max_pair_share),
+    )
+
+    # One-slot system run.
+    slot = inputs.one_slot
+    dd_limit = one.max_drawdown_share_of_risk_limit * risk_max_drawdown
+    c.add(
+        "one_slot_drawdown",
+        f"<= {dd_limit}",
+        slot.max_drawdown,
+        Decimal(str(slot.max_drawdown)) <= dd_limit,
+    )
+    slot_lb = c.bound(slot.trades, one.lower_bound_confidence)
+    c.add(
+        "one_slot_lower_bound",
+        f"{one.lower_bound_confidence} one-sided bound > {one.min_lower_bound_r} R",
+        slot_lb,
+        _above(slot_lb, one.min_lower_bound_r),
+    )
+    base = inputs.baseline
+    if base is None:
+        c.add("one_slot_vs_baseline", "no lower expectancy, no higher drawdown", VS_CASH, True)
+    else:
+        mine, theirs = _mean(slot.trades), _mean(base.trades)
+        expectancy_ok = mine is not None and (theirs is None or mine >= theirs)
+        c.add(
+            "one_slot_vs_baseline",
+            "no lower expectancy, no higher drawdown",
+            {
+                "expectancy_r": mine,
+                "baseline_expectancy_r": theirs,
+                "max_drawdown": slot.max_drawdown,
+                "baseline_max_drawdown": base.max_drawdown,
+            },
+            expectancy_ok and slot.max_drawdown <= base.max_drawdown,
+        )
+
+    c.add("parity", "live/backtest parity", PARITY_NA, True)
+
+    if c.short:
+        verdict = Verdict.INSUFFICIENT
+    elif all(row["passed"] for row in c.rows):
+        verdict = Verdict.PASS
+    else:
+        verdict = Verdict.FAIL
+    return GateVerdict(verdict=verdict, checks=c.rows)
