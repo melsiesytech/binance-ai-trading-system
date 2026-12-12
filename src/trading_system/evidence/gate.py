@@ -99,6 +99,7 @@ class OneSlotGate(_Strict):
 class CalibrationTargets(_Strict):
     runs: int = Field(ge=1)
     max_null_passes: int = Field(ge=0)
+    max_null_clustered_passes: int = Field(ge=0)
     null_best_of: int = Field(ge=2)
     power_edge_r: Decimal = Field(gt=0)
     power_trades: int = Field(ge=1)
@@ -106,8 +107,10 @@ class CalibrationTargets(_Strict):
 
 
 class GateConfig(_Strict):
-    """``calibration_sha256`` is written by a passing calibration of exactly these thresholds;
-    ``approved_sha256`` is the owner's signature. Both void on any threshold change."""
+    """``calibration_sha256`` is written by a passing calibration of exactly these thresholds
+    and risk values (``calibration_key``); ``approved_sha256`` is the owner's signature over
+    the thresholds hash. Both void on any threshold change; the calibration also voids on a
+    change of the risk ``max_drawdown`` or ``risk_per_trade``."""
 
     approved_sha256: str | None = None
     calibration_sha256: str | None = None
@@ -124,13 +127,27 @@ class GateConfig(_Strict):
         block = self.model_dump(mode="json", exclude=_HASHES)
         return hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
 
-    @property
-    def calibrated(self) -> bool:
-        return self.calibration_sha256 == self.thresholds_sha256()
+    def calibration_key(self, risk_max_drawdown: Decimal, risk_per_trade: Decimal) -> str:
+        """sha256 over the thresholds hash and both risk values the calibration ran with."""
+        block = {
+            "thresholds_sha256": self.thresholds_sha256(),
+            "risk_max_drawdown": _canonical(risk_max_drawdown),
+            "risk_per_trade": _canonical(risk_per_trade),
+        }
+        return hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
+
+    def calibrated_for(self, risk_max_drawdown: Decimal, risk_per_trade: Decimal) -> bool:
+        key = self.calibration_key(risk_max_drawdown, risk_per_trade)
+        return self.calibration_sha256 == key
 
     @property
     def owner_approved(self) -> bool:
         return self.approved_sha256 == self.thresholds_sha256()
+
+
+def _canonical(value: Decimal) -> str:
+    """One spelling per value ("0.050" and "0.05" hash alike)."""
+    return format(Decimal(value).normalize(), "f")
 
 
 def load_gate(path: Path) -> GateConfig:

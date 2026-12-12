@@ -1,26 +1,33 @@
 """Gate calibration (spec 6.4): does the gate refuse luck and accept a real edge?
 
 Synthetic strategies with fixed-R outcomes (+2 R win, -1 R loss) are pushed through the
-real ``evaluate_gate``. Three scenarios, each ``runs`` times with its own seeded stream:
+real ``evaluate_gate``. Four scenarios, each ``runs`` times with its own seeded stream, all
+with ``calibration.power_trades`` in-sample trades:
 
 * null single: one zero-edge strategy (true mean exactly 0 R);
 * null best-of-N: N zero-edge variants on the same period, the one with the highest Sharpe
   of its daily R gated with all N as the selecting trials and the family (PBO applies);
-* power: one strategy with a planted edge (``calibration.power_edge_r`` over
-  ``calibration.power_trades`` in-sample trades).
+* null clustered: one zero-edge strategy whose trades arrive in bursts (heavy-tailed
+  per-week counts) and whose outcomes share a week-level shock (win probability
+  1/3 +/- 0.1 per calendar week, equally likely, so the expectation is still exactly 0);
+* power: one strategy with a planted edge (``calibration.power_edge_r``).
 
+The one-slot drawdown compounds each trade's R at the risk ``risk_per_trade`` and is
+limited against the risk ``max_drawdown``; both come from the caller (the risk config).
 The calibration passes when the null scenarios pass the gate at most ``max_null_passes``
-times and the planted edge at least ``min_power_passes`` times (per ``calibration.runs``
-runs). Only a passing calibration may write ``calibration_sha256``; only the owner's
-``evidence sign`` writes ``approved_sha256``, and only over a passing calibration of
-exactly the current thresholds. Nothing here touches risk configuration or the ledger."""
+(``max_null_clustered_passes``) times and the planted edge at least ``min_power_passes``
+times (per ``calibration.runs`` runs). Only a passing calibration may write
+``calibration_sha256`` = ``calibration_key`` (thresholds and both risk values); only the
+owner's ``evidence sign`` writes ``approved_sha256``, and only when that key matches the
+current thresholds and risk values and the stored counts meet the targets. Nothing here
+touches risk configuration or the ledger."""
 
 from __future__ import annotations
 
 import json
 import re
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -41,10 +48,12 @@ from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower
 
 REFERENCE_END = datetime(2026, 1, 1, tzinfo=UTC)  # in-sample ends here, holdout follows
 HOLDOUT_DAYS = 182
-WINDOW_MONTHS = 3
+CLUSTER_SHOCK = 0.1  # null clustered: win probability 1/3 +/- this per calendar week
+CLUSTER_SHAPE = 0.5  # gamma shape of weekly trade intensity (negative-binomial-like bursts)
 CANDIDATE = "candidate"
 _DAY = 86_400.0
-_STREAM_NULL, _STREAM_BEST, _STREAM_POWER = 0, 10_000, 20_000
+_WEEK = 7 * _DAY
+_STREAM_NULL, _STREAM_BEST, _STREAM_POWER, _STREAM_CLUSTERED = 0, 10_000, 20_000, 30_000
 _HASH_FIELDS = ("approved_sha256", "calibration_sha256")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -53,9 +62,13 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 class CalibrationResult:
     null_single_pass: int
     null_best_of_50_pass: int
+    null_clustered_pass: int
     power_pass: int
     runs: int
     thresholds_sha256: str
+    risk_max_drawdown: str
+    risk_per_trade: str
+    calibration_sha256: str  # calibration_key(thresholds, both risk values)
     passed: bool
 
 
@@ -63,13 +76,24 @@ class SignRefused(ValueError):
     """The gate may not be signed; nothing was written."""
 
 
+class CalibrationWriteRefused(ValueError):
+    """calibration_sha256 may not be written; nothing was written."""
+
+
+def calibration_key(cfg: GateConfig, risk_max_drawdown: Decimal, risk_per_trade: Decimal) -> str:
+    """sha256 over the thresholds hash plus both risk values (see ``GateConfig``)."""
+    return cfg.calibration_key(risk_max_drawdown, risk_per_trade)
+
+
 @dataclass(frozen=True)
 class _Draw:
-    """One synthetic trade sequence: close times (epoch seconds, sorted), pair index, R."""
+    """One synthetic trade sequence: close times (epoch seconds, sorted), pair index, R;
+    for the clustered null also each trade's week index (empty otherwise)."""
 
     closes: np.ndarray
     pairs: np.ndarray
     r: np.ndarray
+    week: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
 
 
 def _period(years: float) -> tuple[datetime, datetime]:
@@ -86,6 +110,41 @@ def _draw(
     pair = rng.integers(0, pairs, size=n)
     r = np.where(rng.random(size=n) < win, 2.0, -1.0)
     return _Draw(closes, pair, r)
+
+
+def _week_bounds(start: datetime, end: datetime) -> tuple[np.ndarray, np.ndarray]:
+    """[lo, hi) epoch seconds of each UTC calendar week (Monday start) clipped to
+    [start, end): the same weeks the block bootstrap resamples."""
+    monday = datetime(start.year, start.month, start.day, tzinfo=UTC) - timedelta(
+        days=start.weekday()
+    )
+    edges = np.arange(monday.timestamp(), end.timestamp(), _WEEK)
+    lo = np.maximum(edges, start.timestamp())
+    hi = np.minimum(edges + _WEEK, end.timestamp())
+    return lo, hi
+
+
+def _draw_clustered(
+    n: int, rng: np.random.Generator, start: datetime, end: datetime, *, pairs: int
+) -> _Draw:
+    """Zero true edge, bursty and dependent within weeks: weekly trade intensities are
+    gamma(CLUSTER_SHAPE) (Poisson-gamma, i.e. negative binomial counts, conditioned on the
+    total ``n``: Dirichlet-multinomial), scaled by the week's length; each week draws a
+    shock s_w = +/-CLUSTER_SHOCK with equal probability and its trades win (+2 R) with
+    probability 1/3 + s_w, else -1 R. E[s_w] = 0, so the expected R is exactly 0."""
+    lo, hi = _week_bounds(start, end)
+    weights = rng.gamma(CLUSTER_SHAPE, 1.0, size=len(lo)) * (hi - lo)
+    total = weights.sum()
+    probs = weights / total if total > 0 else np.full(len(lo), 1.0 / len(lo))
+    counts = rng.multinomial(n, probs)
+    shock = rng.choice(np.array([-CLUSTER_SHOCK, CLUSTER_SHOCK]), size=len(lo))
+    week = np.repeat(np.arange(len(lo)), counts)
+    closes = lo[week] + rng.random(size=n) * (hi - lo)[week]
+    order = np.argsort(closes, kind="stable")
+    closes, week = closes[order], week[order]
+    pair = rng.integers(0, pairs, size=n)
+    r = np.where(rng.random(size=n) < 1.0 / 3.0 + shock[week], 2.0, -1.0)
+    return _Draw(closes, pair, r, week)
 
 
 def _trades(draw: _Draw) -> list[TradeR]:
@@ -109,11 +168,11 @@ def _daily(draw: _Draw, index: pd.DatetimeIndex) -> np.ndarray:
     return np.bincount(day[keep], weights=draw.r[keep], minlength=len(index)).astype(float)
 
 
-def _windows(draw: _Draw, start: datetime, end: datetime) -> list[float | None]:
-    """Mean R per calendar ``WINDOW_MONTHS`` window over [start, end); None when empty."""
+def _windows(draw: _Draw, start: datetime, end: datetime, window_months: int) -> list[float | None]:
+    """Mean R per calendar ``window_months`` window over [start, end); None when empty."""
 
     def window(at: datetime) -> int:
-        return (at.year * 12 + at.month - 1) // WINDOW_MONTHS
+        return (at.year * 12 + at.month - 1) // window_months
 
     first = window(start)
     count = window(end - timedelta(microseconds=1)) - first + 1
@@ -142,6 +201,7 @@ def _inputs(
     end: datetime,
     *,
     risk_fraction: float,
+    window_months: int,
     confidence: float,
     n_boot: int,
     boot_seed: int,
@@ -156,7 +216,7 @@ def _inputs(
         in_sample=trades,
         in_sample_stressed=trades,  # costs are already inside R
         holdout_stressed=_trades(holdout),
-        windows_r=_windows(draw, start, end),
+        windows_r=_windows(draw, start, end, window_months),
         perturbation_bounds=bounds,
         family_daily=daily,
         all_selecting_daily=daily,
@@ -172,6 +232,7 @@ def synthetic_inputs(
     n_trades: int,
     rng: np.random.Generator,
     *,
+    window_months: int,
     pairs: int = 8,
     years: float = 3.0,
     risk_fraction: float = 0.0025,
@@ -183,7 +244,8 @@ def synthetic_inputs(
     ``REFERENCE_END``, R +2 with probability (1 + edge_r) / 3 else -1 (true mean edge_r),
     close times uniform, pairs uniform among ``pairs``; a holdout of ``n_trades // 5``
     trades over the next 182 days; the one-slot run is the in-sample trades; no baseline.
-    ``perturbation_bounds`` is the in-sample bound at ``confidence`` (empty if insufficient).
+    ``perturbation_bounds`` is the in-sample bound at ``confidence`` (empty if insufficient);
+    ``windows_r`` uses calendar windows of ``window_months`` (gate.yaml robustness).
     """
     if n_trades < 1:
         raise ValueError(f"n_trades must be at least 1, got {n_trades}")
@@ -201,6 +263,7 @@ def synthetic_inputs(
         start,
         end,
         risk_fraction=risk_fraction,
+        window_months=window_months,
         confidence=confidence,
         n_boot=n_boot,
         boot_seed=boot_seed,
@@ -216,6 +279,7 @@ def best_of_null_inputs(
     n_trades: int,
     rng: np.random.Generator,
     *,
+    window_months: int,
     variants: int = 50,
     pairs: int = 8,
     years: float = 3.0,
@@ -245,6 +309,46 @@ def best_of_null_inputs(
         start,
         end,
         risk_fraction=risk_fraction,
+        window_months=window_months,
+        confidence=confidence,
+        n_boot=n_boot,
+        boot_seed=boot_seed,
+    )
+
+
+def clustered_null_inputs(
+    n_trades: int,
+    rng: np.random.Generator,
+    *,
+    window_months: int,
+    pairs: int = 8,
+    years: float = 3.0,
+    risk_fraction: float = 0.0025,
+    confidence: float = 0.95,
+    n_boot: int = 10_000,
+    boot_seed: int = 0,
+) -> GateInputs:
+    """One zero-edge strategy (family of 1) from ``_draw_clustered``: bursty weeks sharing a
+    win-rate shock; the holdout (``n_trades // 5`` trades over the next 182 days) comes from
+    the same process. Otherwise as ``synthetic_inputs``."""
+    if n_trades < 1:
+        raise ValueError(f"n_trades must be at least 1, got {n_trades}")
+    start, end = _period(years)
+    draw = _draw_clustered(n_trades, rng, start, end, pairs=pairs)
+    holdout_end = end + timedelta(days=HOLDOUT_DAYS)
+    holdout = _draw_clustered(n_trades // 5, rng, end, holdout_end, pairs=pairs)
+    index = _day_index(start, end)
+    daily = pd.DataFrame({CANDIDATE: _daily(draw, index)}, index=index)
+    return _inputs(
+        draw,
+        holdout,
+        daily,
+        CANDIDATE,
+        1,
+        start,
+        end,
+        risk_fraction=risk_fraction,
+        window_months=window_months,
         confidence=confidence,
         n_boot=n_boot,
         boot_seed=boot_seed,
@@ -259,14 +363,13 @@ def failed_targets(cfg: GateConfig, result: CalibrationResult) -> list[str]:
     failed = []
     if runs < base:
         failed.append(f"runs: {runs} < {base} required")
-    for label, count in (
-        ("null_single", result.null_single_pass),
-        (f"null_best_of_{cal.null_best_of}", result.null_best_of_50_pass),
+    for label, count, limit in (
+        ("null_single", result.null_single_pass, cal.max_null_passes),
+        (f"null_best_of_{cal.null_best_of}", result.null_best_of_50_pass, cal.max_null_passes),
+        ("null_clustered", result.null_clustered_pass, cal.max_null_clustered_passes),
     ):
-        if count * base > cal.max_null_passes * runs:
-            failed.append(
-                f"{label}: {count} of {runs} passed, at most {cal.max_null_passes}/{base}"
-            )
+        if count * base > limit * runs:
+            failed.append(f"{label}: {count} of {runs} passed, at most {limit}/{base}")
     if result.power_pass * base < cal.min_power_passes * runs:
         failed.append(
             f"power: {result.power_pass} of {runs} passed, at least {cal.min_power_passes}/{base}"
@@ -275,16 +378,29 @@ def failed_targets(cfg: GateConfig, result: CalibrationResult) -> list[str]:
 
 
 def calibrate(
-    cfg: GateConfig, risk_max_drawdown: Decimal, runs: int = 100, seed: int = 0
+    cfg: GateConfig,
+    risk_max_drawdown: Decimal,
+    risk_per_trade: Decimal,
+    runs: int = 100,
+    seed: int = 0,
 ) -> CalibrationResult:
-    """Run the three scenarios ``runs`` times; run i of each uses its own stream
-    ``default_rng(seed + offset + i)``. Deterministic for a given seed."""
+    """Run the four scenarios ``runs`` times; run i of each uses its own stream
+    ``default_rng(seed + offset + i)``. Deterministic for a given seed. The one-slot
+    drawdown compounds R at ``risk_per_trade`` and is judged against ``risk_max_drawdown``
+    (both from the risk config); the result records both and their ``calibration_key``."""
     if runs < 1:
         raise ValueError(f"runs must be at least 1, got {runs}")
     cal = cfg.calibration
     n = cal.power_trades
     confidence = float(cfg.in_sample.lower_bound_confidence)
     n_boot, boot_seed = cfg.bootstrap.samples, cfg.bootstrap.seed
+    common: dict[str, Any] = {
+        "window_months": cfg.robustness.window_months,
+        "risk_fraction": float(risk_per_trade),
+        "confidence": confidence,
+        "n_boot": n_boot,
+        "boot_seed": boot_seed,
+    }
 
     def count(offset: int, build: Callable[[np.random.Generator], GateInputs]) -> int:
         verdicts = (
@@ -294,24 +410,27 @@ def calibrate(
         return sum(1 for v in verdicts if v.verdict == Verdict.PASS)
 
     def single(edge: float) -> Callable[[np.random.Generator], GateInputs]:
-        return lambda rng: synthetic_inputs(
-            edge, n, rng, confidence=confidence, n_boot=n_boot, boot_seed=boot_seed
-        )
+        return lambda rng: synthetic_inputs(edge, n, rng, **common)
 
     null = count(_STREAM_NULL, single(0.0))
     best = count(
         _STREAM_BEST,
-        lambda rng: best_of_null_inputs(
-            n,
-            rng,
-            variants=cal.null_best_of,
-            confidence=confidence,
-            n_boot=n_boot,
-            boot_seed=boot_seed,
-        ),
+        lambda rng: best_of_null_inputs(n, rng, variants=cal.null_best_of, **common),
     )
+    clustered = count(_STREAM_CLUSTERED, lambda rng: clustered_null_inputs(n, rng, **common))
     power = count(_STREAM_POWER, single(float(cal.power_edge_r)))
-    result = CalibrationResult(null, best, power, runs, cfg.thresholds_sha256(), passed=False)
+    result = CalibrationResult(
+        null,
+        best,
+        clustered,
+        power,
+        runs,
+        cfg.thresholds_sha256(),
+        risk_max_drawdown=str(risk_max_drawdown),
+        risk_per_trade=str(risk_per_trade),
+        calibration_sha256=calibration_key(cfg, risk_max_drawdown, risk_per_trade),
+        passed=False,
+    )
     result.passed = not failed_targets(cfg, result)
     return result
 
@@ -327,6 +446,7 @@ def write_reports(
         "targets": {
             "runs": cal.runs,
             "max_null_passes": cal.max_null_passes,
+            "max_null_clustered_passes": cal.max_null_clustered_passes,
             "null_best_of": cal.null_best_of,
             "power_edge_r": str(cal.power_edge_r),
             "power_trades": cal.power_trades,
@@ -343,13 +463,19 @@ def write_reports(
         "",
         f"- Date: {report['date']}",
         f"- Thresholds sha256: `{result.thresholds_sha256}`",
-        f"- Seed: {seed}; runs: {result.runs} (targets are per {cal.runs} runs)",
+        f"- Calibration key (thresholds + risk): `{result.calibration_sha256}`",
+        f"- Risk: max_drawdown {result.risk_max_drawdown}, risk_per_trade "
+        f"{result.risk_per_trade} (config/risk/provisional.yaml)",
+        f"- Seed: {seed}; runs: {result.runs} (targets are per {cal.runs} runs); "
+        f"{cal.power_trades} in-sample trades in every scenario",
         "",
         "| Scenario | Gate passes | Target |",
         "|---|---|---|",
         f"| Zero edge, single trial | {result.null_single_pass} | <= {cal.max_null_passes} |",
         f"| Zero edge, best of {cal.null_best_of} | {result.null_best_of_50_pass} "
         f"| <= {cal.max_null_passes} |",
+        f"| Zero edge, clustered (bursty weeks, +/-{CLUSTER_SHOCK} win-rate shock) "
+        f"| {result.null_clustered_pass} | <= {cal.max_null_clustered_passes} |",
         f"| Planted {cal.power_edge_r} R edge, {cal.power_trades} trades "
         f"| {result.power_pass} | >= {cal.min_power_passes} |",
         "",
@@ -374,25 +500,80 @@ def set_hash_line(path: Path, field: str, value: str) -> None:
     path.write_text(new)
 
 
-def sign_gate(path: Path, result_path: Path) -> str:
+def record_calibration(path: Path, result: CalibrationResult) -> str:
+    """Write ``calibration_sha256`` for a passing result. gate.yaml is re-read just before
+    writing; refused (nothing written) if its thresholds changed since the run started."""
+    if not result.passed:
+        raise CalibrationWriteRefused("the calibration did not pass")
+    current = load_gate(path)
+    if current.thresholds_sha256() != result.thresholds_sha256:
+        raise CalibrationWriteRefused(
+            "gate.yaml thresholds changed during the calibration run; rerun the calibration"
+        )
+    set_hash_line(path, "calibration_sha256", result.calibration_sha256)
+    return result.calibration_sha256
+
+
+def _stored_result(raw: Any) -> CalibrationResult:
+    """The calibration result as stored by ``write_reports``; counts must be plain ints."""
+    if not isinstance(raw, dict):
+        raise SignRefused("calibration result is not a JSON object")
+
+    def count(name: str) -> int:
+        value = raw.get(name)
+        if type(value) is not int or value < 0:
+            raise SignRefused(f"calibration result counts are missing or invalid ({name})")
+        return value
+
+    def text(name: str) -> str:
+        value = raw.get(name)
+        return value if isinstance(value, str) else ""
+
+    return CalibrationResult(
+        null_single_pass=count("null_single_pass"),
+        null_best_of_50_pass=count("null_best_of_50_pass"),
+        null_clustered_pass=count("null_clustered_pass"),
+        power_pass=count("power_pass"),
+        runs=count("runs"),
+        thresholds_sha256=text("thresholds_sha256"),
+        risk_max_drawdown=text("risk_max_drawdown"),
+        risk_per_trade=text("risk_per_trade"),
+        calibration_sha256=text("calibration_sha256"),
+        passed=raw.get("passed") is True,
+    )
+
+
+def sign_gate(
+    path: Path, result_path: Path, risk_max_drawdown: Decimal, risk_per_trade: Decimal
+) -> str:
     """The owner's signature: set ``approved_sha256`` to the current thresholds hash.
-    Refused unless the stored calibration result passed, was made for exactly the current
-    thresholds, and gate.yaml's ``calibration_sha256`` equals the current hash."""
+    Refused unless gate.yaml's ``calibration_sha256`` equals ``calibration_key`` of the
+    current thresholds and the current risk values, and the stored result was made for
+    exactly those, says it passed, and its counts, runs and targets (recomputed here with the
+    current gate.yaml, not trusted from the JSON) meet every calibration target."""
     cfg = load_gate(path)
     current = cfg.thresholds_sha256()
+    key = calibration_key(cfg, risk_max_drawdown, risk_per_trade)
     try:
-        result = json.loads(result_path.read_text())
+        raw = json.loads(result_path.read_text())
     except (OSError, ValueError) as exc:
         raise SignRefused(f"cannot read calibration result: {type(exc).__name__}") from exc
-    if not isinstance(result, dict):
-        raise SignRefused("calibration result is not a JSON object")
+    result = _stored_result(raw)
     reasons = []
-    if result.get("passed") is not True:
+    if not result.passed:
         reasons.append("the calibration result did not pass")
-    if result.get("thresholds_sha256") != current:
+    missed = failed_targets(cfg, result)
+    if missed:
+        reasons.append("the calibration counts miss the targets: " + "; ".join(missed))
+    if result.thresholds_sha256 != current:
         reasons.append("the calibration result was made for other thresholds")
-    if cfg.calibration_sha256 != current:
-        reasons.append("gate.yaml calibration_sha256 does not match the current thresholds")
+    if result.calibration_sha256 != key:
+        reasons.append("the calibration result was made for other thresholds or risk values")
+    if cfg.calibration_sha256 != key:
+        reasons.append(
+            "gate.yaml calibration_sha256 does not match the current thresholds and risk "
+            "values (max_drawdown, risk_per_trade)"
+        )
     if reasons:
         raise SignRefused("; ".join(reasons))
     set_hash_line(path, "approved_sha256", current)

@@ -7,6 +7,7 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import Engine
 
@@ -245,24 +246,34 @@ def _evidence(args: argparse.Namespace) -> int:
     from trading_system.integrations.freqtrade.launch import _config_dir
 
     gate_path = _config_dir() / "intelligence" / "gate.yaml"
+    risk_path = _config_dir() / "risk" / "provisional.yaml"
     if args.evidence_command == "calibrate":
         cfg = load_gate(gate_path)
-        risk = load_risk_config(_config_dir() / "risk" / "provisional.yaml")
+        risk = load_risk_config(risk_path)
         runs = cfg.calibration.runs if args.runs is None else args.runs
-        result = cal.calibrate(cfg, risk.max_drawdown, runs=runs, seed=args.seed)
+        result = cal.calibrate(
+            cfg, risk.max_drawdown, risk.risk_per_trade, runs=runs, seed=args.seed
+        )
         json_path, md_path = cal.write_reports(cfg, result, args.seed, args.out, datetime.now(UTC))
-        if result.passed:
-            cal.set_hash_line(gate_path, "calibration_sha256", result.thresholds_sha256)
-        out = {
+        out: dict[str, Any] = {
             "passed": result.passed,
             "null_single_pass": result.null_single_pass,
             "null_best_of_50_pass": result.null_best_of_50_pass,
+            "null_clustered_pass": result.null_clustered_pass,
             "power_pass": result.power_pass,
             "runs": result.runs,
+            "risk_max_drawdown": result.risk_max_drawdown,
+            "risk_per_trade": result.risk_per_trade,
             "failed": cal.failed_targets(cfg, result),
             "report": str(json_path),
             "markdown": str(md_path),
         }
+        if result.passed:
+            try:
+                cal.record_calibration(gate_path, result)
+            except cal.CalibrationWriteRefused as exc:
+                print(json.dumps(out | {"refused": f"calibration_sha256 not written: {exc}"}))
+                return 1
         print(json.dumps(out))
         return 0 if result.passed else 1
     if args.evidence_command == "sign":
@@ -272,7 +283,8 @@ def _evidence(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         try:
-            signed = cal.sign_gate(gate_path, args.result)
+            risk = load_risk_config(risk_path)
+            signed = cal.sign_gate(gate_path, args.result, risk.max_drawdown, risk.risk_per_trade)
         except cal.SignRefused as exc:
             print(json.dumps({"refused": str(exc)}))
             return 1

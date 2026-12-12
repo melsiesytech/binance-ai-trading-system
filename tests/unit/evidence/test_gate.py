@@ -316,7 +316,8 @@ def test_thresholds_hash_ignores_signatures() -> None:
     assert edited.thresholds_sha256() != CFG.thresholds_sha256()
     reseeded = CFG.model_copy(update={"bootstrap": CFG.bootstrap.model_copy(update={"seed": 1})})
     assert reseeded.thresholds_sha256() != CFG.thresholds_sha256()
-    assert not CFG.owner_approved and not CFG.calibrated
+    assert not CFG.owner_approved
+    assert not CFG.calibrated_for(Decimal("0.05"), Decimal("0.0025"))
     approved = CFG.model_copy(update={"approved_sha256": CFG.thresholds_sha256()})
     assert approved.owner_approved
 
@@ -353,6 +354,7 @@ def test_gate_yaml_loads_and_is_unsigned() -> None:
     assert cfg.calibration.power_edge_r == Decimal("0.2")
     assert cfg.calibration.power_trades == 400
     assert cfg.calibration.min_power_passes == 80
+    assert cfg.calibration.max_null_clustered_passes == 5
 
 
 def test_gate_yaml_rejects_unknown_keys(tmp_path: Path) -> None:

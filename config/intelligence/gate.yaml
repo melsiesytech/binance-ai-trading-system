@@ -2,12 +2,17 @@
 # 2026-12-12-autonomous-research-design.md section 6.4). Replaces promotion.yaml (D-31).
 # ALL VALUES ARE PROVISIONAL. Nobody may sign them until a calibration run (Task 6,
 # `python -m trading_system evidence calibrate`) has passed for exactly these values:
-# zero-edge strategies pass in at most 5 of 100 runs (single trial and best-of-50), and a
-# planted 0.2 R edge over 400 in-sample trades passes in at least 80 of 100.
-# calibration_sha256 is written only by a passing calibration; approved_sha256 is the
-# owner's signature (`evidence sign`), refused unless calibration_sha256 equals the hash of
-# the thresholds below. Both hashes cover every value in this file except the two hash
-# lines, so any later edit, however small, voids the calibration and the signature.
+# zero-edge strategies pass in at most 5 of 100 runs (single trial, best-of-50, and a
+# clustered null whose trades come in bursts and share a week-level shock), and a planted
+# 0.2 R edge over 400 in-sample trades passes in at least 80 of 100. The null scenarios use
+# the power trade count (calibration.power_trades, 400 in-sample trades) too.
+# The calibration runs with config/risk/provisional.yaml risk_per_trade (one-slot drawdown)
+# and max_drawdown (one-slot limit). calibration_sha256 is written only by a passing
+# calibration and is sha256 over the thresholds hash plus both risk values, so a change of
+# either risk value voids it. approved_sha256 is the owner's signature (`evidence sign`) over
+# the thresholds hash, refused unless calibration_sha256 equals the key for the current
+# thresholds and current risk values. Both hashes cover every value in this file except the
+# two hash lines, so any later edit, however small, voids the calibration and the signature.
 # The one-slot drawdown limit is a share of config/risk/provisional.yaml max_drawdown,
 # which is read there and never changed here. Values are quoted strings so they parse as
 # exact decimals.
@@ -54,6 +59,7 @@ one_slot:
 calibration:
   runs: 100
   max_null_passes: 5               # single trial and best-of-N, each
+  max_null_clustered_passes: 5     # zero edge, bursty weeks with a +/-0.1 win-rate shock
   null_best_of: 50
   power_edge_r: "0.2"
   power_trades: 400

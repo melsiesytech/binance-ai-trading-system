@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import shutil
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from trading_system.__main__ import main
+from trading_system.evidence import calibration
 from trading_system.evidence.gate import load_gate
 from trading_system.integrations.freqtrade import launch
 
@@ -33,6 +36,7 @@ def _cheap(gate: Path, *, runs: int, max_null: int, min_power: int) -> None:
     text = gate.read_text().replace("samples: 10000", "samples: 200")
     text = text.replace("  runs: 100", f"  runs: {runs}")
     text = text.replace("max_null_passes: 5", f"max_null_passes: {max_null}")
+    text = text.replace("max_null_clustered_passes: 5", f"max_null_clustered_passes: {max_null}")
     text = text.replace("min_power_passes: 80", f"min_power_passes: {min_power}")
     gate.write_text(text)
 
@@ -56,8 +60,16 @@ def test_cli_calibrate_writes_report(
     report = json.loads(_only(out, ".json").read_text())
     assert report["runs"] == 2 and report["seed"] == 3 and report["passed"] is False
     assert report["thresholds_sha256"] == load_gate(gate).thresholds_sha256()
-    for key in ("null_single_pass", "null_best_of_50_pass", "power_pass", "targets", "date"):
+    for key in (
+        "null_single_pass",
+        "null_best_of_50_pass",
+        "null_clustered_pass",
+        "power_pass",
+        "targets",
+        "date",
+    ):
         assert key in report
+    assert (report["risk_max_drawdown"], report["risk_per_trade"]) == ("0.05", "0.0025")
     md = _only(out, ".md").read_text()
     assert "FAIL" in md and report["thresholds_sha256"] in md
     assert gate.read_text() == before  # calibration_sha256 left null on fail
@@ -72,7 +84,8 @@ def test_cli_calibrate_pass_then_sign(
     assert main(["evidence", "calibrate", "--out", str(out)]) == 0
     capsys.readouterr()
     cfg = load_gate(gate)
-    assert cfg.calibrated and cfg.approved_sha256 is None
+    assert cfg.calibrated_for(Decimal("0.05"), Decimal("0.0025")) and cfg.approved_sha256 is None
+    assert cfg.calibration_sha256 != cfg.thresholds_sha256()  # the key binds the risk values
     assert "# Evidence gate thresholds" in gate.read_text()  # comments kept
     result = _only(out, ".json")
     assert main(["evidence", "sign", "--result", str(result)]) == 0
@@ -82,13 +95,52 @@ def test_cli_calibrate_pass_then_sign(
     assert load_gate(gate).owner_approved
 
 
+def test_cli_sign_refused_after_risk_per_trade_change(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gate = config_dir / "intelligence/gate.yaml"
+    _cheap(gate, runs=2, max_null=2, min_power=0)
+    out = tmp_path / "cal"
+    assert main(["evidence", "calibrate", "--out", str(out)]) == 0
+    capsys.readouterr()
+    risk = config_dir / "risk/provisional.yaml"
+    risk.write_text(risk.read_text().replace('risk_per_trade: "0.0025"', 'risk_per_trade: "0.003"'))
+    assert main(["evidence", "sign", "--result", str(_only(out, ".json"))]) == 1
+    assert "risk" in json.loads(capsys.readouterr().out)["refused"]
+    assert load_gate(gate).approved_sha256 is None
+
+
+def test_cli_calibrate_refuses_write_if_gate_changed_during_run(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gate = config_dir / "intelligence/gate.yaml"
+    _cheap(gate, runs=2, max_null=2, min_power=0)  # would pass
+    real = calibration.calibrate
+
+    def edit_during_run(*a: Any, **kw: Any) -> calibration.CalibrationResult:
+        result = real(*a, **kw)
+        gate.write_text(gate.read_text().replace("cscv_splits: 16", "cscv_splits: 14"))
+        return result
+
+    monkeypatch.setattr(calibration, "calibrate", edit_during_run)
+    assert main(["evidence", "calibrate", "--out", str(tmp_path / "cal")]) == 1
+    captured = capsys.readouterr()
+    assert "changed during" in json.loads(captured.out)["refused"]
+    assert load_gate(gate).calibration_sha256 is None
+
+
 def test_cli_sign_refused_without_calibration(
     config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     gate = config_dir / "intelligence/gate.yaml"
     result = tmp_path / "result.json"
     sha = load_gate(gate).thresholds_sha256()
-    result.write_text(json.dumps({"passed": True, "thresholds_sha256": sha}))
+    counts = {"null_single_pass": 0, "null_best_of_50_pass": 0, "null_clustered_pass": 0}
+    body = {"passed": True, "thresholds_sha256": sha, "runs": 100, "power_pass": 100} | counts
+    result.write_text(json.dumps(body))
     assert main(["evidence", "sign", "--result", str(result)]) == 1
     assert "calibration_sha256" in json.loads(capsys.readouterr().out)["refused"]
     assert load_gate(gate).approved_sha256 is None
