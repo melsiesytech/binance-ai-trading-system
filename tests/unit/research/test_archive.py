@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from research.conftest import FakeFetch, checksum_body, kline_zip
+from research.helpers import FakeFetch, checksum_body, kline_zip
 from trading_system.research.data.archive import (
     KLINE_COLUMNS,
     ArchiveFile,
@@ -63,8 +64,8 @@ def test_archive_files_lists_monthly_and_daily() -> None:
         }
     )
     assert archive_files(fetch, "BTCUSDT", "1h") == [
-        ArchiveFile("BTCUSDT", "1h", "daily", "2024-02-03"),
         ArchiveFile("BTCUSDT", "1h", "monthly", "2024-01"),
+        ArchiveFile("BTCUSDT", "1h", "daily", "2024-02-03"),
     ]
 
 
@@ -89,8 +90,6 @@ def test_checksum_mismatch_refused() -> None:
     fetch = FakeFetch({FILE.url: z, FILE.url + ".CHECKSUM": checksum_body(other, FILE.filename)})
     with pytest.raises(ChecksumError) as err:
         download_verified(fetch, FILE)
-    import hashlib
-
     assert hashlib.sha256(z).hexdigest() in str(err.value)
     assert hashlib.sha256(other).hexdigest() in str(err.value)
 

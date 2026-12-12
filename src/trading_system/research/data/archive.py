@@ -140,7 +140,7 @@ def usdt_symbols(fetch: Fetch, exclude_bases: Collection[str]) -> list[str]:
 
 
 def archive_files(fetch: Fetch, symbol: str, interval: str) -> list[ArchiveFile]:
-    """Monthly and daily kline files for a symbol, ordered by kind then period."""
+    """Monthly and daily kline files for a symbol, monthly first, then daily, each by period."""
     files: list[ArchiveFile] = []
     for kind in ("monthly", "daily"):
         prefix = f"data/spot/{kind}/klines/{symbol}/{interval}/"
@@ -149,7 +149,7 @@ def archive_files(fetch: Fetch, symbol: str, interval: str) -> list[ArchiveFile]
             name = key.rsplit("/", 1)[-1]
             if name.startswith(stem):
                 files.append(ArchiveFile(symbol, interval, kind, name[len(stem) : -len(".zip")]))
-    return sorted(files, key=lambda f: (f.kind, f.period))
+    return sorted(files, key=lambda f: (f.kind != "monthly", f.period))
 
 
 def parse_checksum(body: bytes, filename: str) -> str:
@@ -222,8 +222,7 @@ def parse_klines(zip_bytes: bytes, interval: str) -> pd.DataFrame:
     raw = raw.reset_index(drop=True)
     for col in ("open", "high", "low", "close", "volume", "quote_volume"):
         out[col] = raw[col].astype("float64")
-    for col in ("trades",):
-        out[col] = raw[col].astype("int64")
+    out["trades"] = raw["trades"].astype("int64")
     for col in ("taker_buy_base", "taker_buy_quote"):
         out[col] = raw[col].astype("float64")
     return out[list(KLINE_COLUMNS)]

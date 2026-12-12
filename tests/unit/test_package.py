@@ -58,6 +58,39 @@ def _imports(path: Path) -> list[str]:
     return names
 
 
+def _absolute_imports(source: str, package: str) -> list[str]:
+    """Every module an import statement can reach, relative imports resolved against package.
+
+    ``from a import b`` yields both ``a`` and ``a.b`` since ``b`` may be a submodule.
+    """
+    names: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                parts = package.split(".") if package else []
+                parts = parts[: len(parts) - (node.level - 1)]
+                base = ".".join([*parts, *([node.module] if node.module else [])])
+            names.append(base)
+            names += [f"{base}.{a.name}" for a in node.names]
+    return names
+
+
+def _reaches_research(source: str, package: str) -> bool:
+    return any(
+        n == "trading_system.research" or n.startswith("trading_system.research.")
+        for n in _absolute_imports(source, package)
+    )
+
+
+def _package_of(path: Path) -> str:
+    rel = path.relative_to(SRC.parent).with_suffix("")
+    parts = list(rel.parts)
+    return ".".join(parts[:-1])  # a module's package; for __init__.py, its own directory
+
+
 def test_trading_path_never_imports_research() -> None:
     """Only research/ itself and __main__.py may import trading_system.research."""
     research = SRC / "research"
@@ -69,20 +102,43 @@ def test_trading_path_never_imports_research() -> None:
     ]
     assert paths
     offenders = [
-        f"{p}:{n}"
+        str(p)
         for p in paths
-        for n in _imports(p)
-        if n == "trading_system.research" or n.startswith("trading_system.research.")
+        if _reaches_research(p.read_text(), _package_of(p) if SRC in p.parents else "")
     ]
     assert offenders == []
 
 
+def test_research_import_checker_flags_bypass_forms() -> None:
+    pkg = "trading_system.ops"
+    for source in (
+        "import trading_system.research",
+        "import trading_system.research.data.archive",
+        "from trading_system.research.data import archive",
+        "from trading_system import research",
+        "from .. import research",
+        "from ..research import x",
+        "from ..research.data.archive import y",
+    ):
+        assert _reaches_research(source, pkg), source
+    assert _reaches_research("from . import research", "trading_system"), "package-level"
+
+
+def test_research_import_checker_allows_normal_imports() -> None:
+    pkg = "trading_system.ops"
+    for source in (
+        "import os",
+        "from trading_system import ops",
+        "from trading_system.ops import config",
+        "from . import config",
+        "from ..domain import x",
+        "from .research_notes import x",
+    ):
+        assert not _reaches_research(source, pkg), source
+
+
 def test_research_never_imports_freqtrade() -> None:
-    """research/ is inside the scanned set of test_no_freqtrade_import."""
-    research = SRC / "research"
-    files = list(research.rglob("*.py"))
+    """research/ files are never exempt from the freqtrade-import walk and import neither."""
+    files = list((SRC / "research").rglob("*.py"))
     assert files
-    assert all((SRC / "integrations" / "freqtrade") not in p.parents for p in files), (
-        "research must be scanned by the freqtrade-import walk"
-    )
     assert [n for p in files for n in _imports(p) if n.split(".")[0] in FORBIDDEN] == []
