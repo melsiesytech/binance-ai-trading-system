@@ -99,8 +99,10 @@ def request_access(
             f"({previous.recorded_at.isoformat()}); one access per spec"
         )
     else:
+        # overlapping windows share data, so they share the budget: editing span or roll
+        # in gate.yaml cannot reset it
         used = sum(
-            1 for a in granted if (a.window_start, a.window_end) == (window.start, window.end)
+            1 for a in granted if a.window_start < window.end and window.start < a.window_end
         )
         if used >= max_per_window:
             reason = (
@@ -121,9 +123,7 @@ def request_access(
     return access
 
 
-def import_holdout_log(
-    ledger: Ledger, path: Path, span: timedelta = SPAN, roll: timedelta = ROLL
-) -> int:
+def import_holdout_log(ledger: Ledger, path: Path, span: timedelta, roll: timedelta) -> int:
     """Turn a pre-Phase-8 ``holdout-log.jsonl`` into granted accesses, each in the window
     its ``at`` falls in. The legacy log has no code hash: the spec hash uses ``legacy``.
     With no anchor yet, the anchor is the earliest ``at``. Idempotent; returns the number

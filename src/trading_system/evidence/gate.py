@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scipy import stats
 
 from trading_system.evidence.overfit import deflated_sharpe_probability, effective_trials, pbo_cscv
@@ -68,10 +68,17 @@ class HoldoutGate(_Strict):
     min_expectancy_r: Decimal
     lower_bound_confidence: Decimal = Field(gt=0, lt=1)
     min_lower_bound_r: Decimal
-    max_accesses_per_spec: int = Field(ge=1)
+    max_accesses_per_spec: int
     max_accesses_per_window: int = Field(ge=1)
     span_days: int = Field(ge=1)
     roll_days: int = Field(ge=1)
+
+    @field_validator("max_accesses_per_spec")
+    @classmethod
+    def _once_per_spec(cls, value: int) -> int:
+        if value != 1:
+            raise ValueError("max_accesses_per_spec must be 1: once per spec is fixed by design")
+        return value
 
 
 class RobustnessGate(_Strict):

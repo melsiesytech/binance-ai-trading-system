@@ -438,3 +438,15 @@ def test_baseline_without_trades_passes_expectancy_half() -> None:
     check = _check(result, "one_slot_vs_baseline")
     assert check["passed"] is True
     assert check["measured"]["baseline_expectancy_r"] is None  # type: ignore[index]
+
+
+def test_gate_config_accepts_only_one_access_per_spec(tmp_path: Path) -> None:
+    import yaml
+
+    raw = yaml.safe_load((ROOT / "config/intelligence/gate.yaml").read_text())
+    for bad in (2, 0):
+        raw["holdout"]["max_accesses_per_spec"] = bad
+        path = tmp_path / "gate.yaml"
+        path.write_text(yaml.safe_dump(raw))
+        with pytest.raises(ValueError, match="once per spec is fixed by design"):
+            load_gate(path)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shutil
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -125,11 +126,6 @@ def test_evidence_round_trips_into_rank(tmp_path: Path) -> None:
     assert {e["strategy_key"] for e in data["entries"]} == {"trend-pullback", "range-reversion"}
 
 
-def test_holdout_log_file_is_gone() -> None:
-    # the holdout guard (evidence.holdout, ledger-backed) replaced the jsonl log
-    assert not hasattr(v, "HoldoutLog")
-
-
 def test_cli_fails_closed_without_a_ledger(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -143,6 +139,23 @@ def test_cli_fails_closed_without_a_ledger(
     args = ["validate", "--strategy", "trend-pullback", "--datadir", "x", "--end", "20260101"]
     assert main(args) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "ledger unavailable: ConfigurationError"
+
+
+def test_cli_reports_a_missing_or_invalid_gate_yaml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from trading_system.__main__ import main
+
+    cfg = tmp_path / "config"
+    shutil.copytree(v._config_dir() / "strategies", cfg / "strategies")
+    monkeypatch.setattr(v, "_config_dir", lambda: cfg)
+    args = ["validate", "--strategy", "trend-pullback", "--datadir", "x", "--end", "20260101"]
+    assert main(args) == 1  # missing file
+    assert "gate.yaml" in json.loads(capsys.readouterr().out)["error"]
+    (cfg / "intelligence").mkdir()
+    (cfg / "intelligence" / "gate.yaml").write_text("holdout: [not, a, mapping]\n")
+    assert main(args) == 1  # invalid file
+    assert "gate.yaml" in json.loads(capsys.readouterr().out)["error"]
 
 
 def test_markdown_states_the_disclaimer() -> None:

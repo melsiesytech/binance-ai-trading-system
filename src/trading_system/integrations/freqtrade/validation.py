@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
+import yaml
 
 from trading_system.domain.enums import RegimeLabel
 from trading_system.evidence.holdout import anchor_end, current_window, request_access
@@ -782,7 +783,11 @@ def main(args: Any) -> int:
         print(json.dumps({"error": f"unknown strategy {args.strategy!r}"}))
         return 1
     end = datetime.strptime(args.end, "%Y%m%d").replace(tzinfo=UTC)
-    gate_cfg = load_gate(_config_dir() / "intelligence" / "gate.yaml")
+    try:
+        gate_cfg = load_gate(_config_dir() / "intelligence" / "gate.yaml")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(json.dumps({"error": f"gate.yaml unusable: {type(exc).__name__}: {exc}"}))
+        return 1
     opened = _open_ledger()
     if opened is None:
         return 1

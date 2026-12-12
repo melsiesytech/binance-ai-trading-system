@@ -34,6 +34,8 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 NOW = datetime(2026, 12, 12, 15, 30, tzinfo=UTC)
 DAY = datetime(2026, 12, 12, tzinfo=UTC)
 H = "a" * 64
+SPAN = timedelta(days=182)
+ROLL = timedelta(days=91)
 
 
 @pytest.fixture
@@ -71,13 +73,27 @@ def test_window_rolls_quarterly(ledger: Ledger) -> None:
     assert later.end == DAY + timedelta(days=91)
     assert later.start == later.end - timedelta(days=182)
     assert current_window(DAY, DAY + timedelta(days=200)).end == DAY + timedelta(days=182)
-    # the per-window counter resets in the new window
     for n in range(10):
         request_access(ledger, _spec(n), window, NOW, max_per_window=10)
     with pytest.raises(HoldoutRefused):
         request_access(ledger, _spec(10), window, NOW, max_per_window=10)
-    granted = request_access(ledger, _spec(11), later, DAY + timedelta(days=92), max_per_window=10)
-    assert granted.granted and granted.window_end == later.end
+    # a rolled window still overlaps the full one: the budget is shared
+    with pytest.raises(HoldoutRefused):
+        request_access(ledger, _spec(11), later, DAY + timedelta(days=92), max_per_window=10)
+    # a window that no longer overlaps starts a fresh budget
+    clear = current_window(DAY, DAY + timedelta(days=200))
+    granted = request_access(ledger, _spec(12), clear, DAY + timedelta(days=200), max_per_window=10)
+    assert granted.granted and granted.window_end == clear.end
+
+
+def test_overlapping_window_shares_the_budget(ledger: Ledger) -> None:
+    window = current_window(DAY, NOW)
+    for n in range(10):
+        request_access(ledger, _spec(n), window, NOW, max_per_window=10)
+    wider = current_window(DAY, NOW, timedelta(days=183), ROLL)  # span edited in gate.yaml
+    assert wider != window
+    with pytest.raises(HoldoutRefused, match="window"):
+        request_access(ledger, _spec(10), wider, NOW, max_per_window=10)
 
 
 def test_anchor_is_fixed_on_first_use(ledger: Ledger) -> None:
@@ -135,8 +151,8 @@ def test_legacy_log_imported(ledger: Ledger, tmp_path: Path) -> None:
         },
     ]
     log.write_text("".join(json.dumps(x) + "\n" for x in lines) + "\n")
-    assert import_holdout_log(ledger, log) == 2
-    assert import_holdout_log(ledger, log) == 0  # idempotent
+    assert import_holdout_log(ledger, log, SPAN, ROLL) == 2
+    assert import_holdout_log(ledger, log, SPAN, ROLL) == 0  # idempotent
     rows = _accesses(ledger)
     assert len(rows) == 2 and all(r.granted for r in rows)
     assert rows[0].spec_hash == spec_hash("trend-pullback", "1.0.0", H, "legacy")
@@ -153,7 +169,7 @@ def test_legacy_log_imported(ledger: Ledger, tmp_path: Path) -> None:
 
 
 def test_missing_legacy_log_imports_nothing(ledger: Ledger, tmp_path: Path) -> None:
-    assert import_holdout_log(ledger, tmp_path / "absent.jsonl") == 0
+    assert import_holdout_log(ledger, tmp_path / "absent.jsonl", SPAN, ROLL) == 0
 
 
 # --- validate integration --------------------------------------------------------------------
