@@ -6,6 +6,7 @@
 - New commands: `evidence calibrate`, `evidence sign`, `evidence trials`, `evidence import-legacy`. The holdout guard (D-32) refuses a second look at the same spec and the 11th in a window, and records the refusal.
 - CLAUDE.md rule changed with owner approval: a strategy's status changes only under the owner-signed rule set or by explicit owner command.
 - Verified fact: calibration with the D-40 values fails the power target (23/100), so the gate cannot be signed and promotion stays closed (D-42, owner decision needed). D-43 to D-45 recorded.
+- Decision status: D-31 (point-estimate promotion thresholds) is marked replaced by gate v2 (D-40); D-32 (holdout use) is marked resolved by the holdout guard. Runbook sections 3 and 7 now give the owner workflow end to end; `validate` runs in a one-off `freqtrade` container with the db started (not `--no-deps`).
 - No change to risk limits, `config/risk/*`, Freqtrade config, the risk engine, entry/exit logic or `dry_run`. No live trading.
 
 ## 2026-12-12 — Faster validation: ledger indexes, parallel backtests

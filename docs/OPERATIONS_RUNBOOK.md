@@ -50,25 +50,47 @@ docker compose run --rm --no-deps --entrypoint python freqtrade -m trading_syste
 
 ## 3. Validate each strategy (research backtests)
 
-Run once per strategy. `--end` is the day **after** the last full day of your data: it means midnight UTC at the start of that date, and only candles before it are used. Example: data downloaded on 2026-12-11 ends mid-day on the 11th, so the last full day is the 10th and `--end` is `20261211`. The reports are written to the `reports\validation` folder in this project.
+**Order of the owner workflow (Phase 8).** Steps 1 to 3 need the stack running (§8), because they use the ledger. The commands are in this section and in §7.
+1. Start the stack (`docker compose build`, `docker compose up -d`; §8) and wait until `migrate` shows `Exited (0)` and `db` is healthy.
+2. `evidence import-legacy` once, **before the first `validate`** (§7), so that earlier runs and holdout looks count.
+3. Run `validate` per strategy, without `--holdout` (this section).
+4. Calibrate the gate, copy the `calibration_sha256` line to the host, rebuild, sign, copy the `approved_sha256` line to the host, rebuild (§7). Promotion stays closed until this is done (D-42).
+5. Only then `validate --holdout` for the strategy you want to promote, and `strategy promote` (§7).
+
+Run `validate` once per strategy. `--end` is the day **after** the last full day of your data: it means midnight UTC at the start of that date, and only candles before it are used. Example: data downloaded on 2026-12-11 ends mid-day on the 11th, so the last full day is the 10th and `--end` is `20261211`. The reports are written to the `reports\validation` folder in this project.
 
 After every `git pull`, rebuild the image first so the commands below run the current code (this only builds; it starts nothing):
 ```powershell
 docker compose build freqtrade
 ```
 
+`validate` runs in a one-off `freqtrade` container (it needs the downloaded data in the `ftdata` volume and the ledger). Do **not** add `--no-deps`: without it Docker Compose starts `db` and waits for `migrate` to finish, which `validate` needs because it opens the ledger, requests the holdout and registers trials (with `--no-deps` it fails with `ledger unavailable`). The mount `reports:/freqtrade/reports` and `--out /freqtrade/reports/validation` matter: the daily-R file path is stored in the ledger, and the `ops` container, which runs `promote`, sees the same folder under the same path.
+
 ```powershell
 mkdir reports\validation -Force
 foreach ($s in "trend-pullback", "range-reversion", "vol-breakout") {
-  docker compose run --rm --no-deps -v "${PWD}\reports:/freqtrade/user_data/reports" --entrypoint python freqtrade -m trading_system validate --strategy $s --datadir /freqtrade/user_data/data/binance --end 20261211 --user-data-dir /freqtrade/user_data --config /freqtrade/config/freqtrade/config.json --out /freqtrade/user_data/reports/validation --jobs 4
+  docker compose run --rm -v "${PWD}\reports:/freqtrade/reports" --entrypoint python freqtrade -m trading_system validate --strategy $s --datadir /freqtrade/user_data/data/binance --end 20261211 --user-data-dir /freqtrade/user_data --config /freqtrade/config/freqtrade/config.json --out /freqtrade/reports/validation --jobs 4
 }
 ```
 `--jobs 4` runs four of a strategy's backtests at once, one CPU core each; the results are the same for any value. Use about one less than the cores Docker can use (`docker run --rm alpine nproc`), and lower it if Docker runs out of memory (each backtest needs roughly 1 GB).
-**Success looks like:** for each strategy, a line such as `{"paths": [...], "holdout": null, "gate_passed": false}`, and files `<strategy>-1.0.0-<date>.md` and `.json` plus `evidence.json` in `reports\validation`. **Send all files in that folder back.** Each strategy runs 10 to 14 backtests; with `--jobs` several run side by side.
+
+**Success looks like:** for each strategy, one JSON line such as `{"paths": ["/freqtrade/reports/validation/trend-pullback-1.0.0-20261212T101500.json", "...md"], "holdout": null, "gate_passed": false, "verdict": "FAIL"}`. In `reports\validation` you also get `<strategy>-<version>-<spec8>-<time>-daily-r.csv` (the daily R series the gate reads back) and `evidence.json`. **Send all files in that folder back.** Each strategy runs the base and the stressed backtest plus every perturbation (2 per parameter, and 4 per pair of parameters); with `--jobs` several run side by side.
+
+**What `verdict` means (gate v2; `gate_passed` is only the old point-estimate check and no longer decides anything):**
+- `PASS`: every gate check passed. It is evidence under the provisional rules, not a forecast of profit, and nothing is promoted automatically.
+- `FAIL`: at least one check failed; the report lists each check and its value.
+- `INSUFFICIENT`: too little data to judge (fewer than 300 in-sample trades, fewer than 2 calendar weeks, or more than 5% of trades without R). This is not a pass.
+- `ERROR`: the gate could not be evaluated. It is written into the report's `gate_v2` (with the error text) and the report files are still written, but the command then stops with an error instead of the JSON line. Send the output back.
+
+**Errors the command can print instead (one JSON line, exit code 1):**
+- `ledger unavailable: ...`: the database is not reachable. Check `docker compose ps` (`db` healthy, `migrate` `Exited (0)`) and that you did not use `--no-deps`.
+- `holdout refused: spec ... already used the holdout ...; one access per spec`, or `... already has N granted accesses (max 10)`: only with `--holdout`. The refusal is recorded in the ledger and no backtest runs.
+- A message that a validated strategy exists (D-44): the comparison with already VALIDATED strategies is not built, so `validate` stops (fail closed).
+- `data ends before the holdout window ends` or `not enough history before the holdout`: download more or newer data (§2).
 
 - These are research backtests: the strategies are still DRAFT, so they may trade only here, never in dry-run. A good result is not evidence of future profit, and nothing is promoted automatically.
-- Do **not** add `--holdout` yet. The most recent six months are kept back. The holdout guard (D-32) allows one look per strategy spec and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. We will decide together when to use it.
-- Every backtest `validate` runs is recorded as a research trial in the ledger (needs the ledger reachable; section 7 shows the container form).
+- Do **not** add `--holdout` until the gate is signed (workflow step 5; recommendation, because a look cannot be repeated). The most recent six months are kept back. The holdout guard (D-32) allows one look per strategy spec and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. A look spends the holdout for that spec for good, so we decide together when to use it.
+- Every backtest `validate` runs is recorded as a research trial in the ledger (table `research_trials`); only the base in-sample run counts as a selecting trial. Every holdout request, granted or refused, is a row in `holdout_accesses`.
 
 ## 4. Start paper trading (dry-run)
 
@@ -116,26 +138,40 @@ docker compose exec freqtrade python -m trading_system fundamentals refresh --ou
 
 ```powershell
 docker compose exec ops python -m trading_system strategy status
-docker compose exec ops python -m trading_system strategy mark-backtested trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDD.json --reason "report reviewed"
-docker compose exec ops python -m trading_system strategy promote trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDD.json --reason "holdout passed"
+docker compose exec ops python -m trading_system strategy mark-backtested trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDDTHHMMSS.json --reason "report reviewed"
+docker compose exec ops python -m trading_system strategy promote trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDDTHHMMSS.json --reason "holdout passed"
 docker compose exec ops python -m trading_system strategy suspend trend-pullback --reason "why"
 ```
 These run inside the `ops` container, which reads the configuration built into the image. After you edit anything under `config\` other than `config\fundamentals\`, rebuild and restart first: `docker compose build` then `docker compose up -d`.
 `promote` recomputes the evidence gate from the report's raw per-trade R and the trial registry (it does not trust the report's own verdict). It refuses when the gate (`config/intelligence/gate.yaml`) is not signed or not calibrated for the current risk settings, when the report is an old schema-1 report without per-trade R, when the report is for another version, config or code, or when any gate check fails. It prints every reason. `promotion.yaml` and `strategy thresholds-hash` no longer exist (D-31 is replaced by the gate, D-40).
 
-**Evidence gate (owner only).** The gate must be calibrated and then signed by you before any strategy can be promoted (D-40, D-41). Status (verified fact, D-42): the calibration with the provisional values currently fails the power target, so the gate cannot be signed and promotion stays closed.
+**Evidence gate (owner only).** The gate must be calibrated and then signed by you before any strategy can be promoted (D-40, D-41). Status (verified fact, D-42): the calibration with the provisional values currently fails the power target, so the gate cannot be signed and promotion stays closed. The steps below are what you do once D-42 is decided and the gate values are changed to pass. Run them in this order; the stack must be up (§8).
 
+1. **Import earlier runs, once, before the first `validate`** (needs the ledger):
+   ```powershell
+   docker compose exec ops python -m trading_system evidence import-legacy --reports /freqtrade/reports/validation
+   ```
+   It registers every pre-Phase-8 report in that folder as one trial, and `holdout-log.jsonl` in the same folder as granted holdout accesses. It prints `{"trials_added": n, "holdout_accesses_added": m}`; running it again adds nothing. Then run `validate` (§3) for each strategy.
+2. **Calibrate** (does not need the ledger):
+   ```powershell
+   docker compose exec ops python -m trading_system evidence calibrate --out /freqtrade/reports/calibration
+   ```
+   It runs the null and power tests on the `gate.yaml` the container reads (100 runs by default; `--runs` and `--seed` are optional) and writes `calibration-YYYYMMDDTHHMMSSZ.json` and `.md` into `reports\calibration` on the host (also on a failure). It prints which targets failed; the exit code is 0 only on a pass. On a pass it also writes the `calibration_sha256` line into the container's copy of `gate.yaml`. The same value is in the `.json` report under `calibration_sha256`.
+3. **Copy the calibration line to the host and rebuild** (D-45: `config/` is baked into the image, so a line written in the container is lost when the container is recreated). Open `config\intelligence\gate.yaml` on the host, replace `calibration_sha256: null` with `calibration_sha256: <value from the report>`, change nothing else, then run `docker compose build` and `docker compose up -d`.
+4. **Sign** (owner only). Precondition: the `gate.yaml` the container reads already has the `calibration_sha256` line from step 3, for the current thresholds and risk values:
+   ```powershell
+   docker compose exec ops python -m trading_system evidence sign --result /freqtrade/reports/calibration/calibration-YYYYMMDDTHHMMSSZ.json
+   ```
+   It refuses, with every reason, unless that line matches the current thresholds and risk values and the result passed. On success it prints `{"approved_sha256": "<value>"}` and writes it into the container's `gate.yaml`. Signing authorises autonomous promotion under these thresholds.
+5. **Copy the signature to the host and rebuild.** Put `approved_sha256: <the printed value>` into `config\intelligence\gate.yaml` on the host (keep the `calibration_sha256` line), then `docker compose build` and `docker compose up -d`. Editing any value in `gate.yaml` afterwards, however small, voids both the calibration and the signature (the two hash lines are not part of what is hashed).
+6. **Holdout look, then promotion** (below): `validate --holdout` (§3 command with `--holdout` added; one look per spec), then `strategy promote`.
+
+`evidence trials` prints the selecting trials in the registry as JSON; `--family NAME` narrows it:
 ```powershell
-docker compose exec ops python -m trading_system evidence import-legacy --reports /freqtrade/reports/validation
-docker compose exec ops python -m trading_system evidence calibrate --out /freqtrade/reports/calibration
-docker compose exec ops python -m trading_system evidence sign --result /freqtrade/reports/calibration/calibration-YYYYMMDDTHHMMSSZ.json
 docker compose exec ops python -m trading_system evidence trials
 ```
-- `import-legacy` registers reports made before Phase 8 as one trial each, and `holdout-log.jsonl` as holdout accesses. It prints `{"trials_added": n, "holdout_accesses_added": m}`.
-- `calibrate` runs the null and power tests on the current `gate.yaml` (100 runs by default; `--runs` and `--seed` are optional). On a pass it writes `calibration_sha256`; the exit code is 0 only on a pass. It prints which targets failed.
-- `sign` writes `approved_sha256`, only after a passing calibration for exactly the current thresholds and risk values. Signing authorises autonomous promotion under those thresholds. Editing any value in `gate.yaml` afterwards voids both the calibration and the signature.
-- `trials` prints the selecting trials in the registry as JSON; `--family NAME` narrows it.
-- Assumption (not tested here): `config/` is built into the image, so a hash line written inside the container is lost on rebuild. After `calibrate` or `sign`, copy the new hash line (`calibration_sha256` from the calibration report, `approved_sha256` as printed by `sign`) into `config\intelligence\gate.yaml` on the host and rebuild. Recorded as open question D-45.
+- Assumption (not tested here): the hash-line behaviour in step 3 and 5 follows from `config/` being built into the image (open question D-45).
+- The calibration is tied to the risk settings too: `calibration_sha256` is a hash over the gate thresholds plus `max_drawdown` and `risk_per_trade` from `config/risk/provisional.yaml`, so changing either risk value also voids it (the gate only reads those values; it never changes them).
 
 **Evaluation reports (change nothing).**
 
