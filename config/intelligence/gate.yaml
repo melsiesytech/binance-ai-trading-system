@@ -31,6 +31,7 @@ deflation:
   small_family_below: 16           # family with fewer variants: stricter DSR, no PBO
   max_pbo: "0.2"
   cscv_splits: 16
+  cluster_cut: "0.5"               # effective trials: average-linkage cut on sqrt((1 - rho) / 2)
 holdout:
   min_expectancy_r: "0"            # point mean R at stressed costs must be above this
   lower_bound_confidence: "0.80"

@@ -164,3 +164,9 @@ def test_pbo_drops_remainder_rows() -> None:
 def test_pbo_fewer_rows_than_splits_raises() -> None:
     with pytest.raises(ValueError, match="at least 16 rows"):
         pbo_cscv(pd.DataFrame(np.random.default_rng(11).normal(size=(10, 3))), splits=16)
+
+
+def test_effective_trials_cut_is_a_parameter() -> None:
+    daily = pd.DataFrame(np.random.default_rng(3).normal(size=(500, 6)))
+    assert effective_trials(daily) > 1
+    assert effective_trials(daily, cut=0.99) == 1

@@ -175,7 +175,8 @@ def test_small_family_needs_stricter_dsr() -> None:
     dsr = float(_check(ok, "dsr")["measured"])  # type: ignore[arg-type]
     assert 0.95 < dsr < 0.975  # about 0.96
     assert ok.verdict is Verdict.PASS
-    small = _run(_inputs(all_selecting_daily=selecting, family_size=15))
+    small_family = _family().iloc[:, :15]
+    small = _run(_inputs(all_selecting_daily=selecting, family_daily=small_family, family_size=15))
     assert small.verdict is Verdict.FAIL
     assert _failed(small) == {"dsr"}
     assert _check(small, "dsr")["threshold"] == ">= 0.975"
@@ -190,7 +191,7 @@ def test_pbo_above_limit_fails() -> None:
 
 
 def test_pbo_not_applicable_for_small_family() -> None:
-    noise = pd.DataFrame(_noise(16, seed=7), columns=[f"v{i}" for i in range(16)])
+    noise = pd.DataFrame(_noise(15, seed=7), columns=[f"v{i}" for i in range(15)])
     result = _run(_inputs(family_daily=noise, family_size=15))
     check = _check(result, "pbo")
     assert check["passed"] is True
@@ -365,3 +366,75 @@ def test_gate_yaml_rejects_unknown_keys(tmp_path: Path) -> None:
 def test_candidate_must_be_a_selecting_column() -> None:
     with pytest.raises(ValueError, match="candidate"):
         _run(_inputs(candidate="missing"))
+
+
+@pytest.mark.parametrize("bounds", [[0.3, float("nan")], [float("nan"), 0.3], [0.3, float("inf")]])
+def test_non_finite_perturbation_bound_fails(bounds: list[float]) -> None:
+    result = _run(_inputs(perturbation_bounds=bounds))
+    check = _check(result, "perturbations")
+    assert check["passed"] is False
+    assert "perturbations" in _failed(result)
+
+
+@pytest.mark.parametrize("bounds", [[0.3, float("nan")], [float("nan"), 0.3]])
+def test_nan_perturbation_measured_shows_offender(bounds: list[float]) -> None:
+    measured = _check(_run(_inputs(perturbation_bounds=bounds)), "perturbations")["measured"]
+    assert isinstance(measured, float) and np.isnan(measured)
+
+
+@pytest.mark.parametrize("share", [-0.1, 1.5, float("nan"), float("inf")])
+def test_missing_r_share_must_be_a_share(share: float) -> None:
+    with pytest.raises(ValueError, match="missing_r_share"):
+        _run(_inputs(missing_r_share=share))
+
+
+@pytest.mark.parametrize("dd", [-0.01, 1.5, float("nan")])
+def test_drawdowns_must_be_shares(dd: float) -> None:
+    trades = _trades(400)
+    with pytest.raises(ValueError, match="one_slot.max_drawdown"):
+        _run(_inputs(one_slot=OneSlotResult(trades, dd)))
+    with pytest.raises(ValueError, match="baseline.max_drawdown"):
+        _run(_inputs(baseline=OneSlotResult(trades, dd)))
+
+
+@pytest.mark.parametrize(
+    "field", ["in_sample", "in_sample_stressed", "holdout_stressed", "one_slot", "baseline"]
+)
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_r_is_rejected(field: str, bad: float) -> None:
+    trades = _trades(400)
+    broken = [replace(trades[0], r=bad), *trades[1:]]
+    value: object = OneSlotResult(broken, 0.02) if field in {"one_slot", "baseline"} else broken
+    with pytest.raises(ValueError, match=field):
+        _run(_inputs(**{field: value}))
+
+
+def test_family_size_must_match_family_daily() -> None:
+    with pytest.raises(ValueError, match="family_size"):
+        _run(_inputs(family_size=15))
+
+
+def _wide_noise_inputs() -> GateInputs:
+    data = np.column_stack([_daily(0.1), _noise(30)])
+    daily = pd.DataFrame(data, columns=["cand"] + [f"v{i}" for i in range(30)])
+    return _inputs(all_selecting_daily=daily)
+
+
+def test_cluster_cut_is_hashed_and_used() -> None:
+    loose = CFG.model_copy(
+        update={"deflation": CFG.deflation.model_copy(update={"cluster_cut": Decimal("0.99")})}
+    )
+    assert loose.thresholds_sha256() != CFG.thresholds_sha256()
+    assert CFG.deflation.cluster_cut == Decimal("0.5")
+    inputs = _wide_noise_inputs()
+    strict_dsr = _check(_run(inputs), "dsr")["measured"]
+    loose_dsr = _check(_run(inputs, cfg=loose), "dsr")["measured"]
+    assert isinstance(strict_dsr, float) and isinstance(loose_dsr, float)
+    assert loose_dsr > strict_dsr  # one effective trial instead of many
+
+
+def test_baseline_without_trades_passes_expectancy_half() -> None:
+    result = _run(_inputs(baseline=OneSlotResult([], 0.02)))
+    check = _check(result, "one_slot_vs_baseline")
+    assert check["passed"] is True
+    assert check["measured"]["baseline_expectancy_r"] is None  # type: ignore[index]

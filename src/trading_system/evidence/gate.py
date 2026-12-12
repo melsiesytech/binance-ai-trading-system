@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -60,6 +61,7 @@ class DeflationGate(_Strict):
     small_family_below: int = Field(ge=2)
     max_pbo: Decimal = Field(ge=0, le=1)
     cscv_splits: int = Field(ge=2, multiple_of=2)
+    cluster_cut: Decimal = Field(gt=0, le=1)
 
 
 class HoldoutGate(_Strict):
@@ -173,7 +175,7 @@ def _sharpe(column: np.ndarray) -> float:
     return 0.0 if std == 0.0 else float(np.mean(column)) / std
 
 
-def _dsr(inputs: GateInputs) -> float | None:
+def _dsr(inputs: GateInputs, cut: float) -> float | None:
     """Deflated Sharpe probability of the candidate's daily R, or None when undefined."""
     daily = inputs.all_selecting_daily
     column = daily[inputs.candidate].to_numpy(dtype=float)
@@ -187,7 +189,7 @@ def _dsr(inputs: GateInputs) -> float | None:
             len(column),
             float(stats.skew(column)),
             float(stats.kurtosis(column, fisher=False)),
-            effective_trials(daily),
+            effective_trials(daily, cut=cut),
             variance,
         )
     except ValueError:
@@ -225,9 +227,41 @@ def _above(value: float | None, limit: Decimal) -> bool:
     return value is not None and value > float(limit)
 
 
-def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decimal) -> GateVerdict:
+def _validate(inputs: GateInputs) -> None:
     if inputs.candidate not in inputs.all_selecting_daily.columns:
         raise ValueError(f"candidate {inputs.candidate!r} is not a column of all_selecting_daily")
+    if not _is_share(inputs.missing_r_share):
+        raise ValueError(f"missing_r_share must be finite in [0, 1], got {inputs.missing_r_share}")
+    if inputs.family_size != inputs.family_daily.shape[1]:
+        raise ValueError(
+            f"family_size {inputs.family_size} != family_daily columns "
+            f"{inputs.family_daily.shape[1]}"
+        )
+    for label, result in (("one_slot", inputs.one_slot), ("baseline", inputs.baseline)):
+        if result is None:
+            continue
+        if not _is_share(result.max_drawdown):
+            raise ValueError(
+                f"{label}.max_drawdown must be finite in [0, 1], got {result.max_drawdown}"
+            )
+        _require_finite(f"{label}.trades", result.trades)
+    _require_finite("in_sample", inputs.in_sample)
+    _require_finite("in_sample_stressed", inputs.in_sample_stressed)
+    if inputs.holdout_stressed is not None:
+        _require_finite("holdout_stressed", inputs.holdout_stressed)
+
+
+def _is_share(value: float) -> bool:
+    return math.isfinite(value) and 0.0 <= value <= 1.0
+
+
+def _require_finite(label: str, trades: Sequence[TradeR]) -> None:
+    if any(not math.isfinite(t.r) for t in trades):
+        raise ValueError(f"{label} contains a non-finite R")
+
+
+def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decimal) -> GateVerdict:
+    _validate(inputs)
     c = _Checks(cfg)
     s, ins, dfl, ho, rob, one = (
         cfg.sample,
@@ -272,7 +306,7 @@ def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decima
     # Multiple testing: deflated Sharpe over effective trials; PBO for large families.
     small = inputs.family_size < dfl.small_family_below
     dsr_min = dfl.min_dsr_probability_small_family if small else dfl.min_dsr_probability
-    dsr = _dsr(inputs)
+    dsr = _dsr(inputs, float(dfl.cluster_cut))
     c.add("dsr", f">= {dsr_min}", dsr, dsr is not None and dsr >= float(dsr_min))
     if small:
         c.add(
@@ -313,12 +347,16 @@ def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decima
         share,
         share is not None and Decimal(str(share)) >= rob.min_positive_window_share,
     )
-    worst = min(inputs.perturbation_bounds) if inputs.perturbation_bounds else None
+    bounds = inputs.perturbation_bounds
+    limit = float(rob.min_perturbed_lower_bound_r)
+    # A non-finite bound is the offender shown (min() is order-dependent with NaN) and fails.
+    bad = next((b for b in bounds if not math.isfinite(b)), None)
+    worst = bad if bad is not None else (min(bounds) if bounds else None)
     c.add(
         "perturbations",
         f"every +/-{rob.perturbation} bound >= {rob.min_perturbed_lower_bound_r} R",
         worst,
-        worst is None or worst >= float(rob.min_perturbed_lower_bound_r),
+        all(math.isfinite(b) and b >= limit for b in bounds),
     )
     net = sum(t.r for t in inputs.in_sample)
     trade_share = max(t.r for t in inputs.in_sample) / net if net > 0 else None
@@ -360,6 +398,7 @@ def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decima
         c.add("one_slot_vs_baseline", "no lower expectancy, no higher drawdown", VS_CASH, True)
     else:
         mine, theirs = _mean(slot.trades), _mean(base.trades)
+        # A baseline with no trades has no expectancy (None): the expectancy half is "vs cash".
         expectancy_ok = mine is not None and (theirs is None or mine >= theirs)
         c.add(
             "one_slot_vs_baseline",

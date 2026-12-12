@@ -62,10 +62,10 @@ def _correlation(daily: pd.DataFrame) -> np.ndarray:
     return rho
 
 
-def effective_trials(daily: pd.DataFrame) -> int:
+def effective_trials(daily: pd.DataFrame, cut: float = CLUSTER_CUT) -> int:
     """Number of clusters of variants' daily R series (columns = variants).
 
-    Distance sqrt((1 - rho) / 2), average linkage, cut at 0.5.
+    Distance sqrt((1 - rho) / 2), average linkage, cut at ``cut`` (default 0.5).
     """
     if daily.shape[1] == 0:
         raise ValueError("need at least one variant column")
@@ -78,7 +78,7 @@ def effective_trials(daily: pd.DataFrame) -> int:
     dist = (dist + dist.T) / 2.0
     np.fill_diagonal(dist, 0.0)
     tree = linkage(squareform(dist, checks=False), "average")
-    labels = fcluster(tree, t=CLUSTER_CUT, criterion="distance")
+    labels = fcluster(tree, t=cut, criterion="distance")
     return len(set(labels.tolist()))
 
 
