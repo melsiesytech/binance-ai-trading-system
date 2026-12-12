@@ -85,11 +85,9 @@ def _granted(ledger: Ledger) -> list[HoldoutAccess]:
     return ledger.recorded_since(HoldoutAccess, _EPOCH, granted=True)
 
 
-def request_access(
-    ledger: Ledger, spec: str, window: HoldoutWindow, now: datetime, max_per_window: int
-) -> HoldoutAccess:
-    """Grant or refuse one look at ``window`` for ``spec``. Both outcomes are recorded;
-    a refusal raises ``HoldoutRefused`` after it is recorded."""
+def refusal_reason(ledger: Ledger, spec: str, window: HoldoutWindow, max_per_window: int) -> str:
+    """Why ``request_access`` would refuse ``spec`` now, or "" if it would grant. Reads
+    only; records nothing (a caller may check before expensive work, then request)."""
     granted = _granted(ledger)
     reason = ""
     previous = next((a for a in granted if a.spec_hash == spec), None)
@@ -109,6 +107,15 @@ def request_access(
                 f"refused: window {window.start.date()}..{window.end.date()} already has "
                 f"{used} granted accesses (max {max_per_window})"
             )
+    return reason
+
+
+def request_access(
+    ledger: Ledger, spec: str, window: HoldoutWindow, now: datetime, max_per_window: int
+) -> HoldoutAccess:
+    """Grant or refuse one look at ``window`` for ``spec``. Both outcomes are recorded;
+    a refusal raises ``HoldoutRefused`` after it is recorded."""
+    reason = refusal_reason(ledger, spec, window, max_per_window)
     access = HoldoutAccess(
         recorded_at=now,
         spec_hash=spec,

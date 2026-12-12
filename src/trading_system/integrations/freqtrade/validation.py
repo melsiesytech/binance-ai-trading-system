@@ -3,8 +3,9 @@
 
 For one strategy: an in-sample run (everything before the holdout), its trades split into
 rolling 3-month windows, a stress run (fee and slippage multipliers from gate.yaml),
-single and pairwise parameter perturbations (gate.yaml size), and — only with ``--holdout``
-— the guarded holdout window (``evidence.holdout``: one access per spec hash, a capped
+single and pairwise parameter perturbations (gate.yaml size, at the stress fee and
+slippage), and — only with ``--holdout``, after every in-sample backtest succeeded — the
+guarded holdout window (``evidence.holdout``: one access per spec hash, a capped
 number per window, every request recorded in the ledger). Every backtest is registered as a
 research trial. The report (schema 2) carries the raw per-trade R the Phase 8 evidence gate
 is computed from, and that gate's verdict (``gate_v2``); ``strategy promote`` recomputes it
@@ -38,14 +39,20 @@ import yaml
 from trading_system.domain.enums import RegimeLabel
 from trading_system.domain.research import ResearchTrial
 from trading_system.evidence.gate import evaluate_gate
-from trading_system.evidence.holdout import anchor_end, current_window, request_access
+from trading_system.evidence.holdout import (
+    anchor_end,
+    current_window,
+    refusal_reason,
+    request_access,
+)
 from trading_system.evidence.inputs import (
+    PHASE_11,
     SCHEMA,
     candidate_daily_r,
     daily_csv,
     gate_inputs_from,
+    has_validated,
     perturbations,
-    require_no_validated,
     window_bounds,
 )
 from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
@@ -70,6 +77,15 @@ DISCLAIMER = (
     "owner decision."
 )
 PROVISIONAL = "provisional, owner to approve"
+# gate_v2 checks that need the holdout; every other check is an in-sample check
+HOLDOUT_CHECKS = frozenset(
+    {"holdout_trades", "holdout_present", "holdout_expectancy", "holdout_lower_bound"}
+)
+BASELINE_CHECK = "one_slot_vs_baseline"
+SYSTEM_COMPARISON_PENDING = (
+    f"{PHASE_11}: a strategy is VALIDATED and the comparison with the validated set is not "
+    "built until Phase 11, so this verdict cannot be PASS"
+)
 REQUIRED_METRICS = (
     "trades",
     "net_return",
@@ -371,6 +387,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"## Evidence gate (Phase 8): {gate_v2['verdict']}",
             "",
             *([f"Evaluation failed: {gate_v2['error']}", ""] if gate_v2.get("error") else []),
+            *([f"Reason: {gate_v2['reason']}", ""] if gate_v2.get("reason") else []),
             "Recomputed from the raw trades by `strategy promote`; thresholds in "
             "config/intelligence/gate.yaml (provisional until signed).",
             "",
@@ -380,6 +397,16 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"| {c['check']} | {c['threshold']} | {_fmt(c['measured'])} | {c['passed']} |"
                 for c in gate_v2["checks"]
             ],
+            "",
+        ]
+    summary = report.get("in_sample_checks")
+    if summary is not None:
+        lines += [
+            f"### In-sample checks (every check except the holdout ones): "
+            f"{'all passed' if summary['all_passed'] else 'not all passed'}",
+            "",
+            f"- Passed: {', '.join(summary['passed']) or 'none'}",
+            f"- Failed: {', '.join(summary['failed']) or 'none'}",
             "",
         ]
     lines += [
@@ -446,7 +473,10 @@ def render_markdown(report: dict[str, Any]) -> str:
     ]
     lines += [
         "",
-        "## Parameter sensitivity (±20%)",
+        "## Parameter sensitivity (±20%, single parameters, stressed costs)",
+        "",
+        f"Each run at fee ×{fee_x:g} and slippage ×{slip_x:g} (the perturbation runs of the "
+        "evidence gate; pairwise runs are in the JSON report).",
         "",
         "| Parameter | Value | Trades | Net return | Profit factor |",
         "|---|---|---|---|---|",
@@ -669,6 +699,30 @@ def _provisional_max_drawdown() -> Decimal:
     return load_risk_config(_config_dir() / "risk" / "provisional.yaml").max_drawdown
 
 
+def in_sample_summary(checks: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Which gate_v2 checks that do not need the holdout passed: a strategy validated
+    without ``--holdout`` that passes all of them is distinguishable from a bad one. With no
+    checks (evaluation failed) nothing passed."""
+    rows = [c for c in checks if c["check"] not in HOLDOUT_CHECKS]
+    return {
+        "all_passed": bool(rows) and all(c["passed"] for c in rows),
+        "passed": [c["check"] for c in rows if c["passed"]],
+        "failed": [c["check"] for c in rows if not c["passed"]],
+    }
+
+
+def _system_comparison_pending(gate_v2: dict[str, Any]) -> dict[str, Any]:
+    """gate_v2 while VALIDATED strategies exist (no ``--holdout``): the baseline check
+    fails as not built, and the verdict is INSUFFICIENT (evidence missing, never PASS)."""
+    checks = [
+        {**c, "measured": SYSTEM_COMPARISON_PENDING, "passed": False}
+        if c["check"] == BASELINE_CHECK
+        else c
+        for c in gate_v2["checks"]
+    ]
+    return {"verdict": "INSUFFICIENT", "reason": SYSTEM_COMPARISON_PENDING, "checks": checks}
+
+
 def run_validation(
     base_config: dict[str, Any],
     strategy_key: str,
@@ -685,12 +739,20 @@ def run_validation(
     risk_max_drawdown: Decimal | None = None,
 ) -> dict[str, Any]:
     """In-sample is data start .. holdout window start; the holdout is the current window
-    of the guard. With ``holdout``, access is requested before any backtest runs, so a
-    refusal (``HoldoutRefused``, recorded in ``ledger``) runs nothing.
+    of the guard. With ``holdout``: a spec or window the guard would refuse is refused (and
+    recorded) before any backtest runs; otherwise the in-sample backtests (base, stressed,
+    perturbations) run first, and only after they all succeed is access requested and
+    recorded, and then the two holdout backtests run. A crash before that spends no look.
 
-    Every backtest (base, stressed, each perturbation, holdout) is registered as a research
-    trial; only the base in-sample run is selecting. The report (schema 2) carries the raw
-    per-trade R the evidence gate is computed from, and that gate's verdict (``gate_v2``).
+    While a strategy is VALIDATED (the system comparison is Phase 11), ``holdout`` raises
+    ``NotImplementedError`` before anything runs; without it the run goes on and ``gate_v2``
+    is INSUFFICIENT with a reason saying so.
+
+    The perturbations run at the stress fee with stressed slippage (spec 6.4 item 5: the
+    item-2 stress level). Every backtest (base, stressed, each perturbation, holdout) is
+    registered as a research trial; only the base in-sample run is selecting. The report
+    (schema 2) carries the raw per-trade R the evidence gate is computed from, that gate's
+    verdict (``gate_v2``) and ``in_sample_checks`` (which non-holdout checks passed).
     ``risk_max_drawdown`` defaults to config/risk/provisional.yaml. The rolling windows are
     gate.yaml ``robustness.window_months`` long, the same windows promotion recomputes. The
     JSON and markdown reports are named per run (``<key>-<version>-YYYYmmddTHHMMSS``) and
@@ -718,9 +780,12 @@ def run_validation(
     split = window.start
     if split <= start:
         raise ValueError("not enough history before the holdout")
-    require_no_validated(ledger)  # before the holdout is spent or anything runs
-    if holdout:
-        request_access(ledger, spec, window, at, gate.holdout.max_accesses_per_window)
+    pending = has_validated(ledger)  # the system comparison is Phase 11
+    if pending and holdout:
+        raise NotImplementedError(PHASE_11)  # before the holdout is spent or anything runs
+    max_per_window = gate.holdout.max_accesses_per_window
+    if holdout and refusal_reason(ledger, spec, window, max_per_window):
+        request_access(ledger, spec, window, at, max_per_window)  # records it, raises
 
     fee_stress = float(gate.in_sample.stress_fee_multiplier)
     slip_stress = float(gate.in_sample.stress_slippage_multiplier)
@@ -736,13 +801,18 @@ def run_validation(
     specs = [
         BacktestSpec(insample),
         BacktestSpec(insample, fee=stress_fee),
-        *(BacktestSpec(insample, params=p) for p in perturbed),
+        # spec 6.4 item 5: perturbation bounds at the item-2 stress level (fee and slippage)
+        *(BacktestSpec(insample, params=p, fee=stress_fee) for p in perturbed),
     ]
+    runs = run_backtests(base_config, strategy_key, specs, jobs)  # in-sample pool first
+    hold_runs: list[RunOutput] = []
     if holdout:
-        specs += [BacktestSpec(holdout_range), BacktestSpec(holdout_range, fee=stress_fee)]
-    runs = run_backtests(base_config, strategy_key, specs, jobs)  # one pool for all
+        # only after every in-sample backtest succeeded: a crash above spends no look
+        request_access(ledger, spec, window, at, max_per_window)
+        hold_specs = [BacktestSpec(holdout_range), BacktestSpec(holdout_range, fee=stress_fee)]
+        hold_runs = run_backtests(base_config, strategy_key, hold_specs, jobs)
     base_run, stress_run = runs[0], runs[1]
-    perturbation_runs = runs[2 : 2 + len(perturbed)]
+    perturbation_runs = runs[2:]
     base_trades = apply_slippage(base_run.trades, BASE_SLIPPAGE)
     stressed_trades = apply_slippage(stress_run.trades, stress_slip)
     base = metrics_for(base_run, start, split, BASE_SLIPPAGE)
@@ -754,7 +824,7 @@ def run_validation(
     sensitivity = []
     perturbed_trades: list[list[TradeResult]] = []
     for params, run in zip(perturbed, perturbation_runs, strict=True):
-        trades = apply_slippage(run.trades, stress_slip)  # base fee, stressed slippage
+        trades = apply_slippage(run.trades, stress_slip)  # stress fee, stressed slippage
         perturbed_trades.append(trades)
         try:
             bound: float | None = expectancy_lower_bound(
@@ -765,7 +835,7 @@ def run_validation(
         perturbation_rows.append({"params": params, "bound": bound})
         if len(params) == 1:
             ((name, value),) = params.items()
-            m = metrics_for(run, start, split, BASE_SLIPPAGE)
+            m = metrics_for(run, start, split, stress_slip)  # stressed costs, as run
             sensitivity.append(
                 {
                     "parameter": name,
@@ -819,7 +889,7 @@ def run_validation(
     hold_stressed: list[TradeResult] = []
     if holdout:
         lo, hi = window.start, window.end
-        hold_run, hold_stress = runs[2 + len(perturbed) :]
+        hold_run, hold_stress = hold_runs
         hold_trades = apply_slippage(hold_run.trades, BASE_SLIPPAGE)
         hold_stressed = apply_slippage(hold_stress.trades, stress_slip)
         report["holdout"] = {
@@ -882,9 +952,12 @@ def run_validation(
 
     # the trials above name this report: it is written whatever the gate evaluation does
     try:
-        inputs = gate_inputs_from(report, ledger, gate, risk_dd, params=item.params)
+        inputs = gate_inputs_from(
+            report, ledger, gate, risk_dd, params=item.params, system_comparison_pending=pending
+        )
         verdict = evaluate_gate(inputs, gate, risk_dd)
-        report["gate_v2"] = _finite({"verdict": verdict.verdict.value, "checks": verdict.checks})
+        gate_v2 = _finite({"verdict": verdict.verdict.value, "checks": verdict.checks})
+        report["gate_v2"] = _system_comparison_pending(gate_v2) if pending else gate_v2
     except Exception as exc:
         report["gate_v2"] = {
             "verdict": "ERROR",
@@ -893,6 +966,7 @@ def run_validation(
         }
         raise
     finally:
+        report["in_sample_checks"] = in_sample_summary(report.get("gate_v2", {}).get("checks", []))
         json_path.write_text(json.dumps(report, indent=2, default=str))
         md_path.write_text(render_markdown(report))
     report["paths"] = [str(json_path), str(md_path)]
@@ -998,6 +1072,8 @@ def main(args: Any) -> int:
                 "holdout": (report["holdout"] or {}).get("label"),
                 "gate_passed": all(g["passed"] for g in report["gate"]),
                 "verdict": report["gate_v2"]["verdict"],
+                "in_sample_checks_passed": report["in_sample_checks"]["all_passed"],
+                "in_sample_failed": report["in_sample_checks"]["failed"],
             }
         )
     )

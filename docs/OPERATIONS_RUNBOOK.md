@@ -74,22 +74,32 @@ foreach ($s in "trend-pullback", "range-reversion", "vol-breakout") {
 ```
 `--jobs 4` runs four of a strategy's backtests at once, one CPU core each; the results are the same for any value. Use about one less than the cores Docker can use (`docker run --rm alpine nproc`), and lower it if Docker runs out of memory (each backtest needs roughly 1 GB).
 
-**Success looks like:** for each strategy, one JSON line such as `{"paths": ["/freqtrade/reports/validation/trend-pullback-1.0.0-20261212T101500.json", "...md"], "holdout": null, "gate_passed": false, "verdict": "FAIL"}`. In `reports\validation` you also get `<strategy>-<version>-<spec8>-<time>-daily-r.csv` (the daily R series the gate reads back) and `evidence.json`. **Send all files in that folder back.** Each strategy runs the base and the stressed backtest plus every perturbation (2 per parameter, and 4 per pair of parameters); with `--jobs` several run side by side.
+**How long it takes (verified fact for the counts; the times are an assumption).** One validation runs 1 base + 1 stressed backtest + 2 per parameter + 4 per pair of parameters (+ 2 holdout backtests with `--holdout`):
+
+| Strategy | Parameters | Backtests without `--holdout` | With `--holdout` |
+|---|---|---|---|
+| trend-pullback | 4 | 34 | 36 |
+| range-reversion | 5 | 52 | 54 |
+| vol-breakout | 6 | 74 | 76 |
+
+One backtest took 30 to 50 seconds on 240 days of 8 pairs in a sandbox benchmark; on years of data it can take several minutes, so one validation can take **hours**, and the loop above runs all three. Recommendation: set `--jobs` as high as cores and memory allow (each worker needs roughly 1 GB, so `--jobs 4` needs about 4 GB free for Docker on top of the database), keep the PC awake and plugged in, and run it when you do not need the machine. If Docker runs out of memory the command stops with an error and no holdout look is spent (the holdout backtests start only after all in-sample ones succeed); lower `--jobs` and run it again.
+
+**Success looks like:** for each strategy, one JSON line such as `{"paths": ["/freqtrade/reports/validation/trend-pullback-1.0.0-20261212T101500.json", "...md"], "holdout": null, "gate_passed": false, "verdict": "INSUFFICIENT", "in_sample_checks_passed": false, "in_sample_failed": ["in_sample_trades", "dsr"]}`. Without `--holdout` the verdict cannot be PASS (the holdout checks have no data); `in_sample_checks_passed` says whether every other check passed, and `in_sample_failed` lists those that did not. In `reports\validation` you also get `<strategy>-<version>-<spec8>-<time>-daily-r.csv` (the daily R series the gate reads back) and `evidence.json`. **Send all files in that folder back.** Each strategy runs the base and the stressed backtest plus every perturbation (2 per parameter, and 4 per pair of parameters); with `--jobs` several run side by side.
 
 **What `verdict` means (gate v2; `gate_passed` is only the old point-estimate check and no longer decides anything):**
 - `PASS`: every gate check passed. It is evidence under the provisional rules, not a forecast of profit, and nothing is promoted automatically.
 - `FAIL`: at least one check failed; the report lists each check and its value.
-- `INSUFFICIENT`: too little data to judge (fewer than 300 in-sample trades, fewer than 2 calendar weeks, or more than 5% of trades without R). This is not a pass.
+- `INSUFFICIENT`: too little data to judge (fewer than 300 in-sample trades, fewer than 2 calendar weeks, or more than 5% of trades without R), or a strategy is already VALIDATED and the comparison with it is not built until Phase 11 (the report's `gate_v2.reason` says so; D-44). This is not a pass.
 - `ERROR`: the gate could not be evaluated. It is written into the report's `gate_v2` (with the error text) and the report files are still written, but the command then stops with an error instead of the JSON line. Send the output back.
 
 **Errors the command can print instead (one JSON line, exit code 1):**
 - `ledger unavailable: ...`: the database is not reachable. Check `docker compose ps` (`db` healthy, `migrate` `Exited (0)`) and that you did not use `--no-deps`.
 - `holdout refused: spec ... already used the holdout ...; one access per spec`, or `... already has N granted accesses (max 10)`: only with `--holdout`. The refusal is recorded in the ledger and no backtest runs.
-- A message that a validated strategy exists (D-44): the comparison with already VALIDATED strategies is not built, so `validate` stops (fail closed).
+- `system comparison with validated strategies: Phase 11`: only with `--holdout`, while a strategy is VALIDATED (D-44). Nothing runs and no holdout look is spent (fail closed). Without `--holdout` the command runs and reports `INSUFFICIENT` instead.
 - `data ends before the holdout window ends` or `not enough history before the holdout`: download more or newer data (§2).
 
 - These are research backtests: the strategies are still DRAFT, so they may trade only here, never in dry-run. A good result is not evidence of future profit, and nothing is promoted automatically.
-- Do **not** add `--holdout` until the gate is signed (workflow step 5; recommendation, because a look cannot be repeated). The most recent six months are kept back. The holdout guard (D-32) allows one look per strategy spec and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. A look spends the holdout for that spec for good, so we decide together when to use it.
+- Do **not** add `--holdout` until the gate is signed (workflow step 5; recommendation, because a look cannot be repeated). The most recent six months are kept back. The holdout guard (D-32) allows one look per strategy spec and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. A granted look is requested only after the in-sample backtests have all finished, so a crash before then spends nothing. A look spends the holdout for that spec for good, so we decide together when to use it.
 - Every backtest `validate` runs is recorded as a research trial in the ledger (table `research_trials`); only the base in-sample run counts as a selecting trial. Every holdout request, granted or refused, is a row in `holdout_accesses`.
 
 ## 4. Start paper trading (dry-run)

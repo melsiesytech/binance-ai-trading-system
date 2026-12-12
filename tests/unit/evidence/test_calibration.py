@@ -225,6 +225,22 @@ def test_calibration_key_binds_thresholds_and_both_risk_values() -> None:
     assert not calibrated.calibrated_for(RISK_DD, Decimal("0.005"))
 
 
+def test_gate_code_version_voids_calibration_and_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trading_system.evidence import gate as gate_module
+
+    key = calibration_key(CFG, RISK_DD, RISK_RPT)
+    thresholds = CFG.thresholds_sha256()
+    signed = CFG.model_copy(update={"calibration_sha256": key, "approved_sha256": thresholds})
+    assert signed.calibrated_for(RISK_DD, RISK_RPT) and signed.owner_approved
+    monkeypatch.setattr(gate_module, "GATE_CODE_VERSION", gate_module.GATE_CODE_VERSION + ".1")
+    assert calibration_key(CFG, RISK_DD, RISK_RPT) != key
+    assert CFG.thresholds_sha256() != thresholds
+    assert not signed.calibrated_for(RISK_DD, RISK_RPT)
+    assert not signed.owner_approved
+
+
 def test_calibrate_uses_risk_per_trade_and_cfg_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[dict[str, Any]] = []
     for name in ("synthetic_inputs", "best_of_null_inputs", "clustered_null_inputs"):

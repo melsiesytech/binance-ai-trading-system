@@ -186,12 +186,17 @@ def _frame(series: dict[str, pd.Series]) -> pd.DataFrame:
     return pd.concat(series, axis=1, sort=True).fillna(0.0)
 
 
-def require_no_validated(ledger: Ledger) -> None:
-    """The baseline comparison with the current VALIDATED set is not built yet: refuse."""
+def has_validated(ledger: Ledger) -> bool:
+    """Whether the newest row of any strategy is VALIDATED."""
     latest: dict[str, StrategyDefinition] = {}
     for row in ledger.recorded_since(StrategyDefinition, _EPOCH):  # newest first
         latest.setdefault(row.strategy_key, row)
-    if any(row.status is StrategyStatus.VALIDATED for row in latest.values()):
+    return any(row.status is StrategyStatus.VALIDATED for row in latest.values())
+
+
+def require_no_validated(ledger: Ledger) -> None:
+    """The baseline comparison with the current VALIDATED set is not built yet: refuse."""
+    if has_validated(ledger):
         raise NotImplementedError(PHASE_11)
 
 
@@ -202,14 +207,21 @@ def gate_inputs_from(
     risk_max_drawdown: Decimal,
     *,
     params: Mapping[str, float],
+    system_comparison_pending: bool = False,
 ) -> GateInputs:
     """GateInputs from the report's raw data and the ledger's selecting trials. ``params``
-    are the strategy's parameter values: the report's perturbations must be exactly theirs."""
+    are the strategy's parameter values: the report's perturbations must be exactly theirs.
+
+    While any strategy is VALIDATED this raises ``NotImplementedError`` (the system
+    comparison is Phase 11). Only ``validate`` passes ``system_comparison_pending=True``, to
+    report the other checks anyway; the inputs then have no baseline and the caller must
+    not report PASS. Promotion never passes it."""
     if report.get("schema") != SCHEMA:
         raise ValueError(LEGACY_REPORT)
     if not Decimal(0) < risk_max_drawdown <= Decimal(1):
         raise ValueError(f"risk max_drawdown must be in (0, 1], got {risk_max_drawdown}")
-    require_no_validated(ledger)
+    if not system_comparison_pending:
+        require_no_validated(ledger)
     candidate = report_spec_hash(report)
     key = str(report["strategy"])
     raw = report["trades_r"]

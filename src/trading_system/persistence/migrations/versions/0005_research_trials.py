@@ -1,7 +1,7 @@
 """research_trials, holdout_accesses: trial registry and holdout access log (Phase 8)
 
-Revision ID: 0004
-Revises: 0003
+Revision ID: 0005
+Revises: 0004
 Create Date: 2026-12-12
 """
 

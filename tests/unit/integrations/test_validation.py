@@ -339,7 +339,8 @@ def test_report_schema_2_contains_raw_trades(
     assert raw["holdout_stressed"][0]["r"] == raw["stressed"][0]["r"]
     # the stress runs use the gate's fee multiplier
     stress_fee = v.BASE_FEE * float(gate_cfg.in_sample.stress_fee_multiplier)
-    assert sum(1 for _, _, fee in calls if fee == pytest.approx(stress_fee)) == 2
+    # stressed in-sample, every perturbation (32) and the stressed holdout
+    assert sum(1 for _, _, fee in calls if fee == pytest.approx(stress_fee)) == 2 + 32
     # the candidate's base daily R over in-sample, next to the report, with its hash
     daily = Path(report["daily_r_path"])
     assert daily.parent == tmp_path / "out" and daily.is_file()
@@ -397,9 +398,12 @@ def test_pairwise_perturbations_present(
         assert combos == {
             (round(x, 9), round(y, 9)) for x in (1 - size, 1 + size) for y in (1 - size, 1 + size)
         }
-    # each perturbation runs at base fee; its bound is at stressed slippage, gate bootstrap
+    # each perturbation runs at the stress fee (spec 6.4 item 5: the item-2 stress level);
+    # its bound is at stressed slippage, gate bootstrap
+    stress_fee = v.BASE_FEE * float(gate_cfg.in_sample.stress_fee_multiplier)
     perturbed_calls = [c for c in calls if c[1]]
-    assert len(perturbed_calls) == 32 and all(fee == v.BASE_FEE for _, _, fee in perturbed_calls)
+    assert len(perturbed_calls) == 32
+    assert all(fee == pytest.approx(stress_fee) for _, _, fee in perturbed_calls)
     stressed = [
         TradeR(t["pair"], datetime.fromisoformat(t["closed"]), t["r"])
         for t in report["trades_r"]["stressed"]
@@ -411,8 +415,36 @@ def test_pairwise_perturbations_present(
         seed=gate_cfg.bootstrap.seed,
     )
     assert all(p["bound"] == pytest.approx(expected_bound) for p in perturbations)
-    # old sensitivity table: the single perturbations
+    # old sensitivity table: the single perturbations, at stressed costs (the fake runs
+    # return the same trades for every spec, so each row equals the stressed run)
     assert len(report["sensitivity"]) == 8
+    assert all(
+        s["net_return"] == pytest.approx(report["stressed"]["net_return"])
+        and s["trades"] == report["stressed"]["trades"]
+        for s in report["sensitivity"]
+    )
+    assert "stressed costs" in Path(report["paths"][1]).read_text()
+
+
+def test_perturbation_specs_use_the_stress_fee(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+    seen: list[list[v.BacktestSpec]] = []
+    real = v.run_backtests
+
+    def spy(
+        base: dict[str, Any], key: str, specs: list[v.BacktestSpec], jobs: int = 1
+    ) -> list[v.RunOutput]:
+        seen.append(list(specs))
+        return real(base, key, specs, jobs)
+
+    monkeypatch.setattr(v, "run_backtests", spy)
+    _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
+    stress_fee = v.BASE_FEE * float(gate_cfg.in_sample.stress_fee_multiplier)
+    perturbed = [s for batch in seen for s in batch if s.params]
+    assert len(perturbed) == 32
+    assert all(s.fee == pytest.approx(stress_fee) for s in perturbed)
 
 
 def test_insufficient_perturbation_bound_is_null_and_fails_closed(
@@ -513,12 +545,9 @@ def test_reruns_on_the_same_day_keep_every_daily_r_file(
         assert hashlib.sha256(Path(t.daily_r_path).read_bytes()).hexdigest() == t.daily_r_sha256
 
 
-def test_validate_refuses_while_a_strategy_is_validated(
-    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def _record_validated(ledger: Ledger) -> None:
     from trading_system.domain.enums import StrategyStatus
 
-    cfg, calls = _fake_backtests(monkeypatch, tmp_path)
     item = load_registry(ROOT / "config" / "strategies")["range-reversion"]
     cv = ledger.record(item.config_version.model_copy(update={"recorded_at": NOW}))
     ledger.record(
@@ -530,10 +559,133 @@ def test_validate_refuses_while_a_strategy_is_validated(
             }
         )
     )
+
+
+def _accesses(ledger: Ledger) -> list[HoldoutAccess]:
+    return ledger.recorded_since(HoldoutAccess, datetime(1970, 1, 1, tzinfo=UTC))
+
+
+def test_validate_holdout_refuses_while_a_strategy_is_validated(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, calls = _fake_backtests(monkeypatch, tmp_path)
+    _record_validated(ledger)
     with pytest.raises(NotImplementedError, match="Phase 11"):
         _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
-    assert calls == [] and _trials(ledger) == []
-    assert ledger.recorded_since(HoldoutAccess, datetime(1970, 1, 1, tzinfo=UTC)) == []
+    # refused before anything ran and before the holdout look was requested
+    assert calls == [] and _trials(ledger) == [] and _accesses(ledger) == []
+
+
+def test_validate_without_holdout_runs_while_a_strategy_is_validated(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, calls = _fake_backtests(monkeypatch, tmp_path)
+    _record_validated(ledger)
+    report = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
+    assert len(calls) == 1 + 1 + 32 and _accesses(ledger) == []
+    gate_v2 = report["gate_v2"]
+    assert gate_v2["verdict"] == "INSUFFICIENT"
+    assert "Phase 11" in gate_v2["reason"]
+    baseline = next(c for c in gate_v2["checks"] if c["check"] == "one_slot_vs_baseline")
+    assert baseline["passed"] is False and "Phase 11" in baseline["measured"]
+    on_disk = json.loads(Path(report["paths"][0]).read_text())
+    assert on_disk["gate_v2"] == gate_v2
+    assert "Phase 11" in Path(report["paths"][1]).read_text()
+
+
+def test_a_failed_in_sample_pool_spends_no_holdout_look(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+    real = v.run_backtest
+
+    def crash_on_stress(*args: Any, **kwargs: Any) -> v.RunOutput:
+        if kwargs.get("fee", v.BASE_FEE) != v.BASE_FEE:
+            raise RuntimeError("backtest crashed")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(v, "run_backtest", crash_on_stress)
+    with pytest.raises(RuntimeError, match="crashed"):
+        _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
+    assert _accesses(ledger) == []
+
+
+def test_holdout_access_is_requested_after_the_in_sample_pool(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+    events: list[tuple[str, Any]] = []
+    real_runs, real_access = v.run_backtests, v.request_access
+
+    def runs(
+        base: dict[str, Any], key: str, specs: list[v.BacktestSpec], jobs: int = 1
+    ) -> list[v.RunOutput]:
+        events.append(("pool", [s.timerange for s in specs]))
+        return real_runs(base, key, specs, jobs)
+
+    def access(*args: Any, **kwargs: Any) -> HoldoutAccess:
+        events.append(("access", None))
+        return real_access(*args, **kwargs)
+
+    monkeypatch.setattr(v, "run_backtests", runs)
+    monkeypatch.setattr(v, "request_access", access)
+    report = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
+    assert [kind for kind, _ in events] == ["pool", "access", "pool"]
+    insample, holdout_ranges = events[0][1], events[2][1]
+    assert len(insample) == 34 and set(insample) == {report["in_sample"]}
+    assert holdout_ranges == [report["holdout"]["range"]] * 2
+    (granted,) = _accesses(ledger)
+    assert granted.granted
+
+
+def test_a_spent_spec_is_refused_before_any_backtest_runs(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from trading_system.evidence.holdout import HoldoutRefused
+
+    cfg, calls = _fake_backtests(monkeypatch, tmp_path)
+    _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
+    calls.clear()
+    with pytest.raises(HoldoutRefused, match="already used"):
+        _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
+    assert calls == []
+    assert sorted(a.granted for a in _accesses(ledger)) == [False, True]  # refusal recorded
+
+
+def test_in_sample_checks_summary_leaves_out_the_holdout_checks(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+    report = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
+    summary = report["in_sample_checks"]
+    names = {c["check"] for c in report["gate_v2"]["checks"]}
+    holdout_checks = {
+        "holdout_trades",
+        "holdout_present",
+        "holdout_expectancy",
+        "holdout_lower_bound",
+    }
+    assert set(summary["passed"]) | set(summary["failed"]) == names - holdout_checks
+    assert not set(summary["passed"]) & set(summary["failed"])
+    assert "in_sample_trades" in summary["failed"]  # 19 trades < 300
+    assert summary["all_passed"] is False
+    assert "In-sample checks" in Path(report["paths"][1]).read_text()
+
+
+def test_in_sample_checks_summary_passes_when_only_holdout_checks_fail() -> None:
+    checks = [
+        {"check": "in_sample_trades", "passed": True},
+        {"check": "dsr", "passed": True},
+        {"check": "holdout_present", "passed": False},
+        {"check": "holdout_trades", "passed": False},
+    ]
+    summary = v.in_sample_summary(checks)
+    assert summary == {
+        "all_passed": True,
+        "passed": ["in_sample_trades", "dsr"],
+        "failed": [],
+    }
+    assert v.in_sample_summary([])["all_passed"] is False  # nothing evaluated
 
 
 def test_cli_prints_the_gate_v2_verdict(
@@ -555,12 +707,14 @@ def test_cli_prints_the_gate_v2_verdict(
             "holdout": None,
             "gate": [{"passed": False}],
             "gate_v2": {"verdict": "INSUFFICIENT", "checks": []},
+            "in_sample_checks": {"all_passed": False, "passed": [], "failed": ["dsr"]},
         },
     )
     args = ["validate", "--strategy", "trend-pullback", "--datadir", "x", "--end", "20260101"]
     assert main(args) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["verdict"] == "INSUFFICIENT"
+    assert out["in_sample_checks_passed"] is False and out["in_sample_failed"] == ["dsr"]
 
 
 def test_windows_use_the_gate_window_months_and_match_promotion(

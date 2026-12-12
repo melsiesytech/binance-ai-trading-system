@@ -82,6 +82,7 @@ def test_validate_writes_a_complete_report(
     assert set(first["trades_r"]["base"][0]) == {"pair", "closed", "r"}
     assert Path(first["daily_r_path"]).is_file()
     assert first["gate_v2"]["verdict"] in {"PASS", "FAIL", "INSUFFICIENT"}
+    assert set(first["in_sample_checks"]) == {"all_passed", "passed", "failed"}
     n_params = len(registry["trend-pullback"].params)
     n_perturbations = 2 * n_params + 4 * n_params * (n_params - 1) // 2
     assert len(first["perturbations"]) == n_perturbations

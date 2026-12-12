@@ -21,6 +21,7 @@ from trading_system.evidence.holdout import (
     anchor_end,
     current_window,
     import_holdout_log,
+    refusal_reason,
     request_access,
 )
 from trading_system.evidence.trials import spec_hash
@@ -117,6 +118,16 @@ def test_first_access_granted_second_refused(ledger: Ledger) -> None:
     rows = _accesses(ledger)
     assert [r.granted for r in rows] == [True, False, False]
     assert all(r.reason for r in rows)
+
+
+def test_refusal_reason_reads_only(ledger: Ledger) -> None:
+    window = current_window(DAY, NOW)
+    assert refusal_reason(ledger, _spec(1), window, max_per_window=10) == ""
+    assert _accesses(ledger) == []  # checking records nothing
+    request_access(ledger, _spec(1), window, NOW, max_per_window=10)
+    assert "already used" in refusal_reason(ledger, _spec(1), window, max_per_window=10)
+    assert "window" in refusal_reason(ledger, _spec(2), window, max_per_window=1)
+    assert len(_accesses(ledger)) == 1
 
 
 def test_eleventh_access_in_window_refused(ledger: Ledger, gate: GateConfig) -> None:

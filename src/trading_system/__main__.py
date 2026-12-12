@@ -259,8 +259,13 @@ def _strategy(args: argparse.Namespace) -> int:
 
 
 def _evidence(args: argparse.Namespace) -> int:
-    """Gate calibration, the owner's signature, the trial registry and legacy imports."""
+    """Gate calibration, the owner's signature, the trial registry and legacy imports.
+    An unusable gate.yaml or risk file prints a JSON error and exits 1 (as ``validate`` and
+    ``strategy promote`` do)."""
     from datetime import timedelta
+
+    import yaml
+    from pydantic import ValidationError
 
     from trading_system.config.risk import load_risk_config
     from trading_system.evidence import calibration as cal
@@ -269,9 +274,18 @@ def _evidence(args: argparse.Namespace) -> int:
 
     gate_path = _config_dir() / "intelligence" / "gate.yaml"
     risk_path = _config_dir() / "risk" / "provisional.yaml"
+    unusable = (OSError, ValueError, yaml.YAMLError, ValidationError)
+
+    def config_error(exc: Exception) -> int:
+        print(json.dumps({"error": f"gate or risk config unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+
     if args.evidence_command == "calibrate":
-        cfg = load_gate(gate_path)
-        risk = load_risk_config(risk_path)
+        try:
+            cfg = load_gate(gate_path)
+            risk = load_risk_config(risk_path)
+        except unusable as exc:
+            return config_error(exc)
         runs = cfg.calibration.runs if args.runs is None else args.runs
         result = cal.calibrate(
             cfg, risk.max_drawdown, risk.risk_per_trade, runs=runs, seed=args.seed
@@ -307,9 +321,11 @@ def _evidence(args: argparse.Namespace) -> int:
         try:
             risk = load_risk_config(risk_path)
             signed = cal.sign_gate(gate_path, args.result, risk.max_drawdown, risk.risk_per_trade)
-        except cal.SignRefused as exc:
+        except cal.SignRefused as exc:  # a ValueError too: caught first
             print(json.dumps({"refused": str(exc)}))
             return 1
+        except unusable as exc:
+            return config_error(exc)
         print(json.dumps({"approved_sha256": signed}))
         return 0
     from trading_system.evidence.holdout import import_holdout_log
@@ -324,7 +340,10 @@ def _evidence(args: argparse.Namespace) -> int:
             rows = selecting_trials(ledger, args.family)
             print(json.dumps([t.model_dump(mode="json") for t in rows]))
             return 0
-        cfg = load_gate(gate_path)
+        try:
+            cfg = load_gate(gate_path)
+        except unusable as exc:
+            return config_error(exc)
         trials_added = import_legacy_reports(ledger, args.reports, datetime.now(UTC))
         log = args.reports / "holdout-log.jsonl"
         accesses = import_holdout_log(

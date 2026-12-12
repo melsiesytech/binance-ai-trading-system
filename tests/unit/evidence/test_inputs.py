@@ -23,6 +23,7 @@ from trading_system.evidence.inputs import (
     candidate_daily_r,
     daily_csv,
     gate_inputs_from,
+    has_validated,
     perturbations,
     read_daily,
     report_spec_hash,
@@ -232,6 +233,12 @@ def test_validated_strategy_raises_phase_11(ledger: Ledger) -> None:
     ledger.record(row)
     with pytest.raises(NotImplementedError, match="Phase 11"):
         gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS)
+    assert has_validated(ledger)
+    # validate (never promotion) may build in-sample inputs while the comparison is pending
+    pending = gate_inputs_from(
+        _report(), ledger, CFG, RISK_DD, params=PARAMS, system_comparison_pending=True
+    )
+    assert pending.baseline is None
     # a later non-VALIDATED row of that strategy lifts it
     ledger.record(
         row.model_copy(
@@ -243,6 +250,7 @@ def test_validated_strategy_raises_phase_11(ledger: Ledger) -> None:
         )
     )
     assert gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS).baseline is None
+    assert not has_validated(ledger)
 
 
 @pytest.mark.parametrize("dd", [-0.01, float("nan")])

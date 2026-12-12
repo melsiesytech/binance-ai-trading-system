@@ -37,6 +37,7 @@ import numpy as np
 import pandas as pd
 
 from trading_system.evidence.gate import (
+    GATE_CODE_VERSION,
     GateConfig,
     GateInputs,
     OneSlotResult,
@@ -48,6 +49,8 @@ from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower
 
 REFERENCE_END = datetime(2026, 1, 1, tzinfo=UTC)  # in-sample ends here, holdout follows
 HOLDOUT_DAYS = 182
+# Changing a scenario or these constants changes what a calibration proves: bump
+# gate.GATE_CODE_VERSION with it, which voids calibration_sha256 and approved_sha256.
 CLUSTER_SHOCK = 0.1  # null clustered: win probability 1/3 +/- this per calendar week
 CLUSTER_SHAPE = 0.5  # gamma shape of weekly trade intensity (negative-binomial-like bursts)
 CANDIDATE = "candidate"
@@ -443,6 +446,7 @@ def write_reports(
     report: dict[str, Any] = asdict(result) | {
         "seed": seed,
         "date": now.isoformat(),
+        "gate_code_version": GATE_CODE_VERSION,
         "targets": {
             "runs": cal.runs,
             "max_null_passes": cal.max_null_passes,
@@ -462,7 +466,7 @@ def write_reports(
         f"# Evidence gate calibration: {'PASS' if result.passed else 'FAIL'}",
         "",
         f"- Date: {report['date']}",
-        f"- Thresholds sha256: `{result.thresholds_sha256}`",
+        f"- Thresholds sha256: `{result.thresholds_sha256}` (gate code {GATE_CODE_VERSION})",
         f"- Calibration key (thresholds + risk): `{result.calibration_sha256}`",
         f"- Risk: max_drawdown {result.risk_max_drawdown}, risk_per_trade "
         f"{result.risk_per_trade} (config/risk/provisional.yaml)",

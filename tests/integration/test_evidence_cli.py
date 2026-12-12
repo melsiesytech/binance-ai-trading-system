@@ -146,6 +146,40 @@ def test_cli_sign_refused_without_calibration(
     assert load_gate(gate).approved_sha256 is None
 
 
+@pytest.mark.parametrize("command", ["calibrate", "sign"])
+@pytest.mark.parametrize(
+    ("target", "content"),
+    [
+        ("intelligence/gate.yaml", "sample: [unclosed"),  # YAML error
+        ("intelligence/gate.yaml", "sample: {}\n"),  # validation error
+        ("risk/provisional.yaml", "max_drawdown: [unclosed"),
+        ("risk/provisional.yaml", None),  # missing file
+    ],
+)
+def test_cli_calibrate_and_sign_report_unusable_config(
+    config_dir: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    target: str,
+    content: str | None,
+) -> None:
+    path = config_dir / target
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content)
+    result = tmp_path / "result.json"
+    result.write_text("{}")
+    args = {
+        "calibrate": ["evidence", "calibrate", "--out", str(tmp_path / "cal"), "--runs", "1"],
+        "sign": ["evidence", "sign", "--result", str(result)],
+    }[command]
+    assert main(args) == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert "unusable" in error
+
+
 def _report(d: Path, key: str, ver: str, day: str) -> None:
     body = {
         "strategy": key,

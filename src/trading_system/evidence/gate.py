@@ -28,6 +28,10 @@ from scipy import stats
 from trading_system.evidence.overfit import deflated_sharpe_probability, effective_trials, pbo_cscv
 from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
 
+# Version of the gate's code: evaluate_gate, the calibration scenarios and the clustered-null
+# constants. Bump it whenever any of them changes: it is inside the thresholds hash, so a
+# code change voids both calibration_sha256 and approved_sha256 (recalibrate, re-sign).
+GATE_CODE_VERSION = "8.0"
 PARITY_NA = "not applicable: Freqtrade-only evidence"
 VS_CASH = "vs cash"
 _HASHES = {"approved_sha256", "calibration_sha256"}
@@ -109,8 +113,9 @@ class CalibrationTargets(_Strict):
 class GateConfig(_Strict):
     """``calibration_sha256`` is written by a passing calibration of exactly these thresholds
     and risk values (``calibration_key``); ``approved_sha256`` is the owner's signature over
-    the thresholds hash. Both void on any threshold change; the calibration also voids on a
-    change of the risk ``max_drawdown`` or ``risk_per_trade``."""
+    the thresholds hash. Both void on any threshold change and on a ``GATE_CODE_VERSION``
+    bump; the calibration also voids on a change of the risk ``max_drawdown`` or
+    ``risk_per_trade``."""
 
     approved_sha256: str | None = None
     calibration_sha256: str | None = None
@@ -124,12 +129,17 @@ class GateConfig(_Strict):
     calibration: CalibrationTargets
 
     def thresholds_sha256(self) -> str:
+        """sha256 over every value except the two hash lines, plus ``GATE_CODE_VERSION``:
+        the owner's signature covers the thresholds and the code that applies them."""
         block = self.model_dump(mode="json", exclude=_HASHES)
+        block["gate_code_version"] = GATE_CODE_VERSION
         return hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
 
     def calibration_key(self, risk_max_drawdown: Decimal, risk_per_trade: Decimal) -> str:
-        """sha256 over the thresholds hash and both risk values the calibration ran with."""
+        """sha256 over the thresholds hash, ``GATE_CODE_VERSION`` and both risk values the
+        calibration ran with."""
         block = {
+            "gate_code_version": GATE_CODE_VERSION,
             "thresholds_sha256": self.thresholds_sha256(),
             "risk_max_drawdown": _canonical(risk_max_drawdown),
             "risk_per_trade": _canonical(risk_per_trade),
