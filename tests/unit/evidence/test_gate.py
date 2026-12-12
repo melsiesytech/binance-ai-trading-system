@@ -452,3 +452,24 @@ def test_gate_config_accepts_only_one_access_per_spec(tmp_path: Path) -> None:
         path.write_text(yaml.safe_dump(raw))
         with pytest.raises(ValueError, match="once per spec is fixed by design"):
             load_gate(path)
+
+
+def test_extra_independent_trials_raise_the_dsr_bar() -> None:
+    """Selecting trials without a verified daily series (legacy imports) still count."""
+    cand = _daily(0.15)
+    selecting = pd.DataFrame(
+        np.column_stack([cand, _noise(9)]), columns=["cand"] + [f"v{i}" for i in range(9)]
+    )
+    alone = _run(_inputs(all_selecting_daily=selecting))
+    crowded = _run(_inputs(all_selecting_daily=selecting, extra_independent_trials=40))
+    assert alone.verdict is Verdict.PASS
+    assert crowded.verdict is Verdict.FAIL
+    assert _failed(crowded) == {"dsr"}
+    assert float(_check(crowded, "dsr")["measured"]) < float(  # type: ignore[arg-type]
+        _check(alone, "dsr")["measured"]  # type: ignore[arg-type]
+    )
+
+
+def test_extra_independent_trials_must_not_be_negative() -> None:
+    with pytest.raises(ValueError, match="extra_independent_trials"):
+        _run(_inputs(extra_independent_trials=-1))

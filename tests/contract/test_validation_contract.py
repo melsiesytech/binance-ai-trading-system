@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("freqtrade")
 
 from trading_system.domain.enums import RegimeLabel  # noqa: E402
-from trading_system.domain.research import HoldoutAccess  # noqa: E402
+from trading_system.domain.research import HoldoutAccess, ResearchTrial  # noqa: E402
 from trading_system.evidence.gate import load_gate  # noqa: E402
 from trading_system.evidence.holdout import HoldoutRefused  # noqa: E402
 from trading_system.integrations.freqtrade import validation as v  # noqa: E402
@@ -73,16 +73,39 @@ def test_validate_writes_a_complete_report(
     assert {"profit_factor", "max_drawdown"} <= set(hold["stressed"])
     assert hold["stressed"]["fees"] > hold["metrics"]["fees"]
     assert hold["evidence"] and {e["strategy_key"] for e in hold["evidence"]} == {"trend-pullback"}
+    # schema 2: raw per-trade R, the gate inputs, and every backtest in the trial registry
+    assert first["schema"] == 2
+    assert first["trades_r"]["base"] and first["trades_r"]["stressed"]
+    assert first["trades_r"]["holdout_stressed"] is not None
+    assert set(first["trades_r"]["base"][0]) == {"pair", "closed", "r"}
+    assert Path(first["daily_r_path"]).is_file()
+    assert first["gate_v2"]["verdict"] in {"PASS", "FAIL", "INSUFFICIENT"}
+    n_params = len(registry["trend-pullback"].params)
+    n_perturbations = 2 * n_params + 4 * n_params * (n_params - 1) // 2
+    assert len(first["perturbations"]) == n_perturbations
+    trials = ledger.recorded_since(ResearchTrial, datetime(1970, 1, 1, tzinfo=UTC))
+    assert len(trials) == 2 + n_perturbations + 2
+    assert [t.spec_hash for t in trials if t.selecting] == [first["spec_hash"]]
     # the promotion check reads every field it needs from a real report
+    from decimal import Decimal
+
     from trading_system.domain.enums import StrategyStatus
-    from trading_system.strategies.promotion import check_promotion, load_promotion
+    from trading_system.strategies.promotion import check_promotion
 
     current = registry["trend-pullback"].definition.model_copy(
         update={"status": StrategyStatus.BACKTESTED}
     )
-    cfg = load_promotion(ROOT / "config/intelligence/promotion.yaml")
-    reasons = check_promotion(first, current, first["config_hash"], cfg)
+    reasons = check_promotion(
+        first,
+        current,
+        first["config_hash"],
+        gate_cfg,
+        ledger,
+        Decimal("0.05"),
+        Decimal("0.0025"),
+    )
     assert not any("malformed" in r or "does not match" in r for r in reasons), reasons
+    assert not any("holdout access" in r for r in reasons), reasons
     # 2025 data: no fundamentals source covers it, and the report says so
     assert first["fundamentals"] == {
         "exchange_events": "not covered",
@@ -160,6 +183,7 @@ def test_parallel_backtests_give_the_same_report(
     parallel = v.run_validation(
         research_config, "trend-pullback", end, out_dir=tmp_path / "b", jobs=3, **kw
     )
-    for key in ("in_sample", "base", "stressed", "windows", "sensitivity", "gate"):
+    keys = ("in_sample", "base", "stressed", "windows", "sensitivity", "gate", "trades_r")
+    for key in (*keys, "perturbations", "missing_r_share", "one_slot", "daily_r_sha256"):
         assert parallel[key] == serial[key], key
     assert serial["base"]["trades"] >= 1

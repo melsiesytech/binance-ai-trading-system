@@ -1,11 +1,13 @@
-"""Owner promotion flow on a real ledger: refused until everything matches, then dry-run
-ranking uses exactly the holdout evidence stored with the promotion."""
+"""Owner promotion flow on a real ledger: refused until everything matches (signed and
+calibrated evidence gate, granted holdout access, the gate recomputed from the report's raw
+trades), then dry-run ranking uses exactly the holdout evidence stored with the promotion."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +16,10 @@ import pytest
 from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.intelligence import StrategyDefinition, revise
+from trading_system.domain.research import HoldoutAccess
 from trading_system.domain.versions import ConfigVersion
+from trading_system.evidence.gate import load_gate
+from trading_system.evidence.trials import spec_hash
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
 from trading_system.strategies import promotion as pr
@@ -22,10 +27,22 @@ from trading_system.strategies.registry import load_registry
 
 ROOT = Path(__file__).resolve().parents[2]
 ITEM = load_registry(ROOT / "config/strategies")["trend-pullback"]
-CFG = pr.load_promotion(ROOT / "config/intelligence/promotion.yaml")
-APPROVED = CFG.model_copy(update={"approved_sha256": CFG.thresholds_sha256()})
+CFG = load_gate(ROOT / "config/intelligence/gate.yaml")
+RISK = (Decimal("0.05"), Decimal("0.0025"))  # config/risk/provisional.yaml
+APPROVED = CFG.model_copy(
+    update={
+        "approved_sha256": CFG.thresholds_sha256(),
+        "calibration_sha256": CFG.calibration_key(*RISK),
+    }
+)
 T0 = datetime(2026, 12, 11, 12, tzinfo=UTC)
 S = timedelta(seconds=1)
+SPEC = spec_hash(
+    "trend-pullback",
+    ITEM.definition.version,
+    ITEM.config_version.config_hash,
+    ITEM.definition.code_hash,
+)
 
 
 @pytest.fixture
@@ -36,25 +53,59 @@ def ledger(ledger_url: str) -> Iterator[Ledger]:
 
 
 def seed(ledger: Ledger) -> StrategyDefinition:
+    ledger.record(
+        HoldoutAccess(
+            recorded_at=T0,
+            spec_hash=SPEC,
+            window_start=T0 - timedelta(days=182),
+            window_end=T0,
+            granted=True,
+            reason="granted: first access for this spec",
+        )
+    )
     cv = ledger.record(ITEM.config_version.model_copy(update={"recorded_at": T0}))
     return ledger.record(
         ITEM.definition.model_copy(update={"recorded_at": T0, "config_version_id": cv.id})
     )
 
 
+def _rows(n: int, start: datetime, step_hours: float) -> list[dict[str, Any]]:
+    """+2, +2, -1 repeating (mean 1 R) over 8 pairs and many weeks."""
+    return [
+        {
+            "pair": f"P{i % 8}/USDT",
+            "closed": (start + timedelta(hours=step_hours * i)).isoformat(),
+            "r": -1.0 if i % 3 == 2 else 2.0,
+        }
+        for i in range(n)
+    ]
+
+
 def write_report(tmp_path: Path, **over: Any) -> Path:
+    """A schema-2 report whose raw trades pass the evidence gate."""
+    base = _rows(400, datetime(2023, 1, 2, 9, tzinfo=UTC), 60.0)
     r: dict[str, Any] = {
+        "schema": 2,
         "strategy": "trend-pullback",
         "version": ITEM.definition.version,
         "config_hash": ITEM.config_version.config_hash,
         "code_hash": ITEM.definition.code_hash,
-        "base": {"trades": 80, "max_trade_share": 0.1, "max_drawdown": 0.02},
-        "stressed": {"profit_factor": 1.3, "max_drawdown": 0.03},
-        "windows": [{"expectancy_r": 0.2}, {"expectancy_r": 0.1}],
+        "in_sample": "20230102-20251001",
+        "trades_r": {
+            "base": base,
+            "stressed": base,
+            "holdout_stressed": _rows(80, datetime(2025, 10, 6, tzinfo=UTC), 48.0),
+        },
+        "missing_r_share": 0.0,
+        "daily_r_path": str(tmp_path / "daily.csv"),
+        "daily_r_sha256": "f" * 64,
+        "perturbations": [{"params": {"rsi_dip": 32.0}, "bound": 0.3}],
+        "one_slot": {"max_drawdown": 0.02, "trades": 400},
+        "windows": [{"expectancy_r": 0.5}] * 11,
+        "gate_v2": {"verdict": "PASS", "checks": []},
         "holdout": {
             "label": "holdout (first use)",
             "metrics": {"expectancy_r": 0.15},
-            "stressed": {"profit_factor": 1.25, "max_drawdown": 0.025},
             "evidence": [
                 {
                     "strategy_key": "trend-pullback",
@@ -70,21 +121,30 @@ def write_report(tmp_path: Path, **over: Any) -> Path:
     return path
 
 
+def promote(ledger: Ledger, report: Path, reason: str, cfg: Any, at: datetime) -> Any:
+    return pr.promote(ledger, "trend-pullback", report, reason, cfg, *RISK, at)
+
+
 def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
     seed(ledger)
     report = write_report(tmp_path)
     with pytest.raises(pr.PromotionRefused, match="BACKTESTED"):
-        pr.promote(ledger, "trend-pullback", report, "looks good", APPROVED, T0 + S)
+        promote(ledger, report, "looks good", APPROVED, T0 + S)
     pr.mark_backtested(ledger, "trend-pullback", report, "first report", T0 + S)
-    with pytest.raises(pr.PromotionRefused, match="not approved"):
-        pr.promote(ledger, "trend-pullback", report, "looks good", CFG, T0 + 2 * S)
+    with pytest.raises(pr.PromotionRefused, match="gate not signed"):
+        promote(ledger, report, "looks good", CFG, T0 + 2 * S)
     with pytest.raises(pr.PromotionRefused, match="reason"):
-        pr.promote(ledger, "trend-pullback", report, "  ", APPROVED, T0 + 2 * S)
-    row = pr.promote(ledger, "trend-pullback", report, "holdout passed", APPROVED, T0 + 2 * S)
+        promote(ledger, report, "  ", APPROVED, T0 + 2 * S)
+    legacy = write_report(tmp_path, schema=None)
+    with pytest.raises(pr.PromotionRefused, match=r"predates the Phase 8 gate \(schema 1\)"):
+        promote(ledger, legacy, "old report", APPROVED, T0 + 2 * S)
+    report = write_report(tmp_path)
+    row = promote(ledger, report, "holdout passed", APPROVED, T0 + 2 * S)
     assert row.status is StrategyStatus.VALIDATED
     event = ledger.latest_event([pr.PROMOTED])
     assert event is not None and event.payload["definition_id"] == str(row.id)
     assert event.payload["reason"] == "holdout passed" and len(event.payload["report_sha256"]) == 64
+    assert event.payload["gate_thresholds_sha256"] == CFG.thresholds_sha256()
 
     ev = pr.evidence_for(ledger, [row])
     assert ev.basis == "holdout"
@@ -116,7 +176,7 @@ def test_report_for_another_config_cannot_mark_or_promote(ledger: Ledger, tmp_pa
     pr.mark_backtested(ledger, "trend-pullback", good, "x", T0 + S)
     stale = write_report(tmp_path, config_hash="0" * 64)
     with pytest.raises(pr.PromotionRefused, match="config hash"):
-        pr.promote(ledger, "trend-pullback", stale, "x", APPROVED, T0 + 2 * S)
+        promote(ledger, stale, "x", APPROVED, T0 + 2 * S)
 
 
 def test_unknown_strategy_and_bad_report(ledger: Ledger, tmp_path: Path) -> None:
@@ -164,10 +224,11 @@ def test_cli_strategy_commands(
     args = ["--report", str(report), "--reason", "ok"]
     assert main(["strategy", "mark-backtested", "trend-pullback", *args]) == 0
     capsys.readouterr()
-    assert main(["strategy", "promote", "trend-pullback", *args]) == 1  # not approved
-    assert "not approved" in json.loads(capsys.readouterr().out)["refused"][0]
-    assert main(["strategy", "thresholds-hash"]) == 0
-    shown = json.loads(capsys.readouterr().out)
-    assert shown == {"thresholds_sha256": CFG.thresholds_sha256(), "approved": False}
+    assert main(["strategy", "promote", "trend-pullback", *args]) == 1  # gate unsigned
+    refused = json.loads(capsys.readouterr().out)["refused"]
+    assert refused == ["gate not signed or not calibrated for the current risk settings"]
+    with pytest.raises(SystemExit):  # removed with promotion.yaml
+        main(["strategy", "thresholds-hash"])
+    capsys.readouterr()
     assert main(["strategy", "suspend", "trend-pullback", "--reason", "x"]) == 1
     assert main(["strategy", "retire", "trend-pullback", "--reason", "done"]) == 0

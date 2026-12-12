@@ -7,7 +7,7 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Engine
 
@@ -17,6 +17,10 @@ from trading_system.core.logging import configure_logging
 from trading_system.monitoring.health import check_health
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
+
+if TYPE_CHECKING:
+    from trading_system.config.risk import RiskConfig
+    from trading_system.evidence.gate import GateConfig
 
 
 def _health() -> int:
@@ -162,6 +166,23 @@ def _ledger_from_settings() -> tuple[Ledger, Engine] | None:
     return Ledger(engine), engine
 
 
+def _gate_and_risk(config_dir: Path) -> tuple[GateConfig, RiskConfig]:
+    """gate.yaml and the provisional risk limits for ``strategy promote``; unusable files
+    refuse the promotion."""
+    import yaml
+
+    from trading_system.config.risk import load_risk_config
+    from trading_system.evidence.gate import load_gate
+    from trading_system.strategies.promotion import PromotionRefused
+
+    try:
+        gate_cfg = load_gate(config_dir / "intelligence" / "gate.yaml")
+        risk_cfg = load_risk_config(config_dir / "risk" / "provisional.yaml")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise PromotionRefused([f"gate or risk config unusable: {exc}"]) from exc
+    return gate_cfg, risk_cfg
+
+
 def _strategy(args: argparse.Namespace) -> int:
     """Owner-only strategy status changes; nothing here changes a strategy by itself."""
     from trading_system.domain.intelligence import StrategyDefinition
@@ -184,14 +205,6 @@ def _strategy(args: argparse.Namespace) -> int:
         finally:
             engine.dispose()
         print(json.dumps({"strategy": args.key, "pause_cleared": True}))
-        return 0
-    if args.strategy_command == "thresholds-hash":
-        cfg = pr.load_promotion(_config_dir() / "intelligence" / "promotion.yaml")
-        print(
-            json.dumps(
-                {"thresholds_sha256": cfg.thresholds_sha256(), "approved": cfg.owner_approved}
-            )
-        )
         return 0
     opened = _ledger_from_settings()
     if opened is None:
@@ -217,8 +230,17 @@ def _strategy(args: argparse.Namespace) -> int:
         if args.strategy_command == "mark-backtested":
             row = pr.mark_backtested(ledger, args.key, args.report, args.reason, now)
         elif args.strategy_command == "promote":
-            cfg = pr.load_promotion(_config_dir() / "intelligence" / "promotion.yaml")
-            row = pr.promote(ledger, args.key, args.report, args.reason, cfg, now)
+            gate_cfg, risk_cfg = _gate_and_risk(_config_dir())
+            row = pr.promote(
+                ledger,
+                args.key,
+                args.report,
+                args.reason,
+                gate_cfg,
+                risk_cfg.max_drawdown,
+                risk_cfg.risk_per_trade,
+                now,
+            )
         elif args.strategy_command == "suspend":
             row = pr.suspend(ledger, args.key, args.reason, now)
         else:
@@ -530,12 +552,13 @@ def main(argv: list[str] | None = None) -> int:
     strat = sub.add_parser("strategy", help="strategy status changes (owner only)")
     strat_sub = strat.add_subparsers(dest="strategy_command", required=True)
     strat_sub.add_parser("status", help="each strategy's current status in the ledger")
-    strat_sub.add_parser(
-        "thresholds-hash", help="the value the owner copies to approved_sha256 (D-31)"
-    )
     for name, text in (
         ("mark-backtested", "DRAFT -> BACKTESTED from a validation report of this version"),
-        ("promote", "BACKTESTED -> VALIDATED; refused unless the gate and holdout pass"),
+        (
+            "promote",
+            "BACKTESTED -> VALIDATED; refused unless the signed evidence gate passes "
+            "(recomputed from the report's raw trades and the trial registry)",
+        ),
     ):
         cmd = strat_sub.add_parser(name, help=text)
         cmd.add_argument("key")

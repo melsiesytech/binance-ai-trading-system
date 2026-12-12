@@ -166,7 +166,9 @@ class OneSlotResult:
 class GateInputs:
     """``all_selecting_daily``: daily R of every selecting trial (columns), the candidate
     among them under the name ``candidate``. ``family_daily``: daily R of the candidate's
-    family, used for PBO. Daily frames must be zero-filled (no NaN)."""
+    family, used for PBO. Daily frames must be zero-filled (no NaN).
+    ``extra_independent_trials``: selecting trials without a verified daily R series (for
+    example imported legacy runs); each is added to the effective trial count of the DSR."""
 
     candidate: str
     in_sample: list[TradeR]
@@ -180,6 +182,7 @@ class GateInputs:
     one_slot: OneSlotResult
     baseline: OneSlotResult | None
     missing_r_share: float
+    extra_independent_trials: int = 0
 
 
 class Verdict(StrEnum):
@@ -213,7 +216,7 @@ def _dsr(inputs: GateInputs, cut: float) -> float | None:
             len(column),
             float(stats.skew(column)),
             float(stats.kurtosis(column, fisher=False)),
-            effective_trials(daily, cut=cut),
+            effective_trials(daily, cut=cut) + inputs.extra_independent_trials,
             variance,
         )
     except ValueError:
@@ -254,6 +257,10 @@ def _above(value: float | None, limit: Decimal) -> bool:
 def _validate(inputs: GateInputs) -> None:
     if inputs.candidate not in inputs.all_selecting_daily.columns:
         raise ValueError(f"candidate {inputs.candidate!r} is not a column of all_selecting_daily")
+    if inputs.extra_independent_trials < 0:
+        raise ValueError(
+            f"extra_independent_trials must be >= 0, got {inputs.extra_independent_trials}"
+        )
     if not _is_share(inputs.missing_r_share):
         raise ValueError(f"missing_r_share must be finite in [0, 1], got {inputs.missing_r_share}")
     if inputs.family_size != inputs.family_daily.shape[1]:

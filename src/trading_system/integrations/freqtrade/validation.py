@@ -2,11 +2,15 @@
 (BACKTESTING_AND_VALIDATION.md).
 
 For one strategy: an in-sample run (everything before the holdout), its trades split into
-rolling 3-month windows, fee ×2 and slippage ×3 stress, ±20% on each parameter, and — only
-with ``--holdout`` — the guarded holdout window (``evidence.holdout``: one access per
-spec hash, a capped number per window, every request recorded in the ledger). The report is not
-evidence of future profit, and every promotion-gate threshold is provisional until the
-owner approves it. It never changes a strategy's status.
+rolling 3-month windows, a stress run (fee and slippage multipliers from gate.yaml),
+single and pairwise parameter perturbations (gate.yaml size), and — only with ``--holdout``
+— the guarded holdout window (``evidence.holdout``: one access per spec hash, a capped
+number per window, every request recorded in the ledger). Every backtest is registered as a
+research trial. The report (schema 2) carries the raw per-trade R the Phase 8 evidence gate
+is computed from, and that gate's verdict (``gate_v2``); ``strategy promote`` recomputes it
+and never trusts the report's own. The report is not evidence of future profit, and every
+gate threshold is provisional until the owner signs it. It never changes a strategy's
+status.
 
 Metrics, the gate and the report are plain functions over ``TradeResult`` values; only
 ``run_backtest`` touches Freqtrade.
@@ -16,12 +20,15 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
+import itertools
 import json
 import math
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,10 +37,21 @@ import pandas as pd
 import yaml
 
 from trading_system.domain.enums import RegimeLabel
+from trading_system.domain.research import ResearchTrial
+from trading_system.evidence.gate import evaluate_gate
 from trading_system.evidence.holdout import anchor_end, current_window, request_access
-from trading_system.evidence.trials import spec_hash
+from trading_system.evidence.inputs import (
+    SCHEMA,
+    candidate_daily_r,
+    daily_csv,
+    gate_inputs_from,
+    require_no_validated,
+)
+from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
+from trading_system.evidence.trials import register_trial, spec_hash
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
+from trading_system.strategies.registry import with_params
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
@@ -42,9 +60,8 @@ if TYPE_CHECKING:
 
 BASE_FEE = 0.001  # Binance taker, per side (STRATEGY_BASELINES.md)
 BASE_SLIPPAGE = 0.0005  # per side
-FEE_STRESS = 2.0
+FEE_STRESS = 2.0  # markdown fallback for reports without "costs"; runs use gate.yaml
 SLIPPAGE_STRESS = 3.0
-SENSITIVITY = 0.20
 MONTE_CARLO_RUNS = 1000
 DISCLAIMER = (
     "This report is research output. A backtest is not evidence of future profit. "
@@ -338,16 +355,36 @@ def _fundamentals_coverage(
 
 def render_markdown(report: dict[str, Any]) -> str:
     base, stressed = report["base"], report["stressed"]
+    costs = report.get("costs") or {}
+    fee_x = costs.get("stress_fee_multiplier", FEE_STRESS)
+    slip_x = costs.get("stress_slippage_multiplier", SLIPPAGE_STRESS)
     lines = [
         f"# Validation report: {report['strategy']} {report['version']}",
         "",
         f"> {DISCLAIMER}",
         "",
         f"Generated {report['generated_at']}. Costs: fee {BASE_FEE:.2%} and slippage "
-        f"{BASE_SLIPPAGE:.2%} per side; stress: fee ×{FEE_STRESS:g}, "
-        f"slippage ×{SLIPPAGE_STRESS:g}.",
+        f"{BASE_SLIPPAGE:.2%} per side; stress: fee ×{fee_x:g}, slippage ×{slip_x:g}.",
         "",
-        "## Promotion gate (provisional, owner to approve)",
+    ]
+    gate_v2 = report.get("gate_v2")
+    if gate_v2 is not None:
+        lines += [
+            f"## Evidence gate (Phase 8): {gate_v2['verdict']}",
+            "",
+            "Recomputed from the raw trades by `strategy promote`; thresholds in "
+            "config/intelligence/gate.yaml (provisional until signed).",
+            "",
+            "| Check | Threshold | Measured | Passed |",
+            "|---|---|---|---|",
+            *[
+                f"| {c['check']} | {c['threshold']} | {_fmt(c['measured'])} | {c['passed']} |"
+                for c in gate_v2["checks"]
+            ],
+            "",
+        ]
+    lines += [
+        "## Earlier gate (D-31, superseded; shown for continuity)",
         "",
         "| Check | Threshold | Measured | Passed | Status |",
         "|---|---|---|---|---|",
@@ -598,6 +635,56 @@ def _first_date(datadir: Path, pairs: Iterable[str]) -> datetime:
     return first
 
 
+def perturbations(params: dict[str, float], size: float) -> list[dict[str, float]]:
+    """Each parameter ±``size`` alone, then each unordered pair with all four sign
+    combinations (spec 6.4 robustness)."""
+    names = sorted(params)
+    factors = (1 - size, 1 + size)
+    singles = [{name: params[name] * f} for name in names for f in factors]
+    pairs = [
+        {a: params[a] * fa, b: params[b] * fb}
+        for a, b in itertools.combinations(names, 2)
+        for fa in factors
+        for fb in factors
+    ]
+    return singles + pairs
+
+
+def _r_rows(trades: Sequence[TradeResult]) -> list[dict[str, Any]]:
+    """``{pair, closed, r}`` of every trade with an R; trades without one are left out."""
+    return [
+        {"pair": t.pair, "closed": t.closed.isoformat(), "r": r}
+        for t in trades
+        if (r := t.r_multiple) is not None
+    ]
+
+
+def _trade_r(trades: Sequence[TradeResult]) -> list[TradeR]:
+    return [TradeR(t.pair, t.closed, r) for t in trades if (r := t.r_multiple) is not None]
+
+
+def _mean_r(trades: Sequence[TradeResult]) -> float | None:
+    rs = [r for t in trades if (r := t.r_multiple) is not None]
+    return float(np.mean(rs)) if rs else None
+
+
+def _finite(value: Any) -> Any:
+    """JSON without NaN or infinity: a non-finite float is written as null."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_finite(v) for v in value]
+    return value
+
+
+def _provisional_max_drawdown() -> Decimal:
+    from trading_system.config.risk import load_risk_config
+
+    return load_risk_config(_config_dir() / "risk" / "provisional.yaml").max_drawdown
+
+
 def run_validation(
     base_config: dict[str, Any],
     strategy_key: str,
@@ -612,15 +699,23 @@ def run_validation(
     start_equity: float = 100.0,
     now: datetime | None = None,
     jobs: int = 1,
+    risk_max_drawdown: Decimal | None = None,
 ) -> dict[str, Any]:
     """In-sample is data start .. holdout window start; the holdout is the current window
     of the guard. With ``holdout``, access is requested before any backtest runs, so a
-    refusal (``HoldoutRefused``, recorded in ``ledger``) runs nothing."""
+    refusal (``HoldoutRefused``, recorded in ``ledger``) runs nothing.
+
+    Every backtest (base, stressed, each perturbation, holdout) is registered as a research
+    trial; only the base in-sample run is selecting. The report (schema 2) carries the raw
+    per-trade R the evidence gate is computed from, and that gate's verdict (``gate_v2``).
+    ``risk_max_drawdown`` defaults to config/risk/provisional.yaml."""
     at = now or datetime.now(UTC)
+    risk_dd = _provisional_max_drawdown() if risk_max_drawdown is None else risk_max_drawdown
     item = registry[strategy_key]
     version = item.definition.version
     config_hash = item.config_version.config_hash
     code_hash = item.definition.code_hash
+    spec = spec_hash(strategy_key, version, config_hash, code_hash)
     datadir = Path(base_config["datadir"])
     start = _first_date(datadir, base_config["exchange"]["pair_whitelist"])
     window = current_window(
@@ -634,58 +729,82 @@ def run_validation(
     split = window.start
     if split <= start:
         raise ValueError("not enough history before the holdout")
+    require_no_validated(ledger)  # before the holdout is spent or anything runs
     if holdout:
-        request_access(
-            ledger,
-            spec_hash(strategy_key, version, config_hash, code_hash),
-            window,
-            at,
-            gate.holdout.max_accesses_per_window,
-        )
+        request_access(ledger, spec, window, at, gate.holdout.max_accesses_per_window)
+
+    fee_stress = float(gate.in_sample.stress_fee_multiplier)
+    slip_stress = float(gate.in_sample.stress_slippage_multiplier)
+    stress_fee, stress_slip = BASE_FEE * fee_stress, BASE_SLIPPAGE * slip_stress
 
     def metrics_for(run: RunOutput, lo: datetime, hi: datetime, slip: float) -> dict[str, Any]:
         trades = apply_slippage(run.trades, slip)
         return compute_metrics(trades, start_equity, lo, hi, _btc(datadir, lo, hi), run.rejected)
 
     insample = _range(start, split)
-    varied = [
-        (name, value * factor)
-        for name, value in sorted(item.params.items())
-        for factor in (1 - SENSITIVITY, 1 + SENSITIVITY)
+    holdout_range = _range(window.start, window.end)
+    perturbed = perturbations(item.params, float(gate.robustness.perturbation))
+    specs = [
+        BacktestSpec(insample),
+        BacktestSpec(insample, fee=stress_fee),
+        *(BacktestSpec(insample, params=p) for p in perturbed),
     ]
-    runs = run_backtests(
-        base_config,
-        strategy_key,
-        [
-            BacktestSpec(insample),
-            BacktestSpec(insample, fee=BASE_FEE * FEE_STRESS),
-            *(BacktestSpec(insample, params={name: value}) for name, value in varied),
-        ],
-        jobs,
-    )
-    base_run, stress_run, sensitivity_runs = runs[0], runs[1], runs[2:]
+    if holdout:
+        specs += [BacktestSpec(holdout_range), BacktestSpec(holdout_range, fee=stress_fee)]
+    runs = run_backtests(base_config, strategy_key, specs, jobs)  # one pool for all
+    base_run, stress_run = runs[0], runs[1]
+    perturbation_runs = runs[2 : 2 + len(perturbed)]
+    base_trades = apply_slippage(base_run.trades, BASE_SLIPPAGE)
+    stressed_trades = apply_slippage(stress_run.trades, stress_slip)
     base = metrics_for(base_run, start, split, BASE_SLIPPAGE)
-    stressed = metrics_for(stress_run, start, split, BASE_SLIPPAGE * SLIPPAGE_STRESS)
-    periods = windows(apply_slippage(base_run.trades, BASE_SLIPPAGE), start, split, window_months)
+    stressed = metrics_for(stress_run, start, split, stress_slip)
+    periods = windows(base_trades, start, split, window_months)
+    boot = gate.bootstrap
+    confidence = float(gate.in_sample.lower_bound_confidence)
+    perturbation_rows: list[dict[str, Any]] = []
     sensitivity = []
-    for (name, value), run in zip(varied, sensitivity_runs, strict=True):
-        m = metrics_for(run, start, split, BASE_SLIPPAGE)
-        sensitivity.append(
-            {
-                "parameter": name,
-                "value": value,
-                "trades": m["trades"],
-                "net_return": m["net_return"],
-                "profit_factor": m["profit_factor"],
-            }
-        )
+    perturbed_trades: list[list[TradeResult]] = []
+    for params, run in zip(perturbed, perturbation_runs, strict=True):
+        trades = apply_slippage(run.trades, stress_slip)  # base fee, stressed slippage
+        perturbed_trades.append(trades)
+        try:
+            bound: float | None = expectancy_lower_bound(
+                _trade_r(trades), confidence, n_boot=boot.samples, seed=boot.seed
+            )
+        except Insufficient:
+            bound = None  # the gate receives NaN: the check fails closed
+        perturbation_rows.append({"params": params, "bound": bound})
+        if len(params) == 1:
+            ((name, value),) = params.items()
+            m = metrics_for(run, start, split, BASE_SLIPPAGE)
+            sensitivity.append(
+                {
+                    "parameter": name,
+                    "value": value,
+                    "trades": m["trades"],
+                    "net_return": m["net_return"],
+                    "profit_factor": m["profit_factor"],
+                }
+            )
+    rows_without_r = sum(1 for t in base_run.trades if t.r_multiple is None)
+    stem = f"{strategy_key}-{version}-{at:%Y%m%d}"  # not with_suffix: the version has dots
+    json_path, md_path = out_dir / f"{stem}.json", out_dir / f"{stem}.md"
+    daily_path = out_dir / f"{stem}-daily-r.csv"
     report: dict[str, Any] = {
+        "schema": SCHEMA,
         "strategy": strategy_key,
         "version": version,
         "config_hash": config_hash,
         "code_hash": code_hash,
+        "spec_hash": spec,
         "generated_at": at.isoformat(),
         "disclaimer": DISCLAIMER,
+        "costs": {
+            "fee": BASE_FEE,
+            "slippage": BASE_SLIPPAGE,
+            "stress_fee_multiplier": fee_stress,
+            "stress_slippage_multiplier": slip_stress,
+        },
         "in_sample": insample,
         "base": base,
         "stressed": stressed,
@@ -694,36 +813,84 @@ def run_validation(
         "gate": _report_gate(base, stressed, periods),
         "holdout": None,
         "fundamentals": _fundamentals_coverage(base_config, start, end),
+        "trades_r": {
+            "base": _r_rows(base_trades),
+            "stressed": _r_rows(stressed_trades),
+            "holdout_stressed": None,
+        },
+        "missing_r_share": rows_without_r / len(base_run.trades) if base_run.trades else 0.0,
+        "perturbations": perturbation_rows,
+        "one_slot": {"max_drawdown": stressed["max_drawdown"], "trades": stressed["trades"]},
     }
-    evidence_trades = apply_slippage(base_run.trades, BASE_SLIPPAGE)
+    evidence_trades = base_trades
     basis = "in-sample"
+    hold_trades: list[TradeResult] = []
+    hold_stressed: list[TradeResult] = []
     if holdout:
         lo, hi = window.start, window.end
-        hold_run, hold_stress = run_backtests(
-            base_config,
-            strategy_key,
-            [
-                BacktestSpec(_range(lo, hi)),
-                BacktestSpec(_range(lo, hi), fee=BASE_FEE * FEE_STRESS),
-            ],
-            jobs,
-        )
+        hold_run, hold_stress = runs[2 + len(perturbed) :]
+        hold_trades = apply_slippage(hold_run.trades, BASE_SLIPPAGE)
+        hold_stressed = apply_slippage(hold_stress.trades, stress_slip)
         report["holdout"] = {
             "label": "holdout (first use)",
-            "range": _range(lo, hi),
+            "range": holdout_range,
             "metrics": metrics_for(hold_run, lo, hi, BASE_SLIPPAGE),
-            "stressed": metrics_for(hold_stress, lo, hi, BASE_SLIPPAGE * SLIPPAGE_STRESS),
-            "evidence": [
-                e.model_dump(mode="json")
-                for e in evidence_entries(apply_slippage(hold_run.trades, BASE_SLIPPAGE))
-            ],
+            "stressed": metrics_for(hold_stress, lo, hi, stress_slip),
+            "evidence": [e.model_dump(mode="json") for e in evidence_entries(hold_trades)],
         }
-        evidence_trades = apply_slippage(hold_run.trades, BASE_SLIPPAGE)
+        report["trades_r"]["holdout_stressed"] = _r_rows(hold_stressed)
+        evidence_trades = hold_trades
         basis = "holdout"
     write_evidence(out_dir / "evidence.json", evidence_trades, basis)
-    stem = f"{strategy_key}-{version}-{at:%Y%m%d}"  # not with_suffix: the version has dots
-    json_path, md_path = out_dir / f"{stem}.json", out_dir / f"{stem}.md"
     out_dir.mkdir(parents=True, exist_ok=True)
+    daily = daily_csv(candidate_daily_r(report))
+    daily_path.write_bytes(daily)
+    report["daily_r_path"] = str(daily_path.resolve())  # read back by later promotions
+    report["daily_r_sha256"] = hashlib.sha256(daily).hexdigest()
+
+    def trial(
+        trial_spec: str,
+        trial_config: str,
+        lo: datetime,
+        hi: datetime,
+        trades: Sequence[TradeResult],
+        selecting: bool = False,
+    ) -> None:
+        register_trial(
+            ledger,
+            ResearchTrial(
+                recorded_at=at,
+                spec_hash=trial_spec,
+                strategy_key=strategy_key,
+                version=version,
+                config_hash=trial_config,
+                family=strategy_key,
+                data_from=lo,
+                data_to=hi,
+                engine="freqtrade",
+                selecting=selecting,
+                metrics={
+                    "trades": len(trades),
+                    "expectancy_r": _mean_r(trades),
+                    "report": json_path.name,
+                },
+                daily_r_path=report["daily_r_path"] if selecting else None,
+                daily_r_sha256=report["daily_r_sha256"] if selecting else None,
+            ),
+        )
+
+    trial(spec, config_hash, start, split, base_trades, selecting=True)
+    trial(spec, config_hash, start, split, stressed_trades)
+    for params, trades in zip(perturbed, perturbed_trades, strict=True):
+        perturbed_config = with_params(item, params).config_version.config_hash
+        perturbed_spec = spec_hash(strategy_key, version, perturbed_config, code_hash)
+        trial(perturbed_spec, perturbed_config, start, split, trades)
+    if holdout:
+        trial(spec, config_hash, window.start, window.end, hold_trades)
+        trial(spec, config_hash, window.start, window.end, hold_stressed)
+
+    verdict = evaluate_gate(gate_inputs_from(report, ledger, gate, risk_dd), gate, risk_dd)
+    report["gate_v2"] = _finite({"verdict": verdict.verdict.value, "checks": verdict.checks})
     json_path.write_text(json.dumps(report, indent=2, default=str))
     md_path.write_text(render_markdown(report))
     report["paths"] = [str(json_path), str(md_path)]
@@ -788,6 +955,11 @@ def main(args: Any) -> int:
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(json.dumps({"error": f"gate.yaml unusable: {type(exc).__name__}: {exc}"}))
         return 1
+    try:
+        risk_dd = _provisional_max_drawdown()
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(json.dumps({"error": f"risk config unusable: {type(exc).__name__}: {exc}"}))
+        return 1
     opened = _open_ledger()
     if opened is None:
         return 1
@@ -804,9 +976,13 @@ def main(args: Any) -> int:
             ledger=ledger,
             gate=gate_cfg,
             jobs=args.jobs,
+            risk_max_drawdown=risk_dd,
         )
     except HoldoutRefused as exc:
         print(json.dumps({"error": f"holdout {exc}"}))
+        return 1
+    except NotImplementedError as exc:  # fail closed: no system comparison yet
+        print(json.dumps({"error": str(exc)}))
         return 1
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}))
@@ -819,6 +995,7 @@ def main(args: Any) -> int:
                 "paths": report["paths"],
                 "holdout": (report["holdout"] or {}).get("label"),
                 "gate_passed": all(g["passed"] for g in report["gate"]),
+                "verdict": report["gate_v2"]["verdict"],
             }
         )
     )
