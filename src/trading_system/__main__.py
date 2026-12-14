@@ -579,9 +579,15 @@ def _capture(args: argparse.Namespace) -> int:
         end = now.replace(second=0, microsecond=0)
         start = end - cfg.capture.uptime_window
         uptime = cap.capture_uptime(root, start, end)
+        status_path = root / "capture" / "status.json"
+        try:
+            silent = list(json.loads(status_path.read_text()).get("silent_pairs") or [])
+        except (OSError, ValueError, AttributeError):
+            silent = []
         print(
             json.dumps(
                 {
+                    "silent_pairs": silent,
                     "start": start.isoformat(),
                     "end": end.isoformat(),
                     "uptime": uptime,

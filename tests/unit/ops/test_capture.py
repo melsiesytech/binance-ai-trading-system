@@ -214,6 +214,7 @@ def test_flush_writes_parquet_atomically_and_status(
         "depth_pairs",
         "complete",
         "known_at",
+        "silent",
     ]
     assert mn["complete"].tolist() == [True, True, False]
     assert writer.flush(T0 + 4 * MIN) == []  # nothing buffered
@@ -454,3 +455,162 @@ def test_capture_never_imports_research() -> None:
     names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
     names += [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
     assert not [n for n in names if "research" in n or "freqtrade" in n or "ccxt" in n]
+
+
+# ---- fix round 1 -------------------------------------------------------------------------
+
+
+def _stream(
+    agg: cap.MinuteAggregator, syms: Sequence[str], start: int, stop: int, depth_too: bool = True
+) -> None:
+    for i in range(start, stop):
+        for sym in syms:
+            agg.on_message(book(sym, 100, 100.02), T0 + i * MIN + timedelta(seconds=3))
+            if depth_too:
+                agg.on_message(
+                    depth(sym, [[100, 1]], [[100.02, 1]]), T0 + i * MIN + timedelta(seconds=4)
+                )
+
+
+def test_silent_pair_excluded_after_ten_minutes_and_reported() -> None:
+    agg = cap.MinuteAggregator(["A/USDT", "B/USDT", "C/USDT"])
+    _stream(agg, ["AUSDT", "BUSDT"], 0, 15)  # C never sends
+    got = agg.close_until(T0 + 15 * MIN + timedelta(seconds=5))
+    assert [m.complete for m in got] == [False] * 10 + [True] * 5
+    assert all(m.silent == [] and m.expected == 3 for m in got[:10])
+    assert all(m.silent == ["CUSDT"] and m.expected == 2 for m in got[10:])
+
+
+def test_silent_pair_resumes_back_in_expected() -> None:
+    agg = cap.MinuteAggregator(["A/USDT", "B/USDT", "C/USDT"])
+    _stream(agg, ["AUSDT", "BUSDT"], 0, 16)
+    _stream(agg, ["AUSDT", "BUSDT", "CUSDT"], 16, 18)
+    got = agg.close_until(T0 + 18 * MIN + timedelta(seconds=5))
+    assert got[15].silent == ["CUSDT"] and got[15].expected == 2 and got[15].complete
+    for m in got[16:]:
+        assert m.silent == [] and m.expected == 3 and m.complete
+    # resumed with a book update but no depth yet: expected again, so incomplete
+    agg2 = cap.MinuteAggregator(["A/USDT", "B/USDT"])
+    _stream(agg2, ["AUSDT"], 0, 12)
+    _stream(agg2, ["BUSDT"], 12, 13, depth_too=False)
+    _stream(agg2, ["AUSDT"], 12, 13)
+    assert not agg2.close_until(T0 + 13 * MIN + timedelta(seconds=5))[12].complete
+
+
+def test_more_than_half_silent_is_an_outage_not_quiet_pairs() -> None:
+    pairs = ["A/USDT", "B/USDT", "C/USDT", "D/USDT"]
+    half = cap.MinuteAggregator(pairs)
+    _stream(half, ["AUSDT", "BUSDT"], 0, 12)  # exactly half non-silent: complete
+    last = half.close_until(T0 + 12 * MIN + timedelta(seconds=5))[-1]
+    assert last.silent == ["CUSDT", "DUSDT"] and last.expected == 2 and last.complete
+    most = cap.MinuteAggregator(pairs)
+    _stream(most, ["AUSDT"], 0, 12)  # 3 of 4 silent
+    last = most.close_until(T0 + 12 * MIN + timedelta(seconds=5))[-1]
+    assert len(last.silent) == 3 and last.expected == 1 and not last.complete
+    down = cap.MinuteAggregator(pairs, start=T0)  # nobody streams: an outage, none "silent"
+    got = down.close_until(T0 + 15 * MIN)
+    assert all(m.silent == [] and m.expected == 4 and not m.complete for m in got)
+
+
+def test_silent_pairs_in_minutes_file_status_and_state(tmp_path: Path) -> None:
+    agg = cap.MinuteAggregator(["A/USDT", "B/USDT"])
+    _stream(agg, ["AUSDT"], 0, 12)
+    writer = cap.CaptureWriter(tmp_path, CFG)
+    writer.add(agg.close_until(T0 + 12 * MIN + timedelta(seconds=5)))
+    writer.flush(T0 + 12 * MIN)
+    writer.write_status(T0 + 12 * MIN, ["A/USDT", "B/USDT"], "universe")
+    mn = pd.read_parquet(next((tmp_path / "capture/minutes").rglob("*.parquet")))
+    assert {"minute", "expected", "book_pairs", "depth_pairs", "complete", "known_at"} <= set(
+        mn.columns
+    )
+    assert mn["silent"].tolist() == [0] * 10 + [1] * 2
+    assert mn["expected"].tolist() == [2] * 10 + [1] * 2
+    status = json.loads((tmp_path / "capture/status.json").read_text())
+    assert status["silent_pairs"] == ["B/USDT"]
+    state = cap.capture_state(
+        _status(T0 + 11 * MIN) | {"silent_pairs": ["B/USDT"]}, T0 + 12 * MIN, CFG
+    )
+    assert state.level == "warning" and "B/USDT" in state.detail
+    assert cap.capture_state(_status(T0 + 11 * MIN), T0 + 12 * MIN, CFG).level == "ok"
+
+
+def test_report_lists_silent_pairs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from trading_system.__main__ import main
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    status = tmp_path / "capture/status.json"
+    status.parent.mkdir(parents=True)
+    status.write_text(json.dumps(_status(T0) | {"silent_pairs": ["B/USDT"]}))
+    assert main(["ops", "capture-report", "--root", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["silent_pairs"] == ["B/USDT"]
+
+
+def test_watchdog_reconnects_when_no_data_for_sixty_seconds(tmp_path: Path) -> None:
+    clock = Clock(T0)
+    source = FakeSource(clock, per_connection=10_000, messages=False)  # only idle ticks
+    _run(tmp_path, clock, source, lambda: (["BTC/USDT"], "universe"), T0 + 5 * MIN)
+    assert len(source.connections) >= 3
+    # a healthy connection (messages every second) is never cut
+    clock2 = Clock(T0)
+    ok = FakeSource(clock2, per_connection=10_000)
+    _run(tmp_path / "ok", clock2, ok, lambda: (["BTC/USDT"], "universe"), T0 + 5 * MIN)
+    assert len(ok.connections) == 1
+
+
+def test_source_call_failure_reconnects_with_backoff(tmp_path: Path) -> None:
+    clock = Clock(T0)
+    inner = FakeSource(clock, per_connection=10_000)
+    calls: list[int] = []
+
+    def source(streams: Sequence[str]) -> Iterator[Mapping[str, Any] | None]:
+        calls.append(1)
+        if len(calls) <= 3:
+            raise ConnectionError("refused")
+        return inner(streams)
+
+    sleeps = _run(tmp_path, clock, source, lambda: (["BTC/USDT"], "universe"), T0 + 3 * MIN)  # type: ignore[arg-type]
+    assert sleeps[:3] == [1, 2, 4]
+    assert len(inner.connections) == 1
+
+
+def test_book_write_failure_leaves_no_minutes_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = datetime(2026, 12, 14, 23, 58, tzinfo=UTC)  # spans two UTC days
+    agg = cap.MinuteAggregator(["BTC/USDT"])
+    for i in range(4):
+        full(agg, "BTCUSDT", start + i * MIN + timedelta(seconds=3))
+    writer = cap.CaptureWriter(tmp_path, CFG)
+    writer.add(agg.close_until(start + 4 * MIN + timedelta(seconds=5)))
+    real = cap._atomic_write
+
+    def boom(path: Path, data: bytes) -> None:
+        if "book" in path.parts and "date=2026-12-15" in path.parts:
+            raise OSError("disk full")
+        real(path, data)
+
+    monkeypatch.setattr(cap, "_atomic_write", boom)
+    with pytest.raises(OSError, match="disk full"):
+        writer.flush(start + 4 * MIN)
+    assert list((tmp_path / "capture/minutes").rglob("*.parquet")) == []
+    assert cap.capture_uptime(tmp_path, start, start + 4 * MIN) == 0.0
+    assert writer.last_written is None
+
+
+def test_unreadable_status_derives_started_at_from_files(tmp_path: Path) -> None:
+    first = T0 - timedelta(days=2)
+    writer = cap.CaptureWriter(tmp_path, CFG, now=T0)
+    writer.add(_minutes(first, 30))
+    writer.flush(first + 30 * MIN)
+    writer.write_status(first + 30 * MIN, ["BTC/USDT"], "universe")
+    (tmp_path / "capture/status.json").write_text("{not json")
+    again = cap.CaptureWriter(tmp_path, CFG, now=T0)
+    assert again.started_at == first  # the earliest file, not now
+    assert again.daily == {first.date().isoformat(): 30}
+    assert again.last_complete == first + 29 * MIN
+    again.write_status(T0, ["BTC/USDT"], "universe")
+    status = json.loads((tmp_path / "capture/status.json").read_text())
+    assert status["started_at"] == first.isoformat()
+    assert cap.CaptureWriter(tmp_path / "empty", CFG, now=T0).started_at is None
