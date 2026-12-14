@@ -1,0 +1,49 @@
+"""Causal multi-timeframe market-state features (1h, 4h, 1d), joined by close time.
+
+``build_state`` adds the requested ``st_`` columns to a 1h OHLCV frame. A higher-timeframe
+value is visible only on the first 1h row whose close time is at or after the bucket's close.
+The catalogue is ``registry.FEATURES``; the generated documentation is
+``docs/MARKET_STATE_FEATURES.md``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection
+
+import pandas as pd
+
+from trading_system.features.state import trend as _trend
+from trading_system.features.state import volatility as _volatility
+from trading_system.features.state.frames import Frames
+from trading_system.features.state.registry import CONFIRMABLE_SCOPES, FEATURES
+
+__all__ = ["build_state"]
+
+
+def build_state(
+    df_1h: pd.DataFrame,
+    *,
+    reference_1h: pd.DataFrame | None = None,
+    columns: Collection[str] | None = None,
+) -> pd.DataFrame:
+    """``df_1h`` with the requested ``pair``/``reference`` state columns added (``None`` = all
+    of those scopes). An unknown column or one whose scope is not confirmable raises
+    ``ValueError``. ``reference_1h`` (BTC/USDT 1h) feeds the reference scope."""
+    del reference_1h  # no reference-scope feature yet; later feature groups use it
+    if columns is None:
+        wanted = [c for c, f in FEATURES.items() if f.scope in CONFIRMABLE_SCOPES]
+    else:
+        wanted = list(dict.fromkeys(columns))
+        for column in wanted:
+            feature = FEATURES.get(column)
+            if feature is None:
+                raise ValueError(f"unknown state feature: {column}")
+            if feature.scope not in CONFIRMABLE_SCOPES:
+                raise ValueError(f"state feature {column} (scope {feature.scope}) is research-only")
+    frames = Frames(df_1h)
+    parts = [_trend.compute_trend(frames, wanted), _volatility.compute_volatility(frames, wanted)]
+    out = df_1h.copy()
+    for part in parts:
+        for column in part.columns:
+            out[column] = part[column]
+    return out
