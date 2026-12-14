@@ -193,3 +193,16 @@ def test_macro_events_view(tmp_path: Path) -> None:
     late = store.connect(datetime(2024, 1, 3, tzinfo=UTC))
     row = late.execute("SELECT detail, source FROM macro_events").fetchone()
     assert row == ("US CPI release", "https://example.test/cpi")
+
+
+def test_macro_view_hides_unannounced_releases(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[3]
+    store = ResearchStore(tmp_path / "s", macro_path=root / "config/fundamentals/macro.yaml")
+    con = store.connect(datetime(2023, 1, 20, tzinfo=UTC))
+    rows = con.execute(
+        "SELECT epoch(starts_at) FROM macro_events "
+        "WHERE detail = 'FOMC statement' ORDER BY starts_at"
+    ).fetchall()
+    starts = [datetime.fromtimestamp(r[0], UTC) for r in rows]
+    assert datetime(2023, 2, 1, 19, 0, tzinfo=UTC) in starts
+    assert datetime(2023, 3, 22, 18, 0, tzinfo=UTC) not in starts
