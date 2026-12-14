@@ -11,8 +11,10 @@ import pytest
 
 from research.helpers import FakeFetch, put_hourly
 from trading_system.research.config import UniverseConfig, load_research_data_config
+from trading_system.research.data.archive import ArchiveFile
 from trading_system.research.data.fetch import FetchError
 from trading_system.research.data.store import ResearchStore
+from trading_system.research.data.sync import Manifest, ManifestEntry
 from trading_system.research.universe.metrics import StopFn
 from trading_system.research.universe.report import render_markdown, report
 from trading_system.research.universe.select import (
@@ -487,41 +489,104 @@ def test_backfill_keeps_a_stored_live_week(tmp_path: Path) -> None:
 # --- review fix round 1 ---------------------------------------------------------------------
 
 
+def _ingest(store: ResearchStore, symbol: str, period: str = "2024-01-07") -> None:
+    """Record the archive file for ``period`` (a day, or a month if 7 characters) as ingested."""
+    kind = "monthly" if len(period) == 7 else "daily"
+    f = ArchiveFile(symbol, "1h", kind, period)  # type: ignore[arg-type]
+    Manifest(store.root).append(
+        ManifestEntry(
+            url=f.url,
+            symbol=symbol,
+            interval="1h",
+            kind=kind,
+            period=period,
+            status="ingested",
+            zip_sha256="0" * 64,
+            rows=24,
+            first_open=None,
+            last_open=None,
+            detail="",
+            recorded_at=AS_OF,
+        )
+    )
+
+
 def test_archive_ready_needs_the_last_day_of_every_candidate(tmp_path: Path) -> None:
-    """Final-review ruling: ready when the last complete day before as_of is fully stored for
-    ALL candidates, not just BTCUSDT."""
+    """Ready when every candidate has a candle on the last complete day before as_of and that
+    day's archive file is ingested."""
     store = ResearchStore(tmp_path)
     assert archive_ready(store, AS_OF).ready is False  # no store at all
     put_hourly(store, "ETHUSDT", START, AS_OF)
+    assert archive_ready(store, AS_OF).ready is False  # candles, but Sunday not ingested
+    _ingest(store, "ETHUSDT")
     status = archive_ready(store, AS_OF)
     assert status.ready is True and status.candidates == 1 and status.missing == []
     assert status.day == date(2024, 1, 7)
-    put_hourly(store, "BTCUSDT", START, AS_OF - timedelta(hours=1))  # Sunday 23:00 missing
+    put_hourly(store, "BTCUSDT", START, AS_OF - timedelta(days=1))  # no Sunday candle
+    _ingest(store, "BTCUSDT")
     status = archive_ready(store, AS_OF)
     assert status.ready is False and status.missing == ["BTCUSDT"] and status.candidates == 2
-    put_hourly(store, "BTCUSDT", AS_OF - timedelta(hours=1), AS_OF)
+    put_hourly(store, "BTCUSDT", AS_OF - timedelta(days=1), AS_OF)
     assert archive_ready(store, AS_OF).ready is True
     assert archive_ready(store, AS_OF + timedelta(days=1)).ready is False  # Monday not stored
 
 
-def test_archive_ready_needs_a_complete_day_and_known_candles(tmp_path: Path) -> None:
+def test_archive_ready_with_an_exchange_wide_missing_hour(tmp_path: Path) -> None:
+    """A Sunday hour missing for every pair is the data-quality rule's job: still ready."""
     store = ResearchStore(tmp_path)
     hole = [AS_OF - timedelta(hours=10)]
-    put_hourly(store, "BTCUSDT", START, AS_OF, skip=hole)
-    assert archive_ready(store, AS_OF).ready is False  # a hole inside the last day
+    for sym in ("BTCUSDT", "ETHUSDT"):
+        put_hourly(store, sym, START, AS_OF, skip=hole)
+        _ingest(store, sym)
+    status = archive_ready(store, AS_OF)
+    assert status.ready is True and status.missing == []
+
+
+def test_archive_ready_accepts_the_monthly_file(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    put_hourly(store, "BTCUSDT", START, AS_OF)
+    _ingest(store, "BTCUSDT", "2024-01")
+    assert archive_ready(store, AS_OF).ready is True
+
+
+def test_archive_ready_ignores_refused_and_unknown_candles(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    put_hourly(store, "BTCUSDT", START, AS_OF)
+    f = ArchiveFile("BTCUSDT", "1h", "daily", "2024-01-07")
+    Manifest(store.root).append(
+        ManifestEntry(
+            url=f.url,
+            symbol="BTCUSDT",
+            interval="1h",
+            kind="daily",
+            period="2024-01-07",
+            status="refused",
+            zip_sha256=None,
+            rows=0,
+            first_open=None,
+            last_open=None,
+            detail="bad checksum",
+            recorded_at=AS_OF,
+        )
+    )
+    assert archive_ready(store, AS_OF).ready is False  # refused is not ingested
     late = ResearchStore(tmp_path / "late")
     put_hourly(late, "BTCUSDT", START, AS_OF)
+    _ingest(late, "BTCUSDT")
     month = late.read_month("1h", "BTCUSDT", "2024-01")
     assert month is not None
-    month.loc[month.index[-1], "known_at"] = pd.Timestamp(AS_OF + timedelta(hours=2))
+    sunday = pd.to_datetime(month["open_time"], utc=True) >= AS_OF - timedelta(days=1)
+    month.loc[sunday, "known_at"] = pd.Timestamp(AS_OF + timedelta(hours=2))
     late.write_klines("1h", "BTCUSDT", "2024-01", month)
-    assert archive_ready(late, AS_OF).ready is False  # the last candle was published late
+    assert archive_ready(late, AS_OF).ready is False  # no Sunday candle known by as_of
 
 
 def test_archive_ready_after_24h_with_95_percent_lists_stragglers(tmp_path: Path) -> None:
     store = ResearchStore(tmp_path)
     for i in range(19):
         put_hourly(store, _sym(i), AS_OF - timedelta(days=3), AS_OF)
+        _ingest(store, _sym(i))
+    # Sunday's daily file not ingested yet (candles from an earlier file only)
     put_hourly(store, "LATEUSDT", AS_OF - timedelta(days=3), AS_OF - timedelta(hours=5))
     early = archive_ready(store, AS_OF, AS_OF + timedelta(hours=4))
     assert early.ready is False and early.missing == ["LATEUSDT"]

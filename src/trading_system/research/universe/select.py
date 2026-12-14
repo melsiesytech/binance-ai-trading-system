@@ -25,8 +25,8 @@ Rules the spec leaves open (recorded in D-48 and D-52):
   and the pair's own book minutes cover at least 80% of them (else Corwin-Schultz).
 - Backfill skips stored weeks (``load_selection`` still verifies them); ``verify`` recomputes
   them and reports mismatches without rewriting. ``archive_ready`` guards a live selection:
-  every candidate's last complete day must be stored, or at least 95% of them once the week
-  is more than 24 h old (the stragglers are reported).
+  every candidate needs a candle on the last complete day and that day's archive file ingested,
+  or at least 95% of them once the week is more than 24 h old (the stragglers are reported).
 - The sha256 covers the decisions and the metrics rounded to 10 significant digits
   (UNIVERSE_CODE_VERSION 9.1), so float noise between platforms does not change it.
 - The CLI selects the current week live at ``as_of`` = Monday 00:00 UTC by default; backfill
@@ -54,8 +54,10 @@ from trading_system.domain.events import SystemEvent
 from trading_system.intelligence.fundamentals import announcements
 from trading_system.persistence.ledger import Ledger
 from trading_system.research.config import UniverseConfig
+from trading_system.research.data.archive import ArchiveFile
 from trading_system.research.data.fetch import Fetch
 from trading_system.research.data.store import ResearchStore
+from trading_system.research.data.sync import Manifest
 from trading_system.research.universe.metrics import PairHistory, PairMetrics, StopFn
 
 UNIVERSE_CODE_VERSION = "9.1"
@@ -307,10 +309,13 @@ class ArchiveReadiness:
 def archive_ready(
     store: ResearchStore, as_of: datetime, now: datetime | None = None
 ) -> ArchiveReadiness:
-    """Ready when the last complete UTC day before ``as_of`` (Sunday for a Monday) is fully
-    stored and known (24 candles) for every candidate (symbols with a 1h candle known in the 7
-    days before ``as_of``). Once ``now`` is more than ARCHIVE_LATE_AFTER past the week's start,
-    at least ARCHIVE_QUORUM of the candidates is enough; the rest are listed in ``missing``
+    """Ready when, for every candidate (symbols with a 1h candle known in the 7 days before
+    ``as_of``), at least one 1h candle known by ``as_of`` falls on the last complete UTC day
+    (Sunday for a Monday) and that day's archive file (its daily file or the monthly file
+    covering it) is ingested in the manifest. Missing hours inside an ingested day are the
+    data-quality rule's job (D-48), not readiness. Once ``now`` is more than
+    ARCHIVE_LATE_AFTER past the week's start, at least ARCHIVE_QUORUM of the candidates is
+    enough; the rest are listed in ``missing``
     and in the week's report. No candidates: not ready."""
     at = _utc(as_of)
     clock = _utc(now, "now") if now is not None else at
@@ -329,8 +334,19 @@ def archive_ready(
         ).fetchall()
     finally:
         con.close()
-    full = {str(s) for s, n in rows if int(n) == 24}
-    missing = [s for s in names if s not in full]
+    with_candle = {str(s) for s, n in rows if int(n) >= 1}
+    manifest = Manifest(store.root)
+    day_s, month_s = day.date().isoformat(), day.strftime("%Y-%m")
+
+    def ingested(symbol: str) -> bool:
+        files = (
+            ArchiveFile(symbol, "1h", "daily", day_s),
+            ArchiveFile(symbol, "1h", "monthly", month_s),
+        )
+        return any(manifest.ingested(f.url) is not None for f in files)
+
+    ready_names = {s for s in with_candle if ingested(s)}
+    missing = [s for s in names if s not in ready_names]
     late = clock - week_start(at) > ARCHIVE_LATE_AFTER
     quorum = (len(names) - len(missing)) / len(names) >= ARCHIVE_QUORUM
     return ArchiveReadiness(not missing or (late and quorum), day.date(), len(names), missing)

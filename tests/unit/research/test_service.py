@@ -12,7 +12,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from research.helpers import ArchiveWorld, kline_zip, put_hourly
+from research.helpers import ArchiveWorld, kline_zip, mark_ingested, put_hourly
 from trading_system.domain.events import SystemEvent
 from trading_system.ops.alerts import Alert
 from trading_system.ops.config import Daily, Every, OpsConfig, load_ops_config
@@ -110,6 +110,7 @@ def _history(store: ResearchStore, end: datetime = WEEK) -> None:
     for s in ("AAAUSDT", "BBBUSDT"):
         put_hourly(store, s, START, WEEK)
     put_hourly(store, "BTCUSDT", START, end)
+    mark_ingested(store, ["AAAUSDT", "BBBUSDT"] + (["BTCUSDT"] if end == WEEK else []))
 
 
 # --- schedules ---------------------------------------------------------------------------
@@ -155,6 +156,7 @@ def test_universe_job_waits_for_archive(env: Env) -> None:
     sched._jobs = [j for j in sched._jobs if j.name == "universe"]  # noqa: SLF001
     assert [r.ok for r in sched.tick(NOW)] == [False]
     put_hourly(env.store, "BTCUSDT", WEEK - timedelta(hours=3), WEEK)
+    mark_ingested(env.store, ["BTCUSDT"])
     assert sched.tick(NOW + timedelta(minutes=10)) == []  # waits for the retry interval
     [done] = sched.tick(NOW + timedelta(minutes=31))
     assert done.ok, done.summary
@@ -416,6 +418,7 @@ def test_archive_update_walks_the_store_once_per_run(
 def test_universe_job_selects_after_24h_with_stragglers_in_the_report(env: Env) -> None:
     for i in range(19):
         put_hourly(env.store, f"S{i:02d}USDT", START, WEEK)
+        mark_ingested(env.store, [f"S{i:02d}USDT"])
     put_hourly(env.store, "LATEUSDT", START, WEEK - timedelta(hours=5))
     symbols = [f"S{i:02d}USDT" for i in range(19)] + ["LATEUSDT"]
     info = {"symbols": [{"symbol": s, "status": "TRADING"} for s in symbols]}

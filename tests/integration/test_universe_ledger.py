@@ -10,7 +10,7 @@ from typing import Any
 
 import pandas as pd
 import pytest
-from research.helpers import ArchiveWorld, FakeFetch, kline_zip, put_hourly
+from research.helpers import ArchiveWorld, FakeFetch, kline_zip, mark_ingested, put_hourly
 
 import trading_system.__main__ as cli
 from trading_system.persistence.db import make_engine
@@ -47,6 +47,7 @@ def _store(root: Path) -> ResearchStore:
     store = ResearchStore(root)
     for s in ("AAAUSDT", "BBBUSDT"):
         put_hourly(store, s, START, AS_OF)
+    mark_ingested(store, ["AAAUSDT", "BBBUSDT"])
     return store
 
 
@@ -54,6 +55,7 @@ def _live_store(root: Path) -> ResearchStore:
     """``_store`` plus the BTCUSDT reference pair that the archive-ready check looks at."""
     store = _store(root)
     put_hourly(store, "BTCUSDT", START, AS_OF)
+    mark_ingested(store, ["BTCUSDT"])
     return store
 
 
@@ -227,6 +229,7 @@ def test_cli_select_lists_archive_stragglers(
     store = _live_store(root)
     for i in range(18):
         put_hourly(store, f"S{i:02d}USDT", AS_OF - timedelta(days=3), AS_OF)
+        mark_ingested(store, [f"S{i:02d}USDT"])
     put_hourly(store, "LATEUSDT", AS_OF - timedelta(days=3), AS_OF - timedelta(hours=5))
     code, res = _run(capsys, "select", "--root", str(root), "--now", NOW.isoformat())
     assert code == 1 and res["missing"] == ["LATEUSDT"] and res["published"] is False

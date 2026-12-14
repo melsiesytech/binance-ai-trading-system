@@ -158,3 +158,31 @@ def put_hourly(
         existing = store.read_month("1h", symbol, month)
         merged = part if existing is None else pd.concat([existing, part], ignore_index=True)
         store.write_klines("1h", symbol, str(month), merged)
+
+
+def mark_ingested(store: Any, symbols: Sequence[str], day: str = "2024-01-07") -> None:
+    """Record each symbol's 1h daily archive file for ``day`` as ingested in the manifest."""
+    from datetime import UTC, datetime
+
+    from trading_system.research.data.archive import ArchiveFile
+    from trading_system.research.data.sync import Manifest, ManifestEntry
+
+    manifest = Manifest(store.root)
+    for symbol in symbols:
+        f = ArchiveFile(symbol, "1h", "daily", day)
+        manifest.append(
+            ManifestEntry(
+                url=f.url,
+                symbol=symbol,
+                interval="1h",
+                kind="daily",
+                period=day,
+                status="ingested",
+                zip_sha256="0" * 64,
+                rows=24,
+                first_open=None,
+                last_open=None,
+                detail="",
+                recorded_at=datetime(2024, 1, 8, tzinfo=UTC),
+            )
+        )
