@@ -349,8 +349,9 @@ class PairHistory:
         """Median library 1R stop distance of entries known in the stop window."""
         end = _day_end(as_of)
         pooled = self._stop_series(stops)
-        idx = pd.DatetimeIndex(pooled.index)
-        pooled = pooled[(idx > end - pd.Timedelta(days=cfg.stop_window_days)) & (idx <= end)]
+        idx = pd.DatetimeIndex(pooled.index)  # the series' known_at
+        window = (idx > end - pd.Timedelta(days=cfg.stop_window_days)) & (idx <= _ts(as_of))
+        pooled = pooled[window]
         return float(pooled.median()) if len(pooled) else None
 
     # ---- evaluation ---------------------------------------------------------------------

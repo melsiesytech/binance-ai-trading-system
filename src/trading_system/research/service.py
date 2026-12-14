@@ -271,7 +271,7 @@ def _waiting_text(status: uni.ArchiveReadiness) -> str:
         return "waiting for archive: no candidate pairs stored yet"
     return (
         f"waiting for archive: {len(status.missing)} of {status.candidates} candidate pairs "
-        f"lack the complete 1h day {status.day}: {_names(status.missing)}"
+        f"have no ingested archive file for {status.day}: {_names(status.missing)}"
     )
 
 

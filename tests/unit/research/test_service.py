@@ -415,6 +415,13 @@ def test_archive_update_walks_the_store_once_per_run(
     assert walks == [env.root]
 
 
+def test_waiting_text_names_missing_archive_file(env: Env) -> None:
+    _history(env.store, end=WEEK - timedelta(hours=3))
+    result = env.jobs()["universe"].run(NOW)
+    assert "no ingested archive file for 2024-01-07" in result.summary
+    assert "complete 1h day" not in result.summary
+
+
 def test_universe_job_selects_after_24h_with_stragglers_in_the_report(env: Env) -> None:
     for i in range(19):
         put_hourly(env.store, f"S{i:02d}USDT", START, WEEK)

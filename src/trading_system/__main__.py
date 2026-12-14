@@ -805,8 +805,8 @@ def _research_universe_select_locked(args: argparse.Namespace, store: Any, cfg: 
                     json.dumps(
                         {
                             "error": f"archive not ready: {len(status.missing)} of "
-                            f"{status.candidates} candidate pairs lack the complete 1h day "
-                            f"{status.day}; run research data sync and retry",
+                            f"{status.candidates} candidate pairs have no ingested archive file "
+                            f"for {status.day}; run research data sync and retry",
                             "missing": status.missing,
                             "published": False,
                         }

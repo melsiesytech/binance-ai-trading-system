@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import timedelta
 from typing import Any
 
 from trading_system.research.universe.select import (
@@ -54,9 +55,11 @@ def report(
     late = sorted(stragglers)
     if late:
         notes.append(
-            f"Archive stragglers: {len(late)} candidate pair(s) had no complete last day in the "
-            "archive when this week was selected (selected more than 24 h late with at least "
-            "95% of candidates complete): " + ", ".join(pair_name(s) for s in late) + "."
+            f"Archive stragglers: {len(late)} candidate pair(s) had no ingested archive file for "
+            f"{sel.week - timedelta(days=1)} when this week was selected (selected more than "
+            "24 h late with at least 95% of candidates complete): "
+            + ", ".join(pair_name(s) for s in late)
+            + "."
         )
     return {
         "week": sel.week.isoformat(),

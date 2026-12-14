@@ -233,6 +233,7 @@ def test_cli_select_lists_archive_stragglers(
     put_hourly(store, "LATEUSDT", AS_OF - timedelta(days=3), AS_OF - timedelta(hours=5))
     code, res = _run(capsys, "select", "--root", str(root), "--now", NOW.isoformat())
     assert code == 1 and res["missing"] == ["LATEUSDT"] and res["published"] is False
+    assert "have no ingested archive file for 2024-01-07" in res["error"]
     late = (AS_OF + timedelta(hours=25)).isoformat()
     out = tmp_path / "rep"
     code, res = _run(capsys, "select", "--root", str(root), "--out", str(out), "--now", late)
