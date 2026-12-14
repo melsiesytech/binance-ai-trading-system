@@ -171,6 +171,25 @@ def test_ops_service() -> None:
     assert "./backups:/freqtrade/backups" in vols and "./reports:/freqtrade/reports" in vols
 
 
+def test_capture_service() -> None:
+    """Public market data only: no .env, no database, no ports. Writes the marketdata volume;
+    ops reads it (health.capture, health.disk) and never writes it."""
+    services = _compose()["services"]
+    svc = services["capture"]
+    assert svc["command"] == ["ops", "capture"]
+    assert svc["restart"] == "unless-stopped" and not svc.get("ports")
+    assert "env_file" not in svc
+    assert "DATABASE_URL" not in (svc.get("environment") or {})
+    assert "depends_on" not in svc
+    health = " ".join(str(c) for c in svc["healthcheck"]["test"])
+    assert "python -m trading_system ops capture-health" in health
+    assert svc["volumes"] == ["marketdata:/freqtrade/user_data/marketdata"]
+    assert "marketdata:/freqtrade/user_data/marketdata:ro" in services["ops"]["volumes"]
+    assert "marketdata" in _compose()["volumes"]
+    # the volume mount point exists in the image, owned by ftuser (else root-owned, unwritable)
+    assert "/freqtrade/user_data/marketdata" in (ROOT / "Dockerfile").read_text()
+
+
 def test_every_long_running_service_restarts() -> None:
     for name, svc in _compose()["services"].items():
         if name not in ("migrate", "app"):

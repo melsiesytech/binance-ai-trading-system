@@ -20,6 +20,7 @@ from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.intelligence.fundamentals import load_sources
 from trading_system.monitoring.health import check_health
 from trading_system.ops.alerts import CheckState
+from trading_system.ops.capture import capture_state
 from trading_system.ops.config import OpsConfig
 from trading_system.ops.disk import disk_state, usage_bytes
 from trading_system.persistence.ledger import Ledger
@@ -79,6 +80,7 @@ class HealthMonitor:
             "health.breaker": self._breaker,
             "health.backups": self._backups,
             "health.disk": self._disk,
+            "health.capture": self._capture,
         }
         out = self._database()
         try:
@@ -216,6 +218,12 @@ class HealthMonitor:
         return disk_state(
             usage_bytes(self._paths.marketdata_dir), md.budget_bytes, md.warn_fraction
         )
+
+    def _capture(self, now: datetime) -> CheckState:
+        """The capture sidecar's status file (read-only volume); unreadable is critical."""
+        path = self._paths.marketdata_dir / "capture" / "status.json"
+        status = json.loads(path.read_text()) if path.is_file() else None
+        return capture_state(status, now, self._cfg)
 
     def _backups(self, now: datetime) -> CheckState:
         problems = []

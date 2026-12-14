@@ -551,6 +551,73 @@ def _year_month(value: str) -> str:
     return value
 
 
+CAPTURE_COMMANDS = ("capture", "capture-health", "capture-report")
+
+
+def _capture(args: argparse.Namespace) -> int:
+    """The book-capture sidecar and its checks. Public market data only: no API keys, no
+    database, no .env (dispatched before ``_ops`` loads database settings)."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops import capture as cap
+    from trading_system.ops.config import load_ops_config
+
+    config_dir = _config_dir()
+    cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
+    root: Path = args.root if args.root is not None else cfg.marketdata.root
+    now = datetime.now(UTC)
+    if args.ops_command == "capture-health":
+        path = root / "capture" / "status.json"
+        try:
+            status = json.loads(path.read_text()) if path.is_file() else None
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"level": "critical", "detail": f"status: {type(exc).__name__}"}))
+            return 1
+        state = cap.capture_state(status, now, cfg)
+        print(json.dumps({"level": state.level, "detail": state.detail}))
+        return 1 if state.level == "critical" else 0
+    if args.ops_command == "capture-report":
+        end = now.replace(second=0, microsecond=0)
+        start = end - cfg.capture.uptime_window
+        uptime = cap.capture_uptime(root, start, end)
+        print(
+            json.dumps(
+                {
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "uptime": uptime,
+                    "target": float(cfg.capture.uptime_target),
+                    "meets_target": uptime >= float(cfg.capture.uptime_target),
+                }
+            )
+        )
+        return 0
+    return _capture_run(root, cfg, config_dir / "freqtrade" / "pairs.json")
+
+
+def _capture_run(root: Path, cfg: Any, allowlist: Path) -> int:  # pragma: no cover - service
+    import signal
+
+    from trading_system.ops import capture as cap
+
+    stop = {"now": False}
+
+    def _stop(signum: int, frame: object) -> None:
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    configure_logging("INFO", stream=sys.stderr)
+    cap.run_capture(
+        root,
+        cfg,
+        cap.websocket_source,
+        lambda: datetime.now(UTC),
+        lambda: cap.read_pairs(root, allowlist),
+        lambda: stop["now"],
+    )
+    return 0
+
+
 def _research_report(args: argparse.Namespace, store: Any, symbols: list[str] | None) -> int:
     from trading_system.research.data.quality import data_report
 
@@ -942,6 +1009,13 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--no-ping", action="store_true", help="skip the Freqtrade ping")
     rep = ops_sub.add_parser("report", help="write the daily report for one day")
     rep.add_argument("--date", required=True, help="YYYY-MM-DD (the owner's day)")
+    for name, text in (
+        ("capture", "run the book-capture sidecar (public market data, no keys, no database)"),
+        ("capture-health", "capture health check (exit 1 if critical)"),
+        ("capture-report", "capture uptime over the configured window"),
+    ):
+        cmd = ops_sub.add_parser(name, help=text)
+        cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
     calib = evid_sub.add_parser(
@@ -1014,6 +1088,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--universe-members and --symbols are mutually exclusive")
     if args.command == "research":
         return _research(args)
+    if args.command == "ops" and args.ops_command in CAPTURE_COMMANDS:
+        return _capture(args)
     if args.command == "ops":
         return _ops(args)
     if args.command == "db":

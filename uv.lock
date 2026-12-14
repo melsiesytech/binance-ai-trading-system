@@ -3417,6 +3417,7 @@ dependencies = [
     { name = "scipy" },
     { name = "sqlalchemy" },
     { name = "structlog" },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -3447,6 +3448,7 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.18.1" },
     { name = "sqlalchemy", specifier = ">=2.0.6" },
     { name = "structlog", specifier = ">=24" },
+    { name = "websockets", specifier = ">=13,<18" },
 ]
 
 [package.metadata.requires-dev]

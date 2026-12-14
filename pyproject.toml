@@ -17,6 +17,7 @@ dependencies = [
     "pyarrow>=18",
     "scipy>=1.18.1",
     "duckdb>=1.4,<2",
+    "websockets>=13,<18",
 ]
 
 [dependency-groups]
