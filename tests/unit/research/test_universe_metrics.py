@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -10,6 +13,7 @@ import pytest
 from trading_system.research.config import UniverseConfig, load_research_data_config
 from trading_system.research.universe.metrics import (
     PairMetrics,
+    StopFn,
     corwin_schultz,
     daily_from_hourly,
     eligibility,
@@ -19,7 +23,8 @@ from trading_system.research.universe.metrics import (
     pair_metrics,
     round_trip_cost,
 )
-from trading_system.strategies.registry import load_registry
+from trading_system.strategies.base import MAX_STOP_DISTANCE
+from trading_system.strategies.registry import RegistryItem, load_registry
 
 ROOT = Path(__file__).resolve().parents[3]
 AS_OF = datetime(2025, 6, 2, tzinfo=UTC)  # a Monday, 00:00 UTC
@@ -87,7 +92,7 @@ def _metrics(**kw: object) -> PairMetrics:
     return PairMetrics(**(base | kw))  # type: ignore[arg-type]
 
 
-def _constant_stops(value: float):  # type: ignore[no-untyped-def]
+def _constant_stops(value: float) -> StopFn:
     def fn(k1h: pd.DataFrame) -> pd.Series:
         return pd.Series(value, index=pd.DatetimeIndex(k1h["known_at"]))
 
@@ -254,7 +259,7 @@ def test_library_stop_distances_from_registry() -> None:
     assert set(registry) == {"trend-pullback", "range-reversion", "vol-breakout"}
     k = _k1h(AS_OF - timedelta(days=120), 24 * 120, seed=3)
     stops = library_stop_distances(registry)(k)
-    assert len(stops) > len(k)  # pooled: more than one strategy per candle
+    assert 0 < len(stops) < len(k)  # entry rows only
     assert isinstance(stops.index, pd.DatetimeIndex)
     assert stops.index.max() <= pd.Timestamp(AS_OF)
     assert np.isfinite(stops).all() and (stops > 0).all() and (stops < 1).all()
@@ -343,3 +348,65 @@ def test_universe_config_values() -> None:
     assert str(cfg.max_cost_to_stop) == "0.10"
     assert str(cfg.max_missing_share) == "0.001" and cfg.max_gap_hours == 6
     assert cfg.history_from.isoformat() == "2023-01-02"
+
+
+# --- fix round 1 ------------------------------------------------------------------------
+
+
+def _fake_registry(entry_every: int | None) -> Mapping[str, RegistryItem]:
+    """One fake strategy: entry every n-th row with a 3% stop; every 20th row carries a 20%
+    stop (fails the tradeable gate) and must never be pooled."""
+
+    def signals(features: pd.DataFrame, params: dict[str, float]) -> pd.DataFrame:
+        n = len(features)
+        pos = np.arange(n)
+        close = features["close"].to_numpy(float)
+        stop = np.where(pos % 20 == 0, close * 0.8, close * 0.97)
+        entry = np.zeros(n, dtype=bool) if entry_every is None else pos % entry_every == 0
+        return pd.DataFrame({"entry": entry, "stop": stop})
+
+    item = SimpleNamespace(spec=SimpleNamespace(signals=signals), params={})
+    return cast("Mapping[str, RegistryItem]", {"fake": item})
+
+
+def test_stop_distances_pool_entry_rows_only() -> None:
+    k = _k1h(AS_OF - timedelta(days=120), 24 * 120, seed=3)
+    stops = library_stop_distances(_fake_registry(10))(k)
+    assert 0 < len(stops) < len(k) / 10
+    assert np.allclose(stops.to_numpy(float), 0.03)
+    assert (stops <= MAX_STOP_DISTANCE).all()
+
+
+def test_real_registry_stops_are_entry_distances_within_cap() -> None:
+    registry = load_registry(ROOT / "config" / "strategies")
+    k = _k1h(AS_OF - timedelta(days=200), 24 * 200, seed=11)
+    stops = library_stop_distances(registry)(k)
+    assert len(stops) < len(k)  # entry rows only, not every candle
+    assert (stops > 0).all() and (stops <= MAX_STOP_DISTANCE).all()
+
+
+def test_pair_without_entries_is_insufficient() -> None:
+    cfg = _cfg()
+    k = _k1h(AS_OF - timedelta(days=400), 24 * 400)
+    m = pair_metrics(
+        "ABCUSDT", k, AS_OF, cfg, library_stop_distances(_fake_registry(None)), captured_spread=0.0
+    )
+    assert m.stop_distance is None and m.cost_to_stop is None
+    assert eligibility(m, cfg) == ["insufficient_data"]
+
+
+def test_young_pair_fails_listing_age_not_data_quality() -> None:
+    cfg = _cfg()
+    k = _k1h(AS_OF - timedelta(days=100), 24 * 100)
+    m = pair_metrics("ABCUSDT", k, AS_OF, cfg, _constant_stops(0.05), captured_spread=0.0002)
+    assert (m.missing_share, m.max_gap_hours) == (0.0, 0.0)
+    assert eligibility(m, cfg) == ["listing_age"]
+
+
+def test_median_volume_needs_full_window() -> None:
+    days = pd.DatetimeIndex([AS_OF - timedelta(days=i) for i in range(1, 30)])  # 29 days
+    d = pd.DataFrame({"quote_volume": 1e9, "known_at": days + pd.Timedelta(days=1)}, index=days)
+    assert median_daily_quote_volume(d, AS_OF, 30) is None
+    more = pd.DatetimeIndex([AS_OF - timedelta(days=i) for i in range(1, 31)])
+    d30 = pd.DataFrame({"quote_volume": 1e9, "known_at": more + pd.Timedelta(days=1)}, index=more)
+    assert median_daily_quote_volume(d30, AS_OF, 30) == 1e9

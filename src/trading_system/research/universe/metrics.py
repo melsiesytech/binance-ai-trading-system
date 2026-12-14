@@ -2,6 +2,18 @@
 listing age (restarting at a relisting), Corwin-Schultz spread, round-trip cost against the
 library's median 1R stop distance, and 1h data quality.
 
+Plan calls (for Task 10 to record in D-47/D-48; docs are not edited here):
+- "median 1R stop distance of the library's strategies" is the 1R of trades the library would
+  open: ``(close - stop) / close`` on entry-signal rows that pass the strategy's ``tradeable()``
+  gate (stop distance <= MAX_STOP_DISTANCE), pooled across strategies. No entries in the stop
+  window means no stop distance (insufficient_data, fail closed).
+- A relisting restarts the listing age when consecutive candles are more than
+  ``relist_gap_days`` apart (strictly greater, open to open).
+- STOP_WARMUP (90 days, a code constant) is fed to the strategies before the stop window.
+- The quality window starts at the later of its nominal start and the listing start, so a young
+  pair fails ``listing_age`` only, not also ``data_quality``.
+- The median volume needs ``volume_window_days`` complete days, else None (insufficient_data).
+
 Point in time: every metric uses only candles with ``known_at <= as_of``. Windows end at the
 last complete UTC day at or before ``as_of`` (the archive publishes complete days only).
 """
@@ -22,6 +34,7 @@ from trading_system.features.pipeline import build_features
 from trading_system.integrations.freqtrade.pipeline import resample_4h
 from trading_system.research.config import UniverseConfig
 from trading_system.research.data.quality import gap_report
+from trading_system.strategies.base import MAX_STOP_DISTANCE
 from trading_system.strategies.registry import RegistryItem
 
 StopFn = Callable[[pd.DataFrame], pd.Series]
@@ -29,8 +42,9 @@ SpreadSource = Literal["corwin_schultz", "capture"]
 
 DAY = timedelta(days=1)
 STOP_WARMUP = timedelta(days=90)
-"""History fed to the strategies before the stop window, so indicators (4h EMA200, ATR
-percentile) have settled; older candles are not passed (speed)."""
+"""History fed to the strategies before the stop window. Entry signals depend on the 90-day
+ATR percentile and the 4h EMA200, so it must stay at least 90 days; older candles are not
+passed (speed)."""
 
 _K = 3 - 2 * math.sqrt(2)
 
@@ -97,10 +111,11 @@ def corwin_schultz(daily: pd.DataFrame) -> pd.Series:
 
 
 def median_daily_quote_volume(daily: pd.DataFrame, as_of: datetime, days: int) -> float | None:
-    """Median quote volume of the complete days among the last ``days`` before ``as_of``."""
+    """Median quote volume of the last ``days`` complete days before ``as_of``; None unless
+    all ``days`` complete days are present."""
     end = _day_end(as_of)
     window = daily[(daily.index >= end - pd.Timedelta(days=days)) & (daily["known_at"] <= end)]
-    if window.empty:
+    if len(window) < days:
         return None
     return float(window["quote_volume"].median())
 
@@ -119,9 +134,10 @@ def listed_since(open_times: pd.Series, relist_gap: timedelta) -> datetime:
 
 
 def library_stop_distances(registry: Mapping[str, RegistryItem]) -> StopFn:
-    """Per candle and strategy, ``(close - stop) / close`` where ``0 < stop < close``, pooled
-    across the registry's strategies and indexed by the candle's ``known_at``. The stop is
-    each strategy's own ``signals`` stop on the shared feature pipeline (1R distance)."""
+    """1R stop distance ``(close - stop) / close`` of the trades the library would open: only
+    rows where a strategy's entry signal is True and its tradeable gate holds (``0 < stop <
+    close``, distance <= MAX_STOP_DISTANCE), pooled across strategies and indexed by the
+    candle's ``known_at``."""
     items = list(registry.values())
 
     def stops(k1h: pd.DataFrame) -> pd.Series:
@@ -135,8 +151,18 @@ def library_stop_distances(registry: Mapping[str, RegistryItem]) -> StopFn:
         at = pd.DatetimeIndex(pd.to_datetime(feats["known_at"], utc=True))
         parts: list[pd.Series] = []
         for item in items:
-            stop = item.spec.signals(feats, item.params)["stop"].to_numpy(float)
-            ok = np.isfinite(stop) & (stop > 0) & (stop < close)
+            sig = item.spec.signals(feats, item.params)
+            stop = sig["stop"].to_numpy(float)
+            entry = sig["entry"].to_numpy(bool)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                dist = (close - stop) / close
+            ok = (
+                entry
+                & np.isfinite(stop)
+                & (stop > 0)
+                & (stop < close)
+                & (dist <= MAX_STOP_DISTANCE)
+            )
             parts.append(pd.Series((close[ok] - stop[ok]) / close[ok], index=at[ok]))
         return pd.concat(parts).sort_index(kind="stable")
 
@@ -200,7 +226,9 @@ def pair_metrics(
     stop = float(pooled.median()) if len(pooled) else None
     cost_to_stop = cost / stop if cost is not None and stop else None
 
-    q_start = (end - pd.Timedelta(days=cfg.quality_window_days)).to_pydatetime()
+    q_start = max(
+        end - pd.Timedelta(days=cfg.quality_window_days), pd.Timestamp(since)
+    ).to_pydatetime()
     report = gap_report(k["open_time"], "1h", q_start, end.to_pydatetime())
     return PairMetrics(
         symbol=symbol,
