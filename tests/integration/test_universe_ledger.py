@@ -313,3 +313,61 @@ def test_cli_backfill_empty_range_warns(wired: FakeFetch, tmp_path: Path, capsys
     assert code == 0 and res["weeks"] == 0 and res["warning"] == "no weeks in range"
     code, res = _run(capsys, *base, "--verify")
     assert code == 0 and res["verified"] == 0 and res["warning"] == "no weeks in range"
+
+
+def test_cli_select_publishes_a_stored_week_missing_from_current(
+    wired: FakeFetch, ledger: Ledger, tmp_path: Path, capsys: Any
+) -> None:
+    """Carried finding: a run that stopped between saving and publishing the current week is
+    finished by the next `select` (record and publish), never left with a stale current.json."""
+    root = tmp_path / "md"
+    store = _live_store(root)
+    from trading_system.research.universe.select import save_selection
+
+    live = LiveInputs(trading=frozenset({"AAAUSDT", "BTCUSDT"}), notices={})
+    sel = select_universe(
+        store,
+        AS_OF,
+        load_research_data_config(ROOT / "config" / "research" / "data.yaml").universe,
+        _stops,
+        live,
+    )
+    save_selection(store, sel)
+    out = tmp_path / "rep"
+    code, res = _run(
+        capsys, "select", "--root", str(root), "--out", str(out), "--now", NOW.isoformat()
+    )
+    assert code == 0, res
+    assert res["status"] == "already selected" and res["published"] is True
+    current = json.loads((root / "universe" / "current.json").read_text())
+    assert current["week"] == "2024-01-08" and current["sha256"] == sel.sha256
+    event = ledger.latest_event([KIND])
+    assert event is not None and event.payload["sha256"] == sel.sha256
+    assert (out / "2024-01-08.json").is_file()
+    assert wired.calls == []  # not selected again
+
+
+def test_cli_research_run_wires_the_configured_root(
+    wired: FakeFetch, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.ops.config import load_ops_config
+
+    got: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "_run_service", lambda scheduler: got.setdefault("s", scheduler))
+    assert cli.main(["research", "run"]) == 0
+    jobs = {j.name: j for j in got["s"]._jobs}  # noqa: SLF001
+    assert set(jobs) == {"archive_update", "universe"}
+    root = load_ops_config(ROOT / "config" / "ops" / "ops.yaml").marketdata.root
+    assert root == Path("user_data/marketdata")
+    monkeypatch.setattr(cli, "_ledger_from_settings", lambda: None)
+    assert cli.main(["research", "run"]) == 1
+
+
+def test_cli_research_root_defaults_to_ops_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    code = cli.main(["research", "data", "report", "--interval", "1h", "--out", "r"])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["symbols"] == 0 and Path(out["report"]).is_file()

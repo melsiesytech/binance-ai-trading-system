@@ -474,7 +474,7 @@ def _ops(args: argparse.Namespace) -> int:
         Path("user_data"),
         Path("backups"),
         Path("reports/daily"),
-        Path("user_data/marketdata"),
+        cfg.marketdata.root,  # health.disk and health.capture measure the configured root
     )
     ledger = Ledger(engine)
     if args.ops_command == "run":  # pragma: no cover - the long-running service
@@ -753,6 +753,8 @@ def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) ->
     live = uni.week_start(as_of) == current
     try:
         existing = uni.load_selection(store, uni.week_start(as_of).date())
+        if existing is not None and live and _unpublished(store, existing):
+            return _publish_stored_week(args, store, existing, now)
         if existing is not None:  # a stored week is never selected again
             print(
                 json.dumps(
@@ -793,6 +795,43 @@ def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) ->
         return _select_week(args, store, cfg, as_of, now, live=True, ledger=ledger)
     finally:
         engine.dispose()
+
+
+def _unpublished(store: Any, sel: Any) -> bool:
+    from trading_system.research.service import published
+
+    return bool(published(store) != (sel.week.isoformat(), sel.sha256))
+
+
+def _publish_stored_week(args: argparse.Namespace, store: Any, sel: Any, now: datetime) -> int:
+    """The current week is stored but ``current.json`` does not hold it (a run stopped between
+    saving and publishing): finish it (report, ledger, publish) without selecting again."""
+    from trading_system.research.service import finish_live_week
+    from trading_system.research.universe import select as uni
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        print(json.dumps({"error": "ledger unavailable: a live week needs it", "published": False}))
+        return 1
+    ledger, engine = opened
+    try:
+        finish_live_week(store, sel, ledger, args.out, now)
+    except uni.UniverseError as exc:
+        print(json.dumps({"error": str(exc), "published": False}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "week": sel.week.isoformat(),
+                "sha256": sel.sha256,
+                "status": "already selected",
+                "published": True,
+            }
+        )
+    )
+    return 0
 
 
 def _select_week(
@@ -904,11 +943,17 @@ def _iso_date(value: str) -> Any:
 def _research(args: argparse.Namespace) -> int:
     """Research data platform (Phase 9): public market data only, no keys, no orders."""
     from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops.config import load_ops_config
     from trading_system.research.data.store import ResearchStore
 
+    config_dir = _config_dir()
+    if args.research_command == "run":
+        return _research_run(config_dir)
+    if args.root is None:  # the configured market-data root, as capture and ops health use
+        args.root = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.root
     store = ResearchStore(args.root)
     if args.research_command == "universe":
-        return _research_universe(args, store, _config_dir())
+        return _research_universe(args, store, config_dir)
     symbols = (
         [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
         if (getattr(args, "symbols", None))
@@ -918,7 +963,49 @@ def _research(args: argparse.Namespace) -> int:
         return _research_report(args, store, symbols)
     if args.data_command == "verify":
         return _research_verify(args, store, symbols)
-    return _research_sync(args, store, symbols, _config_dir())
+    return _research_sync(args, store, symbols, config_dir)
+
+
+def _research_run(config_dir: Path) -> int:
+    """The research service: weekly universe and archive update jobs (Phase 9). Public market
+    data only; ledger as the app role; alerts to Telegram (send-only) or the log."""
+    import os
+
+    from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
+    from trading_system.ops.config import load_ops_config
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.data.store import ResearchStore
+    from trading_system.research.service import build_research_scheduler
+
+    cfg = load_research_data_config(config_dir / "research" / "data.yaml")
+    ops_cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, _engine = opened
+    alerter = Alerter(TelegramSink.from_env(os.environ) or LogSink(), ops_cfg.alert_repeat)
+    scheduler = build_research_scheduler(
+        cfg,
+        ops_cfg,
+        ResearchStore(ops_cfg.marketdata.root),
+        ledger,
+        _archive_fetch(),
+        _announcements_fetch(),
+        _universe_stops(),
+        Path("reports/universe"),
+        lambda alert: _notify(alerter, alert),
+    )
+    _run_service(scheduler)
+    return 0
+
+
+def _notify(alerter: Any, alert: Any) -> None:
+    alerter.send(alert)
+
+
+def _run_service(scheduler: Any) -> None:  # pragma: no cover - the long-running service
+    configure_logging("INFO", stream=sys.stderr)
+    scheduler.run_forever()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1042,6 +1129,9 @@ def main(argv: list[str] | None = None) -> int:
     legacy.add_argument("--reports", type=Path, required=True, help="e.g. reports/validation")
     research = sub.add_parser("research", help="research data platform (Phase 9)")
     research_sub = research.add_subparsers(dest="research_command", required=True)
+    research_sub.add_parser(
+        "run", help="run the research service: weekly universe and archive update jobs"
+    )
     data = research_sub.add_parser("data", help="archive sync, verification and gap report")
     data_sub = data.add_subparsers(dest="data_command", required=True)
     for name, text in (
@@ -1051,7 +1141,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         cmd = data_sub.add_parser(name, help=text)
         cmd.add_argument("--interval", required=True, choices=["1h", "1m"])
-        cmd.add_argument("--root", type=Path, default=Path("user_data/marketdata"))
+        cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
         cmd.add_argument("--symbols", default=None, help="comma separated, e.g. BTCUSDT,ETHUSDT")
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
         if name == "sync":
@@ -1087,7 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
         help="recompute the stored weeks in range; exit 1 on any mismatch; rewrites nothing",
     )
     for cmd in (usel, ubf):
-        cmd.add_argument("--root", type=Path, default=Path("user_data/marketdata"))
+        cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if getattr(args, "universe_members", False) and args.symbols:

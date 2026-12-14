@@ -100,6 +100,16 @@ def test_research_modules_need_95_percent_branch_coverage() -> None:
         "trading_system.strategies",
         "trading_system.portfolio",
         "trading_system.integrations.freqtrade.pipeline",
+        "trading_system.research",
     ):
         assert f"--cov={module}" in runs[0], module
     assert "--cov-branch" in runs[0]
+
+
+def test_smoke_script_imports_research_deps() -> None:
+    text = (ROOT / "scripts" / "docker_smoke.sh").read_text()
+    imports = next(line for line in text.splitlines() if "import duckdb" in line)
+    for module in ("duckdb", "websockets", "trading_system.research"):
+        assert module in imports, module
+    assert "duckdb.__version__" in imports and "websockets.__version__" in imports
+    assert "research data report --interval 1h --root /tmp/md --out /tmp/r" in text

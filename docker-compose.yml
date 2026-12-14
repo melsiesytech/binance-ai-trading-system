@@ -123,6 +123,29 @@ services:
       retries: 3
       start_period: 180s
 
+  # Research service (Phase 9): archive update every 6 h (checksum-verified, public
+  # data.binance.vision) and the weekly point-in-time universe, published to current.json
+  # for capture. Public market data only: no API keys and no .env (it holds the Freqtrade
+  # API secrets); the ledger as the app role; Telegram alerts are send-only. No ports.
+  # Research data only; never the trading allowlist.
+  research:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *app_database_url
+      POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["research", "run"]
+    volumes:
+      - marketdata:/freqtrade/user_data/marketdata
+      - ./reports:/freqtrade/reports
+
   # Daily ledger dump (postgres:17's own pg_dump) into ./backups on this computer,
   # verified, 14 kept. Dumps as the app role: it can read everything and change nothing.
   backup:

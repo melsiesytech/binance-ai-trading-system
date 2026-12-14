@@ -34,7 +34,7 @@ class OpsPaths:
     fundamentals_dir: Path
     announcements_cache: Path
     backups_dir: Path
-    marketdata_dir: Path = Path("user_data/marketdata")
+    marketdata_dir: Path
 
 
 def default_ping(url: str) -> bool:  # pragma: no cover - network

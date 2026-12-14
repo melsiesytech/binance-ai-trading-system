@@ -44,7 +44,7 @@ def layout(tmp_path: Path) -> Layout:
     con.execute("CREATE TABLE trades (id INTEGER)")
     con.commit()
     con.close()
-    return Layout(config, user, tmp_path / "backups", tmp_path / "reports")
+    return Layout(config, user, tmp_path / "backups", tmp_path / "reports", tmp_path / "md")
 
 
 def test_one_tick_runs_every_job(layout: Layout, tmp_path: Path) -> None:

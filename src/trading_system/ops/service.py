@@ -37,7 +37,7 @@ class Layout:
     user_data: Path
     backups: Path
     reports: Path
-    marketdata: Path = Path("user_data/marketdata")
+    marketdata: Path
 
     @property
     def paths(self) -> OpsPaths:

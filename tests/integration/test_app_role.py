@@ -90,7 +90,7 @@ def test_ops_health_flags_a_bot_running_as_the_owner(app_url: str) -> None:
 
     root = Path(__file__).resolve().parents[2]
     cfg = load_ops_config(root / "config/ops/ops.yaml")
-    paths = OpsPaths(root, root / "missing.json", root / "missing")
+    paths = OpsPaths(root, root / "missing.json", root / "missing", root / "md")
 
     def role_level(url: str) -> str:
         engine = make_engine(url)

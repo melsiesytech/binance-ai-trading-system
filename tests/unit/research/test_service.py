@@ -1,0 +1,319 @@
+"""The research service: the weekly universe job waits for Sunday's archive, selects once per
+week and always publishes the stored live week; the archive job alerts on every refusal."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from research.helpers import ArchiveWorld, kline_zip, put_hourly
+from trading_system.domain.events import SystemEvent
+from trading_system.ops.alerts import Alert
+from trading_system.ops.config import Daily, Every, OpsConfig, load_ops_config
+from trading_system.ops.scheduler import Job
+from trading_system.persistence.db import make_engine, run_migrations
+from trading_system.persistence.ledger import Ledger
+from trading_system.research.config import ResearchDataConfig, load_research_data_config
+from trading_system.research.data.store import ResearchStore
+from trading_system.research.service import build_research_scheduler, research_jobs
+from trading_system.research.universe.select import (
+    EVENT_KIND,
+    EXCHANGE_INFO_URL,
+    LiveInputs,
+    load_selection,
+    save_selection,
+    select_universe,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+START = datetime(2022, 12, 26, tzinfo=UTC)  # listed > 365 days before both weeks
+WEEK = datetime(2024, 1, 8, tzinfo=UTC)  # a Monday
+NOW = WEEK + timedelta(hours=4)  # the 04:00 UTC slot
+SYMBOLS = ("AAAUSDT", "BBBUSDT", "BTCUSDT")
+
+
+def _cfg() -> ResearchDataConfig:
+    return load_research_data_config(ROOT / "config" / "research" / "data.yaml")
+
+
+def _ops_cfg() -> OpsConfig:
+    return load_ops_config(ROOT / "config" / "ops" / "ops.yaml")
+
+
+def _stops(k1h: pd.DataFrame) -> pd.Series:
+    return pd.Series(0.05, index=pd.DatetimeIndex(pd.to_datetime(k1h["known_at"], utc=True)))
+
+
+def _announcements() -> Mapping[str, Any]:
+    article = {"title": "Binance Will Delist XYZ", "code": "x", "releaseDate": 1704067200000}
+    return {"success": True, "data": {"catalogs": [{"catalogId": 161, "articles": [article]}]}}
+
+
+@pytest.fixture
+def ledger(tmp_path: Path) -> Ledger:
+    url = f"sqlite:///{tmp_path / 'l.db'}"
+    run_migrations(url)
+    return Ledger(make_engine(url))
+
+
+@pytest.fixture
+def world() -> ArchiveWorld:
+    w = ArchiveWorld()
+    info = {"symbols": [{"symbol": s, "status": "TRADING"} for s in SYMBOLS]}
+    w.responses[EXCHANGE_INFO_URL] = json.dumps(info).encode()
+    return w
+
+
+class Env:
+    def __init__(self, tmp_path: Path, ledger: Ledger, fetch: ArchiveWorld) -> None:
+        self.root = tmp_path / "md"
+        self.store = ResearchStore(self.root)
+        self.reports = tmp_path / "reports"
+        self.ledger = ledger
+        self.fetch = fetch
+        self.alerts: list[Alert] = []
+        self.ops_cfg = _ops_cfg()
+
+    def jobs(self, ops_cfg: OpsConfig | None = None) -> dict[str, Job]:
+        jobs = research_jobs(
+            _cfg(),
+            ops_cfg or self.ops_cfg,
+            self.store,
+            self.ledger,
+            self.fetch,
+            _announcements,
+            _stops,
+            self.reports,
+        )
+        return {j.name: j for j in jobs}
+
+    def events(self) -> list[SystemEvent]:
+        got = self.ledger.recorded_since(SystemEvent, START, kind=EVENT_KIND)
+        return list(got)
+
+    def current(self) -> dict[str, Any]:
+        return dict(json.loads((self.root / "universe" / "current.json").read_text()))
+
+
+@pytest.fixture
+def env(tmp_path: Path, ledger: Ledger, world: ArchiveWorld) -> Env:
+    return Env(tmp_path, ledger, world)
+
+
+def _history(store: ResearchStore, end: datetime = WEEK) -> None:
+    for s in ("AAAUSDT", "BBBUSDT"):
+        put_hourly(store, s, START, WEEK)
+    put_hourly(store, "BTCUSDT", START, end)
+
+
+# --- schedules ---------------------------------------------------------------------------
+
+
+def test_schedules_section_loads() -> None:
+    s = _cfg().schedules
+    assert set(s) == {"archive_update", "universe"}
+    assert s["archive_update"] == Every(timedelta(minutes=360))
+    assert isinstance(s["universe"], Daily) and s["universe"].at == "04:00"
+    assert s["universe"].tz.utcoffset(NOW) == timedelta(0)
+
+
+def test_schedules_must_name_both_jobs() -> None:
+    raw = _cfg().model_dump(by_alias=True, mode="python")
+    raw["schedules"] = {"universe": {"at": "04:00", "tz": "UTC"}}
+    with pytest.raises(ValueError, match="schedules"):
+        ResearchDataConfig.model_validate(raw)
+
+
+# --- universe job ------------------------------------------------------------------------
+
+
+def test_universe_job_waits_for_archive(env: Env) -> None:
+    _history(env.store, end=WEEK - timedelta(hours=3))  # Sunday's daily file not in yet
+    sched = build_research_scheduler(
+        _cfg(),
+        env.ops_cfg,
+        env.store,
+        env.ledger,
+        env.fetch,
+        _announcements,
+        _stops,
+        env.reports,
+        env.alerts.append,
+    )
+    universe = env.jobs()["universe"]
+    result = universe.run(NOW)
+    assert result.ok is False and "waiting for archive" in result.summary
+    assert not (env.root / "universe").exists() and env.events() == []
+    assert EXCHANGE_INFO_URL not in env.fetch.calls  # nothing fetched, nothing decided
+    # through the scheduler: not ok, so retried; once Sunday is stored it selects
+    sched._jobs = [j for j in sched._jobs if j.name == "universe"]  # noqa: SLF001
+    assert [r.ok for r in sched.tick(NOW)] == [False]
+    put_hourly(env.store, "BTCUSDT", WEEK - timedelta(hours=3), WEEK)
+    assert sched.tick(NOW + timedelta(minutes=10)) == []  # waits for the retry interval
+    [done] = sched.tick(NOW + timedelta(minutes=31))
+    assert done.ok, done.summary
+    assert env.current()["week"] == "2024-01-08"
+
+
+def test_universe_job_selects_once_per_week(env: Env) -> None:
+    _history(env.store)
+    universe = env.jobs()["universe"]
+    first = universe.run(NOW)
+    assert first.ok, first.summary
+    sel = load_selection(env.store, WEEK.date())
+    assert sel is not None and sel.live
+    assert env.current() == {
+        "week": "2024-01-08",
+        "pairs": ["AAA/USDT", "BBB/USDT", "BTC/USDT"],
+        "sha256": sel.sha256,
+    }
+    assert (env.reports / "2024-01-08.md").is_file() and (env.reports / "2024-01-08.json").is_file()
+    [info] = [a for a in first.alerts if a.key == "research.universe"]
+    assert info.level == "info" and "in: AAA/USDT, BBB/USDT, BTC/USDT" in info.text
+    assert "out: none" in info.text
+    [event] = env.events()
+    assert event.payload["sha256"] == sel.sha256 and event.payload["week"] == "2024-01-08"
+    calls = list(env.fetch.calls)
+    again = universe.run(NOW + timedelta(days=1))
+    assert again.ok and "already selected" in again.summary and not again.alerts
+    assert len(env.events()) == 1
+    assert env.fetch.calls == calls  # nothing fetched again
+
+
+def test_universe_job_publishes_a_stored_week_missing_from_current(env: Env) -> None:
+    """A crash between saving the week and publishing it: the next run records and publishes
+    the stored week, never leaving current.json on last week."""
+    _history(env.store)
+    live = LiveInputs(trading=frozenset(SYMBOLS), notices={})
+    sel = select_universe(env.store, WEEK, _cfg().universe, _stops, live)
+    save_selection(env.store, sel)
+    stale = {"week": "2024-01-01", "pairs": ["ETH/USDT"], "sha256": "0" * 64}
+    (env.root / "universe" / "current.json").write_text(json.dumps(stale))
+    result = env.jobs()["universe"].run(NOW)
+    assert result.ok, result.summary
+    assert "published" in result.summary
+    assert env.current()["week"] == "2024-01-08" and env.current()["sha256"] == sel.sha256
+    [event] = env.events()
+    assert event.payload["sha256"] == sel.sha256
+    assert (env.reports / "2024-01-08.json").is_file()
+    assert EXCHANGE_INFO_URL not in env.fetch.calls  # the stored week is not reselected
+    # already recorded, only current.json lost: published again, not recorded twice
+    (env.root / "universe" / "current.json").unlink()
+    assert env.jobs()["universe"].run(NOW + timedelta(hours=1)).ok
+    assert env.current()["sha256"] == sel.sha256 and len(env.events()) == 1
+
+
+def test_universe_job_never_publishes_a_stored_past_selection(env: Env) -> None:
+    _history(env.store)
+    save_selection(env.store, select_universe(env.store, WEEK, _cfg().universe, _stops))
+    result = env.jobs()["universe"].run(NOW)
+    assert result.ok is False and "not a live selection" in result.summary
+    assert [a.level for a in result.alerts] == ["critical"]
+    assert env.events() == [] and not (env.root / "universe" / "current.json").exists()
+    assert not env.reports.exists()
+
+
+def test_universe_job_fetch_failure_publishes_nothing(env: Env) -> None:
+    _history(env.store)
+    del env.fetch.responses[EXCHANGE_INFO_URL]
+    result = env.jobs()["universe"].run(NOW)
+    assert result.ok is False and "exchangeInfo" in result.summary
+    assert [a.level for a in result.alerts] == ["critical"]
+    assert not (env.root / "universe").exists() and env.events() == []
+
+
+def test_universe_job_reports_in_and_out_against_last_week(env: Env) -> None:
+    _history(env.store)
+    prev = WEEK - timedelta(days=7)
+    old = select_universe(
+        env.store, prev, _cfg().universe, _stops, LiveInputs(frozenset({"AAAUSDT"}), {})
+    )
+    save_selection(env.store, old)
+    env.fetch.responses[EXCHANGE_INFO_URL] = json.dumps(
+        {"symbols": [{"symbol": s, "status": "TRADING"} for s in ("BBBUSDT", "BTCUSDT")]}
+    ).encode()
+    result = env.jobs()["universe"].run(NOW)
+    assert result.ok, result.summary
+    [info] = result.alerts
+    assert "in: BBB/USDT, BTC/USDT" in info.text and "out: AAA/USDT (not_trading)" in info.text
+
+
+# --- archive job -------------------------------------------------------------------------
+
+
+def _month(w: ArchiveWorld, symbol: str, interval: str, month: str, rows: int = 24) -> str:
+    start = datetime.fromisoformat(month + "-01").replace(tzinfo=UTC)
+    return w.add(
+        symbol, interval, "monthly", month, kline_zip(symbol, interval, month, rows, start=start)
+    )
+
+
+def test_archive_update_syncs_1h_for_all_and_1m_for_members(env: Env) -> None:
+    _month(env.fetch, "AAAUSDT", "1h", "2024-01")
+    _month(env.fetch, "BBBUSDT", "1h", "2024-01")
+    _month(env.fetch, "AAAUSDT", "1m", "2024-01")
+    _month(env.fetch, "BBBUSDT", "1m", "2024-01")
+    job = env.jobs()["archive_update"]
+    first = job.run(NOW)
+    assert first.ok, first.summary
+    assert env.store.symbols("1h") == ["AAAUSDT", "BBBUSDT"]
+    assert env.store.symbols("1m") == []  # no universe members yet
+    assert "no universe members" in first.summary
+    _history(env.store)
+    live = LiveInputs(trading=frozenset({"AAAUSDT"}), notices={})
+    save_selection(env.store, select_universe(env.store, WEEK, _cfg().universe, _stops, live))
+    second = job.run(NOW + timedelta(hours=6))
+    assert second.ok, second.summary
+    assert env.store.symbols("1m") == ["AAAUSDT"]
+
+
+def test_archive_update_reports_refusals_as_alert(env: Env) -> None:
+    _month(env.fetch, "AAAUSDT", "1h", "2024-01")
+    data = kline_zip("BBBUSDT", "1h", "2024-01", 24, start=datetime(2024, 1, 1, tzinfo=UTC))
+    bad = env.fetch.add(
+        "BBBUSDT", "1h", "monthly", "2024-01", data, checksum=b"0" * 64 + b"  x.zip\n"
+    )
+    result = env.jobs()["archive_update"].run(NOW)
+    assert result.ok is False
+    [alert] = result.alerts
+    assert alert.level == "critical" and alert.key == "research.archive_update"
+    assert bad in alert.text and "refused" in alert.text
+    assert env.store.months("1h", "BBBUSDT") == []
+    assert env.store.months("1h", "AAAUSDT") == ["2024-01"]  # the others still synced
+
+
+def test_archive_update_listing_failure_is_critical(env: Env) -> None:
+    result = env.jobs()["archive_update"].run(NOW)  # the archive lists no symbols at all
+    assert result.ok is False
+    [alert] = result.alerts
+    assert alert.level == "critical" and "listing" in alert.text
+
+
+def test_archive_update_stops_at_the_budget(env: Env) -> None:
+    _month(env.fetch, "AAAUSDT", "1h", "2024-01")
+    md = env.ops_cfg.marketdata.model_copy(update={"budget_bytes": 10})
+    tight = env.ops_cfg.model_copy(update={"marketdata": md})
+    result = env.jobs(tight)["archive_update"].run(NOW)
+    assert result.ok is False
+    [alert] = result.alerts
+    assert alert.level == "critical" and "budget" in alert.text
+    assert env.store.symbols("1h") == []
+
+
+def test_archive_update_symbol_error_is_reported(env: Env) -> None:
+    _month(env.fetch, "AAAUSDT", "1h", "2024-01")
+    _month(env.fetch, "BBBUSDT", "1h", "2024-01")
+    from trading_system.research.data.archive import listing_url
+
+    del env.fetch.responses[listing_url("data/spot/monthly/klines/BBBUSDT/1h/", delimiter=False)]
+    result = env.jobs()["archive_update"].run(NOW)
+    assert result.ok is False
+    [alert] = result.alerts
+    assert "BBBUSDT" in alert.text
+    assert env.store.months("1h", "AAAUSDT") == ["2024-01"]

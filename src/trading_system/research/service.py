@@ -1,0 +1,262 @@
+"""The research service (``python -m trading_system research run``): two scheduled jobs.
+
+``archive_update`` syncs the checksum-verified archive every few hours: 1h klines for every
+USDT symbol and 1m klines for every pair ever selected (``config/research/data.yaml``
+``archive.intervals``). Any refused file, unlistable symbol or budget stop makes the run not
+ok with a critical alert naming them.
+
+``universe`` selects the current week once, live, at Monday 00:00 UTC:
+
+- the week is stored and ``universe/current.json`` holds it: nothing to do ("already
+  selected");
+- the week is stored but not published (a crash between saving and publishing): its report
+  is written if missing, it is recorded in the ledger if it is not, and it is published. A
+  stored week is never selected again;
+- the reference pair's last day before the week is not stored yet: not ok, "waiting for
+  archive"; the scheduler retries it, nothing is fetched or decided;
+- else: live inputs are fetched, the week is selected, saved, reported, recorded and then
+  published (``current.json`` last, so a published week is always a recorded one), with an
+  info alert listing the pairs in and out. A failure publishes nothing (fail closed).
+
+Public market data only: no API keys. The universe is research data; it never changes the
+trading allowlist.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from trading_system.ops.alerts import Alert
+from trading_system.ops.config import OpsConfig
+from trading_system.ops.disk import BudgetExceeded, require_room
+from trading_system.ops.scheduler import Job, JobResult, Scheduler
+from trading_system.persistence.ledger import Ledger
+from trading_system.research.config import ResearchDataConfig
+from trading_system.research.data.archive import usdt_symbols
+from trading_system.research.data.fetch import Fetch, FetchError
+from trading_system.research.data.store import ResearchStore
+from trading_system.research.data.sync import Manifest, sync_symbol
+from trading_system.research.universe import select as uni
+from trading_system.research.universe.metrics import StopFn
+from trading_system.research.universe.report import render_markdown, report
+
+ARCHIVE_KEY = "research.archive_update"
+UNIVERSE_KEY = "research.universe"
+LIST_MAX = 20
+
+
+def _names(items: Sequence[str]) -> str:
+    shown = ", ".join(items[:LIST_MAX])
+    return shown + (f" (+{len(items) - LIST_MAX} more)" if len(items) > LIST_MAX else "")
+
+
+# ---- archive ----------------------------------------------------------------------------
+
+
+def archive_update(
+    cfg: ResearchDataConfig,
+    store: ResearchStore,
+    fetch: Fetch,
+    budget_bytes: int,
+    now: datetime,
+) -> JobResult:
+    """One sync pass over every configured interval. Not ok, with a critical alert, on any
+    refused file, symbol error, listing failure or budget stop."""
+    manifest = Manifest(store.root)
+    downloaded = 0
+    refused: list[str] = []
+    errors: dict[str, str] = {}
+    notes: list[str] = []
+
+    def room(n: int) -> None:
+        require_room(store.root, budget_bytes, n)
+
+    for interval, spec in cfg.archive.intervals.items():
+        if spec.symbols == "all":
+            try:
+                symbols = usdt_symbols(fetch, cfg.archive.exclude_bases)
+            except FetchError as exc:
+                errors[f"{interval} listing"] = str(exc)
+                continue
+        else:
+            symbols = uni.universe_members(store)
+            if not symbols:
+                notes.append(f"{interval}: no universe members yet")
+                continue
+        for symbol in symbols:
+            try:
+                res = sync_symbol(fetch, store, manifest, symbol, interval, spec.since, now, room)
+            except BudgetExceeded as exc:
+                text = f"archive update stopped at the disk budget: {exc}"
+                return JobResult(False, text, [Alert("critical", ARCHIVE_KEY, text)])
+            except (FetchError, ValueError) as exc:
+                errors[f"{symbol} {interval}"] = str(exc)
+                continue
+            downloaded += res.downloaded
+            refused += res.refused
+    summary = f"{downloaded} files ingested, {len(refused)} refused, {len(errors)} errors"
+    if notes:
+        summary += "; " + "; ".join(notes)
+    if not refused and not errors:
+        return JobResult(True, summary)
+    parts = []
+    if refused:
+        parts.append(f"refused (checksum or parse; not written): {_names(refused)}")
+    if errors:
+        parts.append("errors: " + _names([f"{k}: {v}" for k, v in sorted(errors.items())]))
+    text = "Research archive update: " + "; ".join(parts)
+    return JobResult(False, summary, [Alert("critical", ARCHIVE_KEY, text)])
+
+
+# ---- universe ---------------------------------------------------------------------------
+
+
+def published(store: ResearchStore) -> tuple[str, str] | None:
+    """``(week, sha256)`` of ``universe/current.json``, or None when absent or unreadable."""
+    path = store.root / "universe" / "current.json"
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+        return str(body["week"]), str(body["sha256"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _recorded(ledger: Ledger, sel: uni.UniverseSelection) -> bool:
+    event = ledger.latest_event([uni.EVENT_KIND])
+    return (
+        event is not None
+        and event.payload.get("week") == sel.week.isoformat()
+        and event.payload.get("sha256") == sel.sha256
+    )
+
+
+def _in_out(r: Mapping[str, Any]) -> str:
+    if r["previous_week"] is None:  # the first week: every selected pair is new
+        entered = [s["pair"] for s in r["selected"]]
+    else:
+        entered = [e["pair"] for e in r["entered"]]
+    left = [f"{e['pair']} ({', '.join(e['reasons'])})" for e in r["left"]]
+    return f"in: {', '.join(entered) or 'none'}; out: {', '.join(left) or 'none'}"
+
+
+def finish_live_week(
+    store: ResearchStore,
+    sel: uni.UniverseSelection,
+    ledger: Ledger,
+    reports_dir: Path,
+    now: datetime,
+) -> Alert:
+    """Report (if missing), record (if not recorded) and publish a stored live week. Each step
+    is idempotent, so a run that crashed half way is completed, never repeated. Returns the
+    info alert with the pairs in and out. A past (non-live) week is refused before anything is
+    written or recorded."""
+    if not sel.live:
+        raise uni.UniverseError(f"week {sel.week} is not a live selection; not published")
+    previous = uni.load_selection(store, sel.week - timedelta(days=7))
+    r = report(sel, previous)
+    md, js = reports_dir / f"{sel.week}.md", reports_dir / f"{sel.week}.json"
+    if not (md.is_file() and js.is_file()):
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        js.write_text(json.dumps(r, indent=2))
+        md.write_text(render_markdown(r))
+    if not _recorded(ledger, sel):
+        uni.record_selection(ledger, sel, now)
+    uni.publish_current(store, sel)  # last: a published week is always a recorded one
+    text = (
+        f"Research universe week {sel.week}: {len(sel.selected)} pairs (research data, not the "
+        f"trading allowlist); {_in_out(r)}. Report: {md}"
+    )
+    return Alert("info", UNIVERSE_KEY, text)
+
+
+def universe_job(
+    cfg: ResearchDataConfig,
+    store: ResearchStore,
+    ledger: Ledger,
+    fetch: Fetch,
+    announcements_fetch: Callable[[], Mapping[str, Any]],
+    stops: StopFn,
+    reports_dir: Path,
+    now: datetime,
+) -> JobResult:
+    as_of = uni.week_start(now)
+    week = as_of.date()
+    try:
+        existing = uni.load_selection(store, week)
+        if existing is not None:
+            if published(store) == (week.isoformat(), existing.sha256):
+                return JobResult(True, f"week {week} already selected")
+            alert = finish_live_week(store, existing, ledger, reports_dir, now)
+            return JobResult(True, f"week {week} already selected; published", [alert])
+        if not uni.archive_ready(store, as_of):
+            return JobResult(
+                False,
+                f"waiting for archive: BTCUSDT 1h for the day before {week} is not stored yet",
+            )
+        inputs = uni.fetch_live_inputs(
+            fetch,
+            announcements_fetch,
+            uni.candidates(store, as_of),
+            now,
+            timedelta(days=cfg.universe.notice_lookback_days),
+        )
+        sel = uni.select_universe(store, as_of, cfg.universe, stops, inputs)
+        uni.save_selection(store, sel)  # refuses an empty live selection
+        alert = finish_live_week(store, sel, ledger, reports_dir, now)
+    except uni.UniverseError as exc:
+        text = f"Research universe week {week} not published: {exc}"
+        return JobResult(False, text, [Alert("critical", UNIVERSE_KEY, text)])
+    return JobResult(True, f"week {week}: {len(sel.selected)} pairs published", [alert])
+
+
+# ---- wiring -----------------------------------------------------------------------------
+
+
+def research_jobs(
+    cfg: ResearchDataConfig,
+    ops_cfg: OpsConfig,
+    store: ResearchStore,
+    ledger: Ledger,
+    fetch: Fetch,
+    announcements_fetch: Callable[[], Mapping[str, Any]],
+    stops: StopFn,
+    reports_dir: Path,
+) -> list[Job]:
+    """The archive job first: on a start both are due, and the selection needs fresh data."""
+    budget = ops_cfg.marketdata.budget_bytes
+    s = cfg.schedules
+    return [
+        Job(
+            "archive_update",
+            s["archive_update"],
+            lambda now: archive_update(cfg, store, fetch, budget, now),
+        ),
+        Job(
+            "universe",
+            s["universe"],
+            lambda now: universe_job(
+                cfg, store, ledger, fetch, announcements_fetch, stops, reports_dir, now
+            ),
+        ),
+    ]
+
+
+def build_research_scheduler(
+    cfg: ResearchDataConfig,
+    ops_cfg: OpsConfig,
+    store: ResearchStore,
+    ledger: Ledger,
+    fetch: Fetch,
+    announcements_fetch: Callable[[], Mapping[str, Any]],
+    stops: StopFn,
+    reports_dir: Path,
+    notify: Callable[[Alert], None],
+) -> Scheduler:
+    jobs = research_jobs(
+        cfg, ops_cfg, store, ledger, fetch, announcements_fetch, stops, reports_dir
+    )
+    return Scheduler(jobs, ledger, notify=notify, tick=ops_cfg.tick)

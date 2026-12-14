@@ -6,12 +6,13 @@ import re
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from trading_system.domain.versions import SemVer
+from trading_system.ops.config import Schedule, parse_schedule
 
 MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
@@ -57,10 +58,26 @@ class UniverseConfig(_Strict):
     history_from: date
 
 
+JOBS = frozenset({"archive_update", "universe"})
+
+
 class ResearchDataConfig(_Strict):
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, populate_by_name=True, arbitrary_types_allowed=True
+    )
+
     version: SemVer
     archive: ArchiveConfig
     universe: UniverseConfig
+    schedules: dict[str, Schedule]
+    """The research service's jobs: daily at a time, or every N minutes (ops.yaml syntax)."""
+
+    @field_validator("schedules", mode="before")
+    @classmethod
+    def _schedules(cls, v: Any) -> dict[str, Schedule]:
+        if not isinstance(v, dict) or set(v) != JOBS:
+            raise ValueError(f"schedules must be exactly {sorted(JOBS)}")
+        return {str(k): s if not isinstance(s, dict) else parse_schedule(s) for k, s in v.items()}
 
 
 def load_research_data_config(path: Path) -> ResearchDataConfig:
