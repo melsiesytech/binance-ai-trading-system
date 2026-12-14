@@ -9,10 +9,9 @@ import pandas as pd
 
 from trading_system.features import indicators as ind
 from trading_system.features.state.frames import Frames
-from trading_system.features.state.registry import FeatureDef, Timeframe, register
+from trading_system.features.state.registry import TF_HOURS, FeatureDef, register
 
 SLOPE_WINDOWS = (24, 168, 720)
-_TF_HOURS: dict[Timeframe, int] = {"1h": 1, "4h": 4, "1d": 24}
 _EMA_WARMUP = 200  # candles of the timeframe; EMA200 is the slowest
 _ADX_WARMUP = 27  # first valid ADX is row 26 (measured; see test_warmup_matches_first_valid_row)
 
@@ -46,7 +45,7 @@ for _n in SLOPE_WINDOWS:
             _n,
         )
     )
-for _tf, _h in _TF_HOURS.items():
+for _tf, _h in TF_HOURS.items():
     register(
         FeatureDef(
             f"st_ema_stack_{_tf}",
@@ -91,7 +90,7 @@ for _tf in ("1h", "4h"):
             f"Consecutive {_tf} candles with the current non-zero st_ema_stack_{_tf} sign "
             "(0 when the stack is 0; NaN in warm-up).",
             "st_ema_stack_*",
-            _first_visible(_TF_HOURS[_tf], _EMA_WARMUP),
+            _first_visible(TF_HOURS[_tf], _EMA_WARMUP),
         )
     )
 
@@ -142,7 +141,7 @@ def compute_trend(frames: Frames, columns: Collection[str]) -> pd.DataFrame:
             slope, r2 = ols_slope_r2(np.log(df["close"]), n)
             out[f"st_slope_{n}"], out[f"st_r2_{n}"] = slope, r2
     stacks: dict[str, pd.Series] = {}
-    for tf, hours in _TF_HOURS.items():
+    for tf, hours in TF_HOURS.items():
         wants_stack = {f"st_ema_stack_{tf}", "st_ema_stack_sum", f"st_trend_age_{tf}"} & set(
             columns
         )
@@ -159,7 +158,7 @@ def compute_trend(frames: Frames, columns: Collection[str]) -> pd.DataFrame:
     for stack_tf, series in stacks.items():
         out[f"st_ema_stack_{stack_tf}"] = series
     if "st_ema_stack_sum" in columns:
-        out["st_ema_stack_sum"] = pd.concat([stacks[tf] for tf in _TF_HOURS], axis=1).sum(
-            axis=1, min_count=len(_TF_HOURS)
+        out["st_ema_stack_sum"] = pd.concat([stacks[tf] for tf in TF_HOURS], axis=1).sum(
+            axis=1, min_count=len(TF_HOURS)
         )
     return pd.DataFrame({c: out[c] for c in columns if c in out}, index=df.index)

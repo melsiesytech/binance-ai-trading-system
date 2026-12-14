@@ -19,6 +19,7 @@ Dimension = Literal[
     "structure", "trend", "momentum", "volume", "volatility", "liquidity", "context"
 ]
 Timeframe = Literal["1h", "4h", "1d"]
+TF_HOURS: dict[Timeframe, int] = {"1h": 1, "4h": 4, "1d": 24}  # 1h candles per timeframe candle
 
 # Only these scopes can be computed by the Freqtrade side, so only they can be confirmed.
 CONFIRMABLE_SCOPES = frozenset({"pair", "reference"})

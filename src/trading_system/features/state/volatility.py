@@ -9,15 +9,14 @@ import pandas as pd
 
 from trading_system.features import indicators as ind
 from trading_system.features.state.frames import Frames
-from trading_system.features.state.registry import FeatureDef, Timeframe, register
+from trading_system.features.state.registry import TF_HOURS, FeatureDef, register
 
 RV_WINDOW = 24
 RANK_WINDOW = 2160  # 90 days of 1h candles
 VOV_WINDOW = 168
-_TF_HOURS: dict[Timeframe, int] = {"1h": 1, "4h": 4, "1d": 24}
 _LN2 = float(np.log(2.0))
 
-for _tf, _h in _TF_HOURS.items():
+for _tf, _h in TF_HOURS.items():
     register(
         FeatureDef(
             f"st_atr_pct_{_tf}",
@@ -123,7 +122,7 @@ def compute_volatility(frames: Frames, columns: Collection[str]) -> pd.DataFrame
     """The requested volatility columns, indexed like ``frames.df_1h``."""
     df = frames.df_1h
     out: dict[str, pd.Series] = {}
-    for tf, hours in _TF_HOURS.items():
+    for tf, hours in TF_HOURS.items():
         if f"st_atr_pct_{tf}" in columns:
             c = frames.candles(hours)
             atr = ind.atr(c["high"], c["low"], c["close"], 14)

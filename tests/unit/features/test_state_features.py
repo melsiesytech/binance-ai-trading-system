@@ -89,20 +89,39 @@ def test_feature_docs_current() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_build_state_refuses_unknown_and_research_only_columns() -> None:
+def test_build_state_refuses_unknown_and_research_only_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     df = synthetic_1h(300, 1)
     with pytest.raises(ValueError, match="unknown"):
         build_state(df, columns=["st_nope"])
     from trading_system.features.state import registry
 
-    registry.FEATURES["st_test_universe"] = registry.FeatureDef(
-        "st_test_universe", "context", "universe", "1h", "test", "test", 1
+    monkeypatch.setitem(
+        registry.FEATURES,
+        "st_test_universe",
+        registry.FeatureDef("st_test_universe", "context", "universe", "1h", "test", "test", 1),
     )
-    try:
-        with pytest.raises(ValueError, match="research-only"):
-            build_state(df, columns=["st_test_universe"])
-    finally:
-        del registry.FEATURES["st_test_universe"]
+    with pytest.raises(ValueError, match="research-only"):
+        build_state(df, columns=["st_test_universe"])
+
+
+def test_build_state_short_input_gives_nan_columns() -> None:
+    df = synthetic_1h(23, 5)
+    state = build_state(df)
+    assert state.index.equals(df.index)
+    for column, feature in FEATURES.items():
+        if feature.scope in CONFIRMABLE_SCOPES and feature.warmup > len(df):
+            assert state[column].isna().all(), column
+    assert state["st_ema_stack_1d"].isna().all()  # no complete 1d candle yet: no raise
+    assert state["st_adx14_1d"].isna().all()
+
+
+def test_build_state_empty_columns_returns_input_unchanged() -> None:
+    df = synthetic_1h(300, 6)
+    state = build_state(df, columns=[])
+    assert state.index.equals(df.index)
+    assert state.columns.tolist() == df.columns.tolist()
 
 
 def test_build_state_all_confirmable_by_default_and_subset() -> None:
