@@ -1,0 +1,342 @@
+{
+  "$defs": {
+    "BlockRef": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Args",
+          "type": "object"
+        },
+        "block": {
+          "enum": [
+            "atr_pct_rank_between",
+            "atr_stop",
+            "atr_trail",
+            "close_below_lower_band",
+            "donchian_breakout",
+            "donchian_exit",
+            "h4_trend_break",
+            "h4_uptrend",
+            "middle_band",
+            "min_quote_volume_24h",
+            "percent_stop",
+            "r_target",
+            "rsi_below",
+            "rsi_cross_down",
+            "rsi_cross_up",
+            "swing_low_stop",
+            "time_stop",
+            "volume_above_sma"
+          ],
+          "title": "Block",
+          "type": "string"
+        }
+      },
+      "required": [
+        "block"
+      ],
+      "title": "BlockRef",
+      "type": "object"
+    },
+    "Condition": {
+      "additionalProperties": false,
+      "properties": {
+        "feature": {
+          "title": "Feature",
+          "type": "string"
+        },
+        "op": {
+          "enum": [
+            "<",
+            "<=",
+            ">",
+            ">=",
+            "==",
+            "!="
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Value"
+        }
+      },
+      "required": [
+        "feature",
+        "op",
+        "value"
+      ],
+      "title": "Condition",
+      "type": "object"
+    },
+    "Entry": {
+      "additionalProperties": false,
+      "properties": {
+        "confirmations": {
+          "items": {
+            "$ref": "#/$defs/BlockRef"
+          },
+          "maxItems": 3,
+          "title": "Confirmations",
+          "type": "array"
+        },
+        "trigger": {
+          "$ref": "#/$defs/BlockRef"
+        }
+      },
+      "required": [
+        "trigger"
+      ],
+      "title": "Entry",
+      "type": "object"
+    },
+    "MarketState": {
+      "additionalProperties": false,
+      "properties": {
+        "conditions": {
+          "items": {
+            "$ref": "#/$defs/Condition"
+          },
+          "maxItems": 5,
+          "title": "Conditions",
+          "type": "array"
+        },
+        "description": {
+          "maxLength": 1000,
+          "minLength": 20,
+          "title": "Description",
+          "type": "string"
+        },
+        "regimes": {
+          "items": {
+            "$ref": "#/$defs/RegimeLabel"
+          },
+          "minItems": 1,
+          "title": "Regimes",
+          "type": "array"
+        }
+      },
+      "required": [
+        "regimes",
+        "description"
+      ],
+      "title": "MarketState",
+      "type": "object"
+    },
+    "ParamRange": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "title": "Default",
+          "type": "number"
+        },
+        "max": {
+          "title": "Max",
+          "type": "number"
+        },
+        "min": {
+          "title": "Min",
+          "type": "number"
+        }
+      },
+      "required": [
+        "default",
+        "min",
+        "max"
+      ],
+      "title": "ParamRange",
+      "type": "object"
+    },
+    "RegimeLabel": {
+      "enum": [
+        "TREND_UP",
+        "TREND_DOWN",
+        "RANGE",
+        "HIGH_VOLATILITY",
+        "LOW_VOLATILITY",
+        "BREAKOUT",
+        "STRESS",
+        "LOW_LIQUIDITY",
+        "UNCERTAIN"
+      ],
+      "title": "RegimeLabel",
+      "type": "string"
+    },
+    "Source": {
+      "additionalProperties": false,
+      "properties": {
+        "accessed": {
+          "format": "date",
+          "title": "Accessed",
+          "type": "string"
+        },
+        "citation": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Citation"
+        },
+        "title": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Title",
+          "type": "string"
+        },
+        "url": {
+          "anyOf": [
+            {
+              "format": "uri",
+              "maxLength": 2083,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        }
+      },
+      "required": [
+        "title",
+        "accessed"
+      ],
+      "title": "Source",
+      "type": "object"
+    }
+  },
+  "$id": "https://trading-system.local/schemas/strategy-grammar-1.0.json",
+  "additionalProperties": false,
+  "properties": {
+    "description": {
+      "maxLength": 2000,
+      "minLength": 1,
+      "title": "Description",
+      "type": "string"
+    },
+    "entry": {
+      "$ref": "#/$defs/Entry"
+    },
+    "evidence_label": {
+      "enum": [
+        "verified fact",
+        "recommendation",
+        "assumption",
+        "open question"
+      ],
+      "title": "Evidence Label",
+      "type": "string"
+    },
+    "exits": {
+      "items": {
+        "$ref": "#/$defs/BlockRef"
+      },
+      "minItems": 1,
+      "title": "Exits",
+      "type": "array"
+    },
+    "filters": {
+      "items": {
+        "$ref": "#/$defs/BlockRef"
+      },
+      "maxItems": 5,
+      "title": "Filters",
+      "type": "array"
+    },
+    "grammar": {
+      "const": "1.0",
+      "title": "Grammar",
+      "type": "string"
+    },
+    "key": {
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "title": "Key",
+      "type": "string"
+    },
+    "market_state": {
+      "$ref": "#/$defs/MarketState"
+    },
+    "mechanism": {
+      "maxLength": 2000,
+      "minLength": 40,
+      "title": "Mechanism",
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 100,
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "params": {
+      "minProperties": 1,
+      "patternProperties": {
+        "^[a-z][a-z0-9_]{0,31}$": {
+          "$ref": "#/$defs/ParamRange"
+        }
+      },
+      "title": "Params",
+      "type": "object"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/Source"
+      },
+      "minItems": 1,
+      "title": "Sources",
+      "type": "array"
+    },
+    "stop": {
+      "$ref": "#/$defs/BlockRef"
+    },
+    "version": {
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "title": "Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "grammar",
+    "key",
+    "name",
+    "version",
+    "description",
+    "mechanism",
+    "market_state",
+    "sources",
+    "evidence_label",
+    "entry",
+    "stop",
+    "exits",
+    "params"
+  ],
+  "title": "GrammarSpec",
+  "type": "object"
+}

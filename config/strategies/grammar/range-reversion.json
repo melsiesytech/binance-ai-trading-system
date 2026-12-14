@@ -1,0 +1,90 @@
+{
+  "description": "Buy a close below the lower Bollinger band when RSI is oversold in a range; exit at the middle band.",
+  "entry": {
+    "confirmations": [
+      {
+        "args": {
+          "level": "$rsi_oversold"
+        },
+        "block": "rsi_below"
+      }
+    ],
+    "trigger": {
+      "args": {
+        "period": "$bb_period",
+        "std": "$bb_std"
+      },
+      "block": "close_below_lower_band"
+    }
+  },
+  "evidence_label": "assumption",
+  "exits": [
+    {
+      "args": {
+        "period": "$bb_period",
+        "std": "$bb_std"
+      },
+      "block": "middle_band"
+    },
+    {
+      "args": {
+        "hours": "$max_hours"
+      },
+      "block": "time_stop"
+    }
+  ],
+  "filters": [],
+  "grammar": "1.0",
+  "key": "range-reversion",
+  "market_state": {
+    "conditions": [],
+    "description": "A sideways range without a directional trend on the 4h chart.",
+    "regimes": [
+      "RANGE"
+    ]
+  },
+  "mechanism": "In a range-bound market a close below the lower Bollinger band with oversold RSI is an overshoot that tends to revert to the middle band (baseline assumption, unvalidated).",
+  "name": "Range mean-reversion",
+  "params": {
+    "bb_period": {
+      "default": 20,
+      "max": 30,
+      "min": 15
+    },
+    "bb_std": {
+      "default": 2.0,
+      "max": 2.5,
+      "min": 1.8
+    },
+    "max_hours": {
+      "default": 48,
+      "max": 96,
+      "min": 24
+    },
+    "rsi_oversold": {
+      "default": 30,
+      "max": 35,
+      "min": 20
+    },
+    "swing": {
+      "default": 10,
+      "max": 20,
+      "min": 5
+    }
+  },
+  "sources": [
+    {
+      "accessed": "2026-12-14",
+      "citation": "docs/STRATEGY_BASELINES.md \u00a72",
+      "title": "Strategy baselines, section 2"
+    }
+  ],
+  "stop": {
+    "args": {
+      "atr_buffer": 0.5,
+      "lookback": "$swing"
+    },
+    "block": "swing_low_stop"
+  },
+  "version": "1.0.0"
+}
