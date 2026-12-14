@@ -47,6 +47,8 @@ from trading_system.research.universe.report import render_markdown, report
 ARCHIVE_KEY = "research.archive_update"
 UNIVERSE_KEY = "research.universe"
 LIST_MAX = 20
+LATE_AFTER = timedelta(hours=24)
+WAITING_KEY = "research.universe.waiting"
 
 
 def _names(items: Sequence[str]) -> str:
@@ -168,9 +170,31 @@ def finish_live_week(
     uni.publish_current(store, sel)  # last: a published week is always a recorded one
     text = (
         f"Research universe week {sel.week}: {len(sel.selected)} pairs (research data, not the "
-        f"trading allowlist); {_in_out(r)}. Report: {md}"
+        f"trading allowlist); {_in_out(r)}. "
+        f"Report: ./reports/universe/{sel.week}.md (the reports folder on the host)"
     )
     return Alert("info", UNIVERSE_KEY, text)
+
+
+def _late_warning(
+    week: Any,
+    text: str,
+    as_of: datetime,
+    now: datetime,
+    warned: dict[str, datetime] | None,
+    repeat_after: timedelta,
+) -> list[Alert]:
+    """One warning once the week is over a day old and still unselected; repeated only after
+    ``repeat_after`` (the alerter's repeat window), not on every 30-minute retry."""
+    if warned is None or now - as_of <= LATE_AFTER:
+        return []
+    last = warned.get(str(week))
+    if last is not None and now - last < repeat_after:
+        return []
+    warned[str(week)] = now
+    return [
+        Alert("warning", WAITING_KEY, f"Research universe week {week} not selected yet: {text}")
+    ]
 
 
 def universe_job(
@@ -182,6 +206,8 @@ def universe_job(
     stops: StopFn,
     reports_dir: Path,
     now: datetime,
+    warned: dict[str, datetime] | None = None,
+    repeat_after: timedelta = timedelta(hours=6),
 ) -> JobResult:
     as_of = uni.week_start(now)
     week = as_of.date()
@@ -193,9 +219,9 @@ def universe_job(
             alert = finish_live_week(store, existing, ledger, reports_dir, now)
             return JobResult(True, f"week {week} already selected; published", [alert])
         if not uni.archive_ready(store, as_of):
+            text = f"waiting for archive: BTCUSDT 1h for the day before {week} is not stored yet"
             return JobResult(
-                False,
-                f"waiting for archive: BTCUSDT 1h for the day before {week} is not stored yet",
+                False, text, _late_warning(week, text, as_of, now, warned, repeat_after)
             )
         inputs = uni.fetch_live_inputs(
             fetch,
@@ -228,6 +254,7 @@ def research_jobs(
 ) -> list[Job]:
     """The archive job first: on a start both are due, and the selection needs fresh data."""
     budget = ops_cfg.marketdata.budget_bytes
+    warned: dict[str, datetime] = {}
     s = cfg.schedules
     return [
         Job(
@@ -239,7 +266,16 @@ def research_jobs(
             "universe",
             s["universe"],
             lambda now: universe_job(
-                cfg, store, ledger, fetch, announcements_fetch, stops, reports_dir, now
+                cfg,
+                store,
+                ledger,
+                fetch,
+                announcements_fetch,
+                stops,
+                reports_dir,
+                now,
+                warned,
+                ops_cfg.alert_repeat,
             ),
         ),
     ]
@@ -254,9 +290,10 @@ def build_research_scheduler(
     announcements_fetch: Callable[[], Mapping[str, Any]],
     stops: StopFn,
     reports_dir: Path,
-    notify: Callable[[Alert], None],
+    notify: Callable[[Alert], object],
 ) -> Scheduler:
     jobs = research_jobs(
         cfg, ops_cfg, store, ledger, fetch, announcements_fetch, stops, reports_dir
     )
-    return Scheduler(jobs, ledger, notify=notify, tick=ops_cfg.tick)
+    # one archive pass can outlast several ticks: that is not a resume from sleep
+    return Scheduler(jobs, ledger, notify=notify, tick=ops_cfg.tick, detect_resume=False)

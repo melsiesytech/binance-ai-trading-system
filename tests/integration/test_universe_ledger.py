@@ -347,18 +347,43 @@ def test_cli_select_publishes_a_stored_week_missing_from_current(
     assert wired.calls == []  # not selected again
 
 
-def test_cli_research_run_wires_the_configured_root(
-    wired: FakeFetch, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from trading_system.ops.config import load_ops_config
+def _custom_root_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A copy of config/ whose ops.yaml marketdata.root is somewhere else."""
+    import shutil
 
+    import trading_system.integrations.freqtrade.launch as launch
+
+    cfg_dir = tmp_path / "config"
+    shutil.copytree(ROOT / "config", cfg_dir)
+    custom = tmp_path / "elsewhere"
+    ops = cfg_dir / "ops" / "ops.yaml"
+    ops.write_text(ops.read_text().replace("root: user_data/marketdata", f"root: {custom}"))
+    assert str(custom) in ops.read_text()
+    monkeypatch.setattr(launch, "_config_dir", lambda: cfg_dir)
+    return custom
+
+
+def test_cli_research_run_wires_the_configured_root(
+    wired: FakeFetch, ledger: Ledger, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import trading_system.research.service as service
+
+    custom = _custom_root_config(tmp_path, monkeypatch)
+    built: dict[str, Any] = {}
+    real = service.build_research_scheduler
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        built["store"] = args[2]
+        built["scheduler"] = real(*args, **kwargs)
+        return built["scheduler"]
+
+    monkeypatch.setattr(service, "build_research_scheduler", spy)
     got: dict[str, Any] = {}
     monkeypatch.setattr(cli, "_run_service", lambda scheduler: got.setdefault("s", scheduler))
     assert cli.main(["research", "run"]) == 0
+    assert built["store"].root == custom  # not the old user_data/marketdata default
     jobs = {j.name: j for j in got["s"]._jobs}  # noqa: SLF001
     assert set(jobs) == {"archive_update", "universe"}
-    root = load_ops_config(ROOT / "config" / "ops" / "ops.yaml").marketdata.root
-    assert root == Path("user_data/marketdata")
     monkeypatch.setattr(cli, "_ledger_from_settings", lambda: None)
     assert cli.main(["research", "run"]) == 1
 
@@ -366,8 +391,13 @@ def test_cli_research_run_wires_the_configured_root(
 def test_cli_research_root_defaults_to_ops_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any
 ) -> None:
+    """Without --root, `research` commands use ops.yaml marketdata.root: the ledger-free
+    `data report` reads a store at the custom root and sees its symbol, not the default's."""
+    custom = _custom_root_config(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
+    put_hourly(ResearchStore(custom), "AAAUSDT", START, START + timedelta(days=2))
     code = cli.main(["research", "data", "report", "--interval", "1h", "--out", "r"])
     assert code == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["symbols"] == 0 and Path(out["report"]).is_file()
+    assert out["symbols"] == 1 and Path(out["report"]).is_file()
+    assert not (tmp_path / "user_data" / "marketdata").exists()

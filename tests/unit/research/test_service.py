@@ -16,7 +16,7 @@ from research.helpers import ArchiveWorld, kline_zip, put_hourly
 from trading_system.domain.events import SystemEvent
 from trading_system.ops.alerts import Alert
 from trading_system.ops.config import Daily, Every, OpsConfig, load_ops_config
-from trading_system.ops.scheduler import Job
+from trading_system.ops.scheduler import Job, JobResult
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
 from trading_system.research.config import ResearchDataConfig, load_research_data_config
@@ -317,3 +317,54 @@ def test_archive_update_symbol_error_is_reported(env: Env) -> None:
     [alert] = result.alerts
     assert "BBBUSDT" in alert.text
     assert env.store.months("1h", "AAAUSDT") == ["2024-01"]
+
+
+def test_research_scheduler_does_not_report_a_long_job_as_a_resume(env: Env) -> None:
+    """archive_update can run for hours; the next tick must not warn "PC asleep"."""
+    _history(env.store)
+    clock = {"now": NOW}
+
+    def slow(now: datetime) -> JobResult:
+        clock["now"] = now + timedelta(hours=2)  # the job took two hours
+        return JobResult(True, "slow")
+
+    sched = build_research_scheduler(
+        _cfg(),
+        env.ops_cfg,
+        env.store,
+        env.ledger,
+        env.fetch,
+        _announcements,
+        _stops,
+        env.reports,
+        env.alerts.append,
+    )
+    sched._jobs = [Job("slow", Every(timedelta(days=9)), slow)]  # noqa: SLF001
+    sched.tick(NOW)
+    sched.tick(clock["now"])
+    assert env.alerts == [] and env.ledger.latest_event(["ops.resumed"]) is None
+
+
+def test_universe_job_warns_once_when_archive_is_over_a_day_late(env: Env) -> None:
+    _history(env.store, end=WEEK - timedelta(hours=3))
+    universe = env.jobs()["universe"]
+    early = universe.run(NOW)  # 4 h into the week: just waiting
+    assert early.ok is False and not early.alerts
+    late = NOW + timedelta(hours=21)  # 25 h into the week
+    first = universe.run(late)
+    [warn] = first.alerts
+    assert first.ok is False and warn.level == "warning" and "2024-01-08" in warn.text
+    again = universe.run(late + timedelta(minutes=30))
+    assert again.ok is False and not again.alerts  # within the repeat window
+    repeat = env.ops_cfg.alert_repeat
+    assert [a.level for a in universe.run(late + repeat + timedelta(minutes=1)).alerts] == [
+        "warning"
+    ]
+
+
+def test_universe_info_alert_gives_the_host_report_path(env: Env) -> None:
+    _history(env.store)
+    result = env.jobs()["universe"].run(NOW)
+    [info] = result.alerts
+    assert "./reports/universe/2024-01-08.md" in info.text
+    assert str(env.reports) not in info.text

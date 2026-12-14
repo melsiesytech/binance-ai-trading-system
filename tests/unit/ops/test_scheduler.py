@@ -200,3 +200,13 @@ def test_failed_daily_job_is_retried_after_the_retry_interval(ledger: Ledger) ->
     )
     run(s, T0 + timedelta(minutes=30), T0 + timedelta(hours=2), step=5 * MIN)
     assert calls == [T0 + timedelta(minutes=30), T0 + timedelta(minutes=60)]
+
+
+def test_resume_detection_can_be_switched_off(ledger: Ledger) -> None:
+    """A long-running job advances the clock past three ticks: with detect_resume off (the
+    research service) that is not a resume; the default still reports it."""
+    alerts: list[Alert] = []
+    s = Scheduler([], ledger, notify=alerts.append, detect_resume=False)
+    s.tick(T0)
+    s.tick(T0 + timedelta(hours=2))
+    assert alerts == [] and ledger.latest_event(["ops.resumed"]) is None

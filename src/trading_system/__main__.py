@@ -993,14 +993,10 @@ def _research_run(config_dir: Path) -> int:
         _announcements_fetch(),
         _universe_stops(),
         Path("reports/universe"),
-        lambda alert: _notify(alerter, alert),
+        alerter.send,
     )
     _run_service(scheduler)
     return 0
-
-
-def _notify(alerter: Any, alert: Any) -> None:
-    alerter.send(alert)
 
 
 def _run_service(scheduler: Any) -> None:  # pragma: no cover - the long-running service

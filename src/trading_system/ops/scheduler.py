@@ -46,15 +46,17 @@ class Scheduler:
         self,
         jobs: Sequence[Job],
         ledger: Ledger,
-        notify: Callable[[Alert], None],
+        notify: Callable[[Alert], object],
         tick: timedelta = timedelta(minutes=1),
         retry_after: timedelta = timedelta(minutes=30),
+        detect_resume: bool = True,
     ) -> None:
         self._jobs = list(jobs)
         self._ledger = ledger
         self._notify = notify
         self._tick = tick
         self._retry = retry_after
+        self._detect_resume = detect_resume  # off where one job may outlast several ticks
         self._memory: dict[str, datetime] = {}
         self._last_tick: datetime | None = None
 
@@ -97,7 +99,8 @@ class Scheduler:
         self._record(SystemEvent(recorded_at=now, kind="ops.started"))
 
     def tick(self, now: datetime) -> list[JobResult]:
-        self._resumed(now)
+        if self._detect_resume:
+            self._resumed(now)
         results = []
         for job in self._jobs:
             if not self._due(job, now):
