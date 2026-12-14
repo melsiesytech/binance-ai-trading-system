@@ -303,7 +303,7 @@ docker compose exec research python -m trading_system research data report --int
 docker compose exec research python -m trading_system research universe backfill --from 2023-01-02
 docker compose exec research python -m trading_system research universe backfill --from 2023-01-02 --verify
 ```
-**Success looks like:** the first prints ONE JSON summary and exits 0: `{"weeks": n, "first": "<week>", "last": "<week>", "sizes": {"<week>": <pairs>, ...}}`, with a `warning` ("no weeks in range") if nothing was in range; weeks already stored are skipped and not listed, and it stops before the current week (that one is selected live, step 5). `--verify` recomputes the stored weeks, rewrites nothing and prints `{"verified": n, "mismatches": []}`; it exits 0 when `mismatches` is empty and 1 if any week differs. A week for a pair whose data is not stored yet is reported, not guessed.
+**Success looks like:** the first prints ONE JSON summary and exits 0: `{"weeks": n, "first": "<week>", "last": "<week>", "sizes": {"<week>": <pairs>, ...}}`, with a `warning` ("no weeks in range") if nothing was in range; weeks already stored are kept and counted in the summary but not recomputed, and it stops before the current week (that one is selected live, step 5). `--verify` recomputes the stored weeks, rewrites nothing and prints `{"verified": n, "mismatches": []}`; it exits 0 when `mismatches` is empty and 1 if any week differs. A week for a pair whose data is not stored yet is reported, not guessed.
 
 **5. This week's universe (live).** The `research` service does this by itself on Mondays; run it by hand to see the result now:
 ```powershell
