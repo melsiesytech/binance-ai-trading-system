@@ -469,7 +469,13 @@ def _ops(args: argparse.Namespace) -> int:
     risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
     telegram = TelegramSink.from_env(os.environ)
     alerter = Alerter(telegram or LogSink(), cfg.alert_repeat)
-    layout = Layout(config_dir, Path("user_data"), Path("backups"), Path("reports/daily"))
+    layout = Layout(
+        config_dir,
+        Path("user_data"),
+        Path("backups"),
+        Path("reports/daily"),
+        Path("user_data/marketdata"),
+    )
     ledger = Ledger(engine)
     if args.ops_command == "run":  # pragma: no cover - the long-running service
         configure_logging(settings.log_level, stream=sys.stderr)

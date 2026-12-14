@@ -81,7 +81,7 @@ def env(tmp_path: Path) -> dict[str, Any]:
         CFG,
         make_engine(url),
         ledger,
-        OpsPaths(fundamentals_dir=fund, announcements_cache=cache, backups_dir=backups),
+        OpsPaths(fund, cache, backups, tmp_path / "marketdata"),
         load_safety_settings({}),
         ping=lambda url: pings["ok"],
     )
@@ -114,8 +114,24 @@ def test_all_ok(env: dict[str, Any]) -> None:
         "health.emergency_stop",
         "health.breaker",
         "health.backups",
+        "health.disk",
     }
     assert set(got.values()) == {"ok"}, got
+
+
+def test_disk_over_budget_is_critical(env: dict[str, Any], tmp_path: Path) -> None:
+    md = tmp_path / "md"
+    md.mkdir()
+    (md / "f").write_bytes(b"x" * 10)
+    env["mon"]._paths = OpsPaths(env["fund"], env["cache"], env["backups"], marketdata_dir=md)
+    env["mon"]._cfg = CFG.model_copy(
+        update={"marketdata": CFG.marketdata.model_copy(update={"budget_bytes": 5})}
+    )
+    assert levels(env["mon"])["health.disk"] == "critical"
+
+
+def test_no_marketdata_yet_is_ok(env: dict[str, Any]) -> None:
+    assert levels(env["mon"])["health.disk"] == "ok"
 
 
 def test_bot_down_only_after_three_failed_pings(env: dict[str, Any]) -> None:
