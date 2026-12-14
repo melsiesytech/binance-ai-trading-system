@@ -99,6 +99,8 @@ def compute_reference(
     nan = np.full(len(df_1h), np.nan)
     out: dict[str, np.ndarray] = {c: nan for c in wanted}
     if reference_1h is not None and wanted:
+        if reference_1h["date"].duplicated().any():
+            raise ValueError("duplicate dates in the reference frame")
         ref_frames = Frames(reference_1h)
         if "st_btc_trend_state" in wanted:
             stack = compute_trend(ref_frames, ["st_ema_stack_4h"])["st_ema_stack_4h"]

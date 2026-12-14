@@ -18,7 +18,7 @@ from trading_system.features.state.registry import FeatureDef, register
 
 MIN_MEMBERS = 5
 CORR_WINDOW = 168
-_CHUNK = 1024
+_CHUNK_BUDGET = 1_000_000  # float64 values per chunk of the (chunk, symbols, window) array
 
 register(
     FeatureDef(
@@ -87,8 +87,9 @@ def _avg_corr(returns: np.ndarray, member: np.ndarray) -> np.ndarray:
     if t_len < CORR_WINDOW:
         return out
     windows = np.lib.stride_tricks.sliding_window_view(returns, CORR_WINDOW, axis=0)
-    for start in range(0, windows.shape[0], _CHUNK):
-        win = windows[start : start + _CHUNK]  # (chunk, symbols, window)
+    chunk = max(1, _CHUNK_BUDGET // (returns.shape[1] * CORR_WINDOW))
+    for start in range(0, windows.shape[0], chunk):
+        win = windows[start : start + chunk]  # (chunk, symbols, window)
         mu = win.mean(axis=-1, keepdims=True)
         sd = win.std(axis=-1, keepdims=True)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -111,6 +112,9 @@ def cross_section(
     frame with ``date`` and the three universe columns. ``members`` has ``date`` (1h candle
     open) and ``symbol`` for every (candle, member) pair."""
     symbols = list(panel)
+    for s in symbols:
+        if panel[s]["date"].duplicated().any():
+            raise ValueError(f"duplicate dates in the panel frame of {s}")
     names = ["st_xs_mom_rank_168", "st_breadth_h4_ema50", "st_avg_corr_168"]
     if not symbols:
         return {}
@@ -124,7 +128,7 @@ def cross_section(
     member = np.zeros((len(grid), len(symbols)), dtype=bool)
     keyed = members[members["symbol"].isin(symbols)]
     rows = grid.get_indexer(pd.DatetimeIndex(keyed["date"]))
-    cols = np.array([symbols.index(s) for s in keyed["symbol"]], dtype=int)
+    cols = pd.Index(symbols).get_indexer(pd.Index(keyed["symbol"]))
     ok = rows >= 0
     member[rows[ok], cols[ok]] = True
 

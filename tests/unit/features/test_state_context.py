@@ -166,38 +166,52 @@ def test_non_members_excluded() -> None:
 # --- calendar ---------------------------------------------------------------------------
 
 
-def test_calendar_window_bounds_and_known_at() -> None:
+_H = pd.Timedelta(hours=1)
+_OLD = pd.Timedelta(days=3)
+
+
+@pytest.mark.parametrize(
+    ("starts", "known", "rows"),
+    [
+        (2 * _H, None, range(20, 25)),  # start == close + 2 h: candle 20 still in
+        (2 * _H + pd.Timedelta(seconds=1), None, range(21, 25)),  # +1 s: candle 20 out
+        (-2 * _H, None, range(16, 21)),  # start == close - 2 h: candle 20 in
+        (-2 * _H - pd.Timedelta(seconds=1), None, range(16, 20)),  # -1 s: candle 20 out
+        (0 * _H, pd.Timedelta(minutes=1), range(21, 23)),  # known after candle 20 closed
+        (0 * _H, pd.Timedelta(0), range(20, 23)),  # known_at == close counts
+        (0 * _H, pd.Timedelta(hours=10), range(30, 30)),  # known after the window: never
+    ],
+)
+@pytest.mark.parametrize(
+    ("category", "column", "other"),
+    [
+        ("macro", "st_macro_window", "st_event_window"),
+        ("exchange", "st_event_window", "st_macro_window"),
+    ],
+)
+def test_calendar_window_bounds_and_known_at(
+    starts: pd.Timedelta,
+    known: pd.Timedelta | None,
+    rows: range,
+    category: str,
+    column: str,
+    other: str,
+) -> None:
     df = synthetic_1h(48, 1, taker=False)
-    close = df["date"] + pd.Timedelta(hours=1)
-    c = close.iloc[20]  # candle 20 closes at c
-    h = pd.Timedelta(hours=2)
-    s = pd.Timedelta(seconds=1)
-    old = c - pd.Timedelta(days=3)
+    c = (df["date"] + _H).iloc[20]  # candle 20 closes at c
     events = pd.DataFrame(
         {
-            "known_at": [old, old, old, old, c + pd.Timedelta(minutes=1), c],
-            "starts_at": [c + h, c + h + s, c - h, c - h - s, c + pd.Timedelta(minutes=30), c],
-            "category": ["macro", "macro", "exchange", "exchange", "macro", "exchange"],
+            "known_at": [c - _OLD if known is None else c + known],
+            "starts_at": [c + starts],
+            "category": [category],
         }
     )
     out = calendar_features(df, events)
     assert out.index.equals(df.index)
     assert list(out.columns) == ["st_macro_window", "st_event_window"]
-    # candle 20: macro at close+2h counts, the +1 s one and the late-announced one do not
-    assert out["st_macro_window"].iloc[20] == 1.0
-    assert (
-        out["st_event_window"].iloc[20] == 1.0
-    )  # exchange at close-2h and at close (known_at == close)
-    # candle 19 closes an hour earlier: the +2h macro event is 3 h away, +1s one too
-    c19 = close.iloc[19]
-    assert (c + h) - c19 == pd.Timedelta(hours=3)
-    assert out["st_macro_window"].iloc[19] == 0.0
-    # the exchange event at c - 2h - 1s is outside for candle 20 but inside for candle 19
-    assert out["st_event_window"].iloc[22] == 1.0  # close 2 h after c: event at c is in window
-    assert out["st_event_window"].iloc[23] == 0.0
-    # late-announced macro event (known_at c + 1 min) only counts for candles closing after that
-    assert out["st_macro_window"].iloc[21] == 1.0  # close c+1h >= known_at, event 30 min before
-    assert set(out["st_macro_window"].unique()) <= {0.0, 1.0}
+    assert set(np.flatnonzero(out[column].to_numpy() == 1.0)) == set(rows)
+    assert set(out[column].unique()) <= {0.0, 1.0}
+    assert (out[other] == 0.0).all()
 
 
 def test_calendar_empty_events_and_bad_category() -> None:
@@ -214,3 +228,15 @@ def test_calendar_empty_events_and_bad_category() -> None:
     )
     with pytest.raises(ValueError, match="category"):
         calendar_features(df, bad)
+
+
+def test_duplicate_dates_raise_naming_the_symbol() -> None:
+    df, ref = synthetic_1h(300, 1), synthetic_1h(300, 2)
+    dup_ref = pd.concat([ref, ref.iloc[[5]]], ignore_index=True)
+    with pytest.raises(ValueError, match="reference"):
+        build_state(df, reference_1h=dup_ref, columns=["st_rs_btc_168"])
+    panel = _panel(SYMBOLS[:5], 300)
+    members = _members(panel)
+    panel["C/USDT"] = pd.concat([panel["C/USDT"], panel["C/USDT"].iloc[[7]]], ignore_index=True)
+    with pytest.raises(ValueError, match="C/USDT"):
+        cross_section(panel, members)
