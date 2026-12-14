@@ -1,0 +1,7 @@
+# config/research/data.yaml (Phase 9). Provisional; plan's calls recorded as D-47.
+version: 1.0.0
+archive:
+  intervals:
+    "1h": {from: "2017-08", symbols: all}          # every USDT symbol, delisted included
+    "1m": {from: "2023-01", symbols: universe_members}
+  exclude_bases: [USDC, FDUSD, TUSD, BUSD, DAI, USDP, PAX, USDS, EUR, GBP, TRY, BRL, AEUR, EURI]

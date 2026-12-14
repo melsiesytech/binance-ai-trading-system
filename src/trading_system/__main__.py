@@ -536,6 +536,102 @@ def _ops(args: argparse.Namespace) -> int:
     return 0
 
 
+def _archive_fetch() -> Any:
+    """The network fetcher for the research archive; tests replace this with a fake."""
+    from trading_system.research.data.fetch import http_fetch  # pragma: no cover - network
+
+    return http_fetch  # pragma: no cover - network
+
+
+def _research(args: argparse.Namespace) -> int:
+    """Research data platform (Phase 9): public market data only, no keys, no orders."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops.config import load_ops_config
+    from trading_system.ops.disk import BudgetExceeded, require_room
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.data.archive import usdt_symbols
+    from trading_system.research.data.fetch import FetchError
+    from trading_system.research.data.quality import data_report
+    from trading_system.research.data.store import ResearchStore
+    from trading_system.research.data.sync import Manifest, sync_symbol, verify_period
+
+    config_dir = _config_dir()
+    cfg = load_research_data_config(config_dir / "research" / "data.yaml")
+    budget = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.budget_bytes
+    root: Path = args.root
+    store = ResearchStore(root)
+    now = datetime.now(UTC)
+    symbols = (
+        [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+        if (getattr(args, "symbols", None))
+        else None
+    )
+
+    if args.data_command == "report":
+        report = data_report(store, args.interval, now, symbols)
+        args.out.mkdir(parents=True, exist_ok=True)
+        path = args.out / f"data-report-{args.interval}.json"
+        path.write_text(json.dumps(report, indent=2))
+        print(json.dumps({"report": str(path), "symbols": len(report)}))
+        return 0
+
+    fetch = _archive_fetch()
+    manifest = Manifest(root)
+    if args.data_command == "verify":
+        if not args.period or symbols is None:
+            print(json.dumps({"error": "verify needs --period and --symbols"}))
+            return 1
+        results = [
+            verify_period(fetch, store, manifest, s, args.interval, args.period) for s in symbols
+        ]
+        print(json.dumps({"results": [r.__dict__ for r in results]}))
+        return 0 if all(r.match for r in results) else 1
+
+    spec = cfg.archive.intervals.get(args.interval)
+    if spec is None:
+        print(json.dumps({"error": f"interval {args.interval} is not configured"}))
+        return 1
+    errors: dict[str, str] = {}
+    try:
+        if symbols is None:
+            if spec.symbols != "all":
+                print(json.dumps({"error": f"{args.interval} needs --symbols (universe members)"}))
+                return 1
+            symbols = usdt_symbols(fetch, cfg.archive.exclude_bases)
+    except FetchError as exc:
+        print(json.dumps({"error": f"symbol listing failed: {exc}"}))
+        return 1
+    downloaded = skipped = 0
+    refused: list[str] = []
+    for symbol in symbols:
+        try:
+            res = sync_symbol(
+                fetch,
+                store,
+                manifest,
+                symbol,
+                args.interval,
+                args.since or spec.since,
+                now,
+                lambda n: require_room(root, budget, n),
+            )
+        except BudgetExceeded as exc:
+            print(json.dumps({"error": str(exc), "budget_stop": True, "downloaded": downloaded}))
+            return 1
+        except (FetchError, ValueError) as exc:  # a symbol that cannot be listed or parsed
+            errors[symbol] = str(exc)
+            continue
+        downloaded += res.downloaded
+        skipped += res.skipped
+        refused += res.refused
+    print(
+        json.dumps(
+            {"downloaded": downloaded, "skipped": skipped, "refused": refused, "errors": errors}
+        )
+    )
+    return 1 if refused or errors else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="trading_system")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -648,7 +744,28 @@ def main(argv: list[str] | None = None) -> int:
         "import-legacy", help="register pre-Phase-8 reports and holdout-log.jsonl"
     )
     legacy.add_argument("--reports", type=Path, required=True, help="e.g. reports/validation")
+    research = sub.add_parser("research", help="research data platform (Phase 9)")
+    research_sub = research.add_subparsers(dest="research_command", required=True)
+    data = research_sub.add_parser("data", help="archive sync, verification and gap report")
+    data_sub = data.add_subparsers(dest="data_command", required=True)
+    for name, text in (
+        ("sync", "download and store archive klines (checksum-verified)"),
+        ("verify", "re-download one file and compare it with the manifest"),
+        ("report", "gap and quality report per symbol"),
+    ):
+        cmd = data_sub.add_parser(name, help=text)
+        cmd.add_argument("--interval", required=True, choices=["1h", "1m"])
+        cmd.add_argument("--root", type=Path, default=Path("user_data/marketdata"))
+        cmd.add_argument("--symbols", default=None, help="comma separated, e.g. BTCUSDT,ETHUSDT")
+        if name == "sync":
+            cmd.add_argument("--from", dest="since", default=None, help="YYYY-MM")
+        if name == "verify":
+            cmd.add_argument("--period", required=True, help="YYYY-MM or YYYY-MM-DD")
+        if name == "report":
+            cmd.add_argument("--out", type=Path, default=Path("reports/data"))
     args = parser.parse_args(argv)
+    if args.command == "research":
+        return _research(args)
     if args.command == "ops":
         return _ops(args)
     if args.command == "db":

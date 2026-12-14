@@ -59,3 +59,64 @@ class FakeFetch:
         if url not in self.responses:
             raise NotFound(url)
         return self.responses[url]
+
+
+_NS = "http://s3.amazonaws.com/doc/2006-03-01/"
+
+
+class ArchiveWorld(FakeFetch):
+    """A fake data.binance.vision: ``add`` registers a zip, its CHECKSUM and the S3 listings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._periods: dict[tuple[str, str, str], list[str]] = {}
+
+    def add(
+        self,
+        symbol: str,
+        interval: str,
+        kind: str,
+        period: str,
+        data: bytes,
+        *,
+        checksum: bytes | None = None,
+    ) -> str:
+        from trading_system.research.data.archive import BASE_URL, listing_url
+
+        name = f"{symbol}-{interval}-{period}.zip"
+        url = f"{BASE_URL}/data/spot/{kind}/klines/{symbol}/{interval}/{name}"
+        self.responses[url] = data
+        self.responses[url + ".CHECKSUM"] = (
+            checksum if checksum is not None else checksum_body(data, name)
+        )
+        self._periods.setdefault((symbol, interval, kind), []).append(period)
+        prefix = f"data/spot/{kind}/klines/{symbol}/{interval}/"
+        keys = "".join(
+            f"<Contents><Key>{prefix}{symbol}-{interval}-{p}.zip</Key></Contents>"
+            for p in sorted(self._periods[(symbol, interval, kind)])
+        )
+        self.responses[listing_url(prefix, delimiter=False)] = (
+            f'<ListBucketResult xmlns="{_NS}">{keys}<IsTruncated>false</IsTruncated>'
+            "</ListBucketResult>"
+        ).encode()
+        # no daily/monthly listing yet for the other kind: an empty one
+        for other in ("monthly", "daily"):
+            op = f"data/spot/{other}/klines/{symbol}/{interval}/"
+            self.responses.setdefault(
+                listing_url(op, delimiter=False),
+                f'<ListBucketResult xmlns="{_NS}"><IsTruncated>false</IsTruncated>'
+                "</ListBucketResult>".encode(),
+            )
+        syms = sorted({s for s, _, k in self._periods if k == "monthly"})
+        common = "".join(
+            f"<CommonPrefixes><Prefix>data/spot/monthly/klines/{s}/</Prefix></CommonPrefixes>"
+            for s in syms
+        )
+        self.responses[listing_url("data/spot/monthly/klines/", delimiter=True)] = (
+            f'<ListBucketResult xmlns="{_NS}">{common}<IsTruncated>false</IsTruncated>'
+            "</ListBucketResult>"
+        ).encode()
+        return url
+
+    def downloads(self) -> list[str]:
+        return [c for c in self.calls if c.endswith(".zip")]
