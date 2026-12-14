@@ -21,6 +21,7 @@ configuration.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -49,6 +50,8 @@ from trading_system.intelligence.selection import load_evidence
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
 from trading_system.risk.service import RiskGate
+from trading_system.strategies.grammar.compile import registry_item
+from trading_system.strategies.grammar.model import GrammarSpec
 from trading_system.strategies.registry import load_registry, with_params
 
 # <root>/user_data/strategies/ConductorStrategy.py -> <root>/config
@@ -101,14 +104,28 @@ class ConductorStrategy(IStrategy):
 
     def _research_registry(self, registry: dict[str, Any]) -> dict[str, Any]:
         """``validate`` restricts a research run to one strategy and may vary its parameters
-        (config section ``trading_system_research``). Ignored outside research mode."""
+        (config section ``trading_system_research``). The section may carry ``grammar``, a
+        rule-block spec as JSON data: the registry is then that one spec (parsed by pydantic,
+        never imported or executed); a non-confirmable or invalid spec raises, so the backtest
+        does not start. Ignored outside research mode."""
         section = self.config.get("trading_system_research")
         if not self.research or not section:
             return registry
+        params = dict(section.get("params") or {})
+        grammar = section.get("grammar")
+        if grammar is not None:
+            doc = GrammarSpec.model_validate_json(json.dumps(grammar))
+            requested = section.get("strategy")
+            if requested is not None and requested != doc.key:
+                raise ValueError(f"strategy {requested!r} does not match grammar key {doc.key!r}")
+            item = registry_item(doc, params)
+            if not getattr(item.spec, "confirmable", False):
+                raise ValueError(f"grammar spec {doc.key!r} reads research-only features")
+            return {doc.key: item}
         key = section["strategy"]
         if key not in registry:
             raise ValueError(f"unknown strategy {key!r} in trading_system_research")
-        return {key: with_params(registry[key], dict(section.get("params") or {}))}
+        return {key: with_params(registry[key], params)}
 
     # --- start-up ------------------------------------------------------------------------
     RETRY_EVERY = timedelta(minutes=1)

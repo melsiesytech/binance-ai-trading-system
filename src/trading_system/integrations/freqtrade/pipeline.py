@@ -50,6 +50,7 @@ from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.domain.risk_inputs import MarketSnapshot
 from trading_system.domain.versions import ConfigVersion, ModelVersion
 from trading_system.features.pipeline import FEATURE_COLUMNS, FEATURE_SET_VERSION, build_features
+from trading_system.features.state import build_state
 from trading_system.intelligence.fundamentals import FundamentalsView
 from trading_system.intelligence.regime.rules import RULESET, RegimeConfig, classify, evidence_for
 from trading_system.intelligence.selection import Candidate, Evidence, rank, select, top
@@ -135,6 +136,7 @@ def analyse(
     """Features, regime, every strategy's signal columns (``<key>__<column>``) and the
     selected strategy per closed candle (``ts_selected``, '' when none)."""
     out = classify(build_features(df_1h, resample_4h(df_1h), reference_1h), regime_cfg)
+    out = _with_state(out, df_1h, registry, reference_1h)
     for key, item in registry.items():
         sig = item.spec.signals(out, item.params)
         for column in sig.columns:
@@ -151,6 +153,28 @@ def analyse(
             out.loc[i, COL_STOP] = row[sig_col(chosen, "stop")]
             out.loc[i, COL_TARGET] = row[sig_col(chosen, "target")]
     return out
+
+
+def _with_state(
+    out: pd.DataFrame,
+    df_1h: pd.DataFrame,
+    registry: Mapping[str, RegistryItem],
+    reference_1h: pd.DataFrame | None,
+) -> pd.DataFrame:
+    """Add the ``st_*`` columns the registry's specs read (grammar specs), merged on
+    ``date``. A research-only column makes ``build_state`` raise ``ValueError``: the caller
+    selects nothing (fail closed). Specs that read no state column change nothing."""
+    wanted: set[str] = set()
+    for item in registry.values():
+        features = getattr(item.spec, "features", None) or ()
+        wanted |= {c for c in features if str(c).startswith("st_")}
+    wanted -= set(out.columns)
+    if not wanted:
+        return out
+    state = build_state(df_1h, reference_1h=reference_1h, columns=sorted(wanted))
+    merged = out.merge(state[["date", *sorted(wanted)]], on="date", how="left", validate="1:1")
+    merged.index = out.index
+    return merged
 
 
 def _signals(row: Mapping[str, Any], registry: Iterable[str]) -> dict[str, dict[str, Any]]:

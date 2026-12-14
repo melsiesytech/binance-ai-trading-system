@@ -25,7 +25,7 @@ import hashlib
 import json
 import math
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -526,8 +526,10 @@ def run_backtest(
     *,
     params: dict[str, float] | None = None,
     fee: float = BASE_FEE,
+    grammar: Mapping[str, Any] | None = None,
 ) -> RunOutput:
-    """One research backtest of ConductorStrategy restricted to ``strategy_key``."""
+    """One research backtest of ConductorStrategy restricted to ``strategy_key``; with
+    ``grammar`` (a rule-block spec as data) it runs that spec instead of the module."""
     from freqtrade.enums import RunMode
     from freqtrade.optimize.backtesting import Backtesting
 
@@ -535,6 +537,9 @@ def run_backtest(
     from trading_system.domain.enums import RiskOutcome
 
     cfg = copy.deepcopy(base_config)
+    section: dict[str, Any] = {"strategy": strategy_key, "params": params or {}}
+    if grammar is not None:
+        section["grammar"] = dict(grammar)
     cfg.update(
         {
             "runmode": RunMode.BACKTEST,
@@ -543,7 +548,7 @@ def run_backtest(
             "fee": fee,
             "export": "none",
             "backtest_cache": "none",
-            "trading_system_research": {"strategy": strategy_key, "params": params or {}},
+            "trading_system_research": section,
         }
     )
     from freqtrade.configuration import TimeRange
@@ -614,10 +619,14 @@ class BacktestSpec:
     timerange: str
     params: dict[str, float] | None = None
     fee: float = BASE_FEE
+    grammar: Mapping[str, Any] | None = None
 
 
 def _run_spec(base_config: dict[str, Any], strategy_key: str, spec: BacktestSpec) -> RunOutput:
-    return run_backtest(base_config, strategy_key, spec.timerange, params=spec.params, fee=spec.fee)
+    extra: dict[str, Any] = {} if spec.grammar is None else {"grammar": spec.grammar}
+    return run_backtest(
+        base_config, strategy_key, spec.timerange, params=spec.params, fee=spec.fee, **extra
+    )
 
 
 def run_backtests(
