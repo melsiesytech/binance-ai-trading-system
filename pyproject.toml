@@ -16,6 +16,7 @@ dependencies = [
     "pandas>=3,<4",
     "pyarrow>=18",
     "scipy>=1.18.1",
+    "duckdb>=1.4,<2",
 ]
 
 [dependency-groups]
@@ -56,7 +57,7 @@ mypy_path = "src"
 packages = ["trading_system"]
 
 [[tool.mypy.overrides]]
-module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "freqtrade", "freqtrade.*", "scipy", "scipy.*"]
+module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "freqtrade", "freqtrade.*", "scipy", "scipy.*", "duckdb", "duckdb.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
