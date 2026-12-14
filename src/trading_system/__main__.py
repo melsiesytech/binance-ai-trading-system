@@ -670,7 +670,6 @@ def _aware(value: datetime | None, name: str) -> datetime | None:
 
 def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) -> int:
     from trading_system.research.universe import select as uni
-    from trading_system.research.universe.report import render_markdown, report
 
     now = _aware(args.now, "--now") or datetime.now(UTC)
     current = uni.week_start(now)
@@ -679,7 +678,63 @@ def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) ->
         print(json.dumps({"error": "--as-of is in the future"}))
         return 1
     live = uni.week_start(as_of) == current
-    stops = _universe_stops()
+    try:
+        existing = uni.load_selection(store, uni.week_start(as_of).date())
+        if existing is not None:  # a stored week is never selected again
+            print(
+                json.dumps(
+                    {
+                        "week": existing.week.isoformat(),
+                        "sha256": existing.sha256,
+                        "status": "already selected",
+                    }
+                )
+            )
+            return 0
+        if live and not uni.archive_ready(store, as_of):
+            print(
+                json.dumps(
+                    {
+                        "error": "archive not ready: the last complete day of the reference "
+                        "pair is not stored yet; run research data sync and retry",
+                        "published": False,
+                    }
+                )
+            )
+            return 1
+    except uni.UniverseError as exc:
+        print(json.dumps({"error": str(exc), "published": False}))
+        return 1
+    if not live:  # a past week is research data only: no ledger, nothing published
+        return _select_week(args, store, cfg, as_of, now, live=False, ledger=None)
+    opened = _ledger_from_settings()  # a live selection is ledgered before it is published
+    if opened is None:
+        print(
+            json.dumps(
+                {"error": "ledger unavailable: a live selection needs it", "published": False}
+            )
+        )
+        return 1
+    ledger, engine = opened
+    try:
+        return _select_week(args, store, cfg, as_of, now, live=True, ledger=ledger)
+    finally:
+        engine.dispose()
+
+
+def _select_week(
+    args: argparse.Namespace,
+    store: Any,
+    cfg: Any,
+    as_of: datetime,
+    now: datetime,
+    *,
+    live: bool,
+    ledger: Ledger | None,
+) -> int:
+    from trading_system.research.universe import select as uni
+    from trading_system.research.universe.report import render_markdown, report
+
     inputs = None
     try:
         if live:
@@ -690,8 +745,8 @@ def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) ->
                 now,
                 timedelta(days=cfg.notice_lookback_days),
             )
-        sel = uni.select_universe(store, as_of, cfg, stops, inputs)
-        uni.save_selection(store, sel)
+        sel = uni.select_universe(store, as_of, cfg, _universe_stops(), inputs)
+        uni.save_selection(store, sel)  # refuses an empty live selection
     except uni.UniverseError as exc:
         print(json.dumps({"error": str(exc), "published": False}))
         return 1
@@ -701,15 +756,8 @@ def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) ->
     md, js = args.out / f"{sel.week}.md", args.out / f"{sel.week}.json"
     js.write_text(json.dumps(r, indent=2))
     md.write_text(render_markdown(r))
-    opened = _ledger_from_settings()
-    if opened is None:
-        return 1  # nothing published without the ledger record
-    ledger, engine = opened
-    try:
+    if ledger is not None:
         uni.record_selection(ledger, sel, now)
-    finally:
-        engine.dispose()
-    if live:
         uni.publish_current(store, sel)
     print(
         json.dumps(
@@ -740,20 +788,36 @@ def _research_universe(args: argparse.Namespace, store: Any, config_dir: Path) -
         start: date = args.since or cfg.history_from
         last_past = (uni.week_start(now) - timedelta(days=7)).date()
         end = min(args.to or last_past, last_past)  # the current week is selected live only
+        if args.verify:
+            bad = uni.verify(store, cfg, _universe_stops(), start, end)
+            out: dict[str, Any] = {
+                "verified": len(uni.stored_weeks(store, start, end)),
+                "mismatches": [
+                    {
+                        "week": m.week.isoformat(),
+                        "stored_sha256": m.stored_sha256,
+                        "recomputed_sha256": m.recomputed_sha256,
+                    }
+                    for m in bad
+                ],
+            }
+            if not uni.weeks_in_range(start, end):
+                out["warning"] = "no weeks in range"
+            print(json.dumps(out))
+            return 1 if bad else 0
         sels = uni.backfill(store, cfg, _universe_stops(), start, end)
     except (ValueError, uni.UniverseError) as exc:
         print(json.dumps({"error": str(exc)}))
         return 1
-    print(
-        json.dumps(
-            {
-                "weeks": len(sels),
-                "first": sels[0].week.isoformat() if sels else None,
-                "last": sels[-1].week.isoformat() if sels else None,
-                "sizes": {s.week.isoformat(): len(s.selected) for s in sels},
-            }
-        )
-    )
+    result: dict[str, Any] = {
+        "weeks": len(sels),
+        "first": sels[0].week.isoformat() if sels else None,
+        "last": sels[-1].week.isoformat() if sels else None,
+        "sizes": {s.week.isoformat(): len(s.selected) for s in sels},
+    }
+    if not sels:
+        result["warning"] = "no weeks in range"
+    print(json.dumps(result))
     return 0
 
 
@@ -937,6 +1001,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ubf.add_argument("--from", dest="since", type=_iso_date, default=None, help="YYYY-MM-DD")
     ubf.add_argument("--to", type=_iso_date, default=None, help="YYYY-MM-DD (inclusive)")
+    ubf.add_argument(
+        "--verify",
+        action="store_true",
+        help="recompute the stored weeks in range; exit 1 on any mismatch; rewrites nothing",
+    )
     for cmd in (usel, ubf):
         cmd.add_argument("--root", type=Path, default=Path("user_data/marketdata"))
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)

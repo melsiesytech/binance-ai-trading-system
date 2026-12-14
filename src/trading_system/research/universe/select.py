@@ -23,7 +23,10 @@ Plan calls (for Task 10 to record; docs are not edited here):
   ``pair_metrics`` (which starts at the stop window minus STOP_WARMUP), so the 1R median can
   differ slightly from ``pair_metrics``; selection and backfill both use this path.
 - Captured spread: the median of the pair's ``spread_bps_mean`` minutes / 10^4 in the 7 days
-  before ``as_of``, used when complete capture minutes cover at least 80% of those 7 days.
+  before ``as_of``, used when complete capture minutes cover at least 80% of those 7 days
+  and the pair's own book minutes cover at least 80% of them (else Corwin-Schultz).
+- Backfill skips stored weeks (``load_selection`` still verifies them); ``verify`` recomputes
+  them and reports mismatches without rewriting. ``archive_ready`` guards a live selection.
 - The CLI selects the current week live at ``as_of`` = Monday 00:00 UTC by default; backfill
   stops before the current week, so a past (non-live) selection never collides with it.
 """
@@ -60,6 +63,7 @@ from trading_system.research.universe.metrics import (
     corwin_schultz,
     daily_from_hourly,
     eligibility,
+    listed_since,
     median_daily_quote_volume,
     round_trip_cost,
 )
@@ -90,7 +94,6 @@ MONITORING_LIMITATION = (
     "(stated limitation of past universes)."
 )
 _META_KEY = b"trading_system.universe"
-_NS_HOUR = 3_600 * 10**9
 
 
 class UniverseError(RuntimeError):
@@ -252,8 +255,11 @@ class _PairHistory:
 
         # 2. listing age (restarts after a relisting gap)
         opens = self.opens[self.known_at <= a.value]
-        breaks = np.flatnonzero(np.diff(opens) > int(cfg.relist_gap_days) * 24 * _NS_HOUR)
-        since = pd.Timestamp(int(opens[breaks[-1] + 1] if len(breaks) else opens[0]), tz=UTC)
+        since = pd.Timestamp(
+            listed_since(
+                pd.Series(pd.to_datetime(opens, utc=True)), timedelta(days=cfg.relist_gap_days)
+            )
+        )
         m = replace(m, listed_days=int((a - since).days))
         if "listing_age" in eligibility(m, cfg):
             return m, ["listing_age"]
@@ -329,7 +335,8 @@ def _evaluate(
 
 def _captured_spreads(store: ResearchStore, as_of: datetime) -> dict[str, float]:
     """Median captured spread per symbol over the 7 days before ``as_of``, if complete capture
-    minutes cover at least 80% of them; else none."""
+    minutes cover at least 80% of them, and only for symbols whose own book minutes cover at
+    least 80% of the window; any other symbol falls back to Corwin-Schultz."""
     if not (store.root / "capture" / "minutes").is_dir():
         return {}
     start = as_of - CAPTURE_WINDOW
@@ -348,8 +355,9 @@ def _captured_spreads(store: ResearchStore, as_of: datetime) -> dict[str, float]
             return {}
         rows = con.execute(
             "SELECT symbol, median(spread_bps_mean) FROM capture_book "
-            "WHERE minute >= ? AND minute < ? GROUP BY symbol",
-            [start, as_of],
+            "WHERE minute >= ? AND minute < ? GROUP BY symbol "
+            "HAVING count(DISTINCT minute) >= ?",  # the pair's own coverage, not just the run's
+            [start, as_of, needed],
         ).fetchall()
     except duckdb.CatalogException:  # a capture dataset without files
         return {}
@@ -398,6 +406,30 @@ def candidates(store: ResearchStore, as_of: datetime) -> list[str]:
     finally:
         con.close()
     return sorted(str(s) for (s,) in rows)
+
+
+def archive_ready(store: ResearchStore, as_of: datetime, reference: str = "BTCUSDT") -> bool:
+    """True when the reference pair's 1h candles of the last 24 hours before ``as_of`` are all
+    stored and known: the last complete day (Sunday for a Monday ``as_of``) has been
+    downloaded. A live selection before that would see every pair as ``insufficient_data``."""
+    at = _utc(as_of)
+    if reference not in store.symbols("1h"):
+        return False
+    con = store.connect(at)
+    try:
+        (n,) = cast(
+            tuple[int],
+            con.execute(
+                "SELECT count(DISTINCT open_time) FROM klines_1h WHERE symbol = ? "
+                "AND open_time >= ? AND open_time < ? AND known_at <= ?",
+                [reference, at - timedelta(days=1), at, at],
+            ).fetchone(),
+        )
+    except duckdb.CatalogException:
+        return False
+    finally:
+        con.close()
+    return n == 24
 
 
 # ---- assembling and hashing ---------------------------------------------------------------
@@ -490,17 +522,30 @@ def select_universe(
     return _assemble(at, evaluations, cfg, live is not None)
 
 
-def backfill(
-    store: ResearchStore, cfg: UniverseConfig, stops: StopFn, start: date, end: date
-) -> list[UniverseSelection]:
-    """Past (non-live) selections for every Monday in ``[start, end]``, saved week by week.
-    Each pair's history is loaded once and its stop distances computed once. A stored live
-    week is kept as it is; any other stored week must reproduce (``save_selection``)."""
+def _mondays(start: date, end: date) -> list[datetime]:
     first = start + timedelta(days=(7 - start.weekday()) % 7)
-    weeks = [first + timedelta(days=7 * i) for i in range((end - first).days // 7 + 1)]
-    if not weeks or weeks[0] > end:
+    if first > end:
         return []
-    moments = [_midnight(w) for w in weeks]
+    return [_midnight(first + timedelta(days=7 * i)) for i in range((end - first).days // 7 + 1)]
+
+
+def weeks_in_range(start: date, end: date) -> list[date]:
+    """The Mondays in ``[start, end]``."""
+    return [m.date() for m in _mondays(start, end)]
+
+
+def stored_weeks(store: ResearchStore, start: date, end: date) -> list[date]:
+    """The Mondays in ``[start, end]`` that have a stored selection."""
+    return [w for w in weeks_in_range(start, end) if _path(store, w).is_file()]
+
+
+def _compute(
+    store: ResearchStore, cfg: UniverseConfig, stops: StopFn, moments: Sequence[datetime]
+) -> dict[datetime, UniverseSelection]:
+    """Past (non-live) selections at ``moments``. Each pair's history is loaded once and its
+    stop distances computed once; nothing is saved."""
+    if not moments:
+        return {}
     captured = {m: _captured_spreads(store, m) for m in moments}
     per_week: dict[datetime, list[_Evaluation]] = {m: [] for m in moments}
     con = store.connect(moments[-1])
@@ -512,16 +557,59 @@ def backfill(
                     per_week[m].append(_evaluate(hist, m, cfg, stops, captured[m], None))
     finally:
         con.close()
+    return {m: _assemble(m, per_week[m], cfg, live=False) for m in moments}
+
+
+def backfill(
+    store: ResearchStore, cfg: UniverseConfig, stops: StopFn, start: date, end: date
+) -> list[UniverseSelection]:
+    """Past (non-live) selections for every Monday in ``[start, end]``, saved week by week.
+    A week that is already stored is kept as it is and not recomputed (``load_selection``
+    still verifies its sha256 and code version); ``verify`` recomputes stored weeks."""
+    moments = _mondays(start, end)
+    stored = {m: load_selection(store, m.date()) for m in moments}
+    computed = _compute(store, cfg, stops, [m for m in moments if stored[m] is None])
     out = []
     for m in moments:
-        stored = load_selection(store, m.date())
-        if stored is not None and stored.live:
-            out.append(stored)
-            continue
-        sel = _assemble(m, per_week[m], cfg, live=False)
-        save_selection(store, sel)
+        sel = stored[m]
+        if sel is None:
+            sel = computed[m]
+            save_selection(store, sel)
         out.append(sel)
     return out
+
+
+@dataclass(frozen=True)
+class WeekMismatch:
+    """A stored week that no longer reproduces. ``stored_sha256`` is None when the stored
+    file itself does not verify."""
+
+    week: date
+    stored_sha256: str | None
+    recomputed_sha256: str
+
+
+def verify(
+    store: ResearchStore, cfg: UniverseConfig, stops: StopFn, start: date, end: date
+) -> list[WeekMismatch]:
+    """Recompute every stored past week in ``[start, end]`` and list the ones whose sha256
+    differs. Nothing is written. Live weeks cannot be recomputed (their inputs were fetched
+    then) and weeks that are not stored are ignored."""
+    stored: dict[datetime, str | None] = {}
+    for m in _mondays(start, end):
+        try:
+            sel = load_selection(store, m.date())
+        except UniverseError:
+            stored[m] = None
+            continue
+        if sel is not None and not sel.live:
+            stored[m] = sel.sha256
+    computed = _compute(store, cfg, stops, list(stored))
+    return [
+        WeekMismatch(m.date(), sha, computed[m].sha256)
+        for m, sha in stored.items()
+        if sha != computed[m].sha256
+    ]
 
 
 # ---- storage --------------------------------------------------------------------------
@@ -600,7 +688,10 @@ def _table(sel: UniverseSelection) -> pa.Table:
 
 
 def save_selection(store: ResearchStore, sel: UniverseSelection) -> Path:
-    """Write the week once. The same sha256 again is a no-op; a different one raises."""
+    """Write the week once. The same sha256 again is a no-op; a different one raises. An empty
+    live selection is never saved (it means the inputs were incomplete)."""
+    if sel.live and not sel.selected:
+        raise UniverseError(f"empty live selection for week {sel.week}; not saved")
     path = _path(store, sel.week)
     existing = load_selection(store, sel.week)
     if existing is not None:
@@ -664,6 +755,8 @@ def publish_current(store: ResearchStore, sel: UniverseSelection) -> Path:
     selection is published: a past week never becomes the current universe."""
     if not sel.live:
         raise UniverseError(f"week {sel.week} is not a live selection; not published")
+    if not sel.selected:
+        raise UniverseError(f"empty live selection for week {sel.week}; not published")
     path = store.root / "universe" / "current.json"
     body = json.dumps(
         {

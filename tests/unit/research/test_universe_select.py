@@ -21,6 +21,7 @@ from trading_system.research.universe.select import (
     LiveInputs,
     UniverseError,
     UniverseSelection,
+    archive_ready,
     backfill,
     candidates,
     fetch_live_inputs,
@@ -29,6 +30,7 @@ from trading_system.research.universe.select import (
     save_selection,
     select_universe,
     universe_members,
+    verify,
     week_start,
 )
 
@@ -349,8 +351,8 @@ def test_changed_past_universe_refused(tmp_path: Path) -> None:
     assert changed.sha256 != sel.sha256
     with pytest.raises(UniverseError, match="past universe changed"):
         save_selection(store, changed)
-    with pytest.raises(UniverseError, match="past universe changed"):
-        backfill(store, _cfg(), _stops(), WEEK, WEEK)
+    (kept,) = backfill(store, _cfg(), _stops(), WEEK, WEEK)  # stored weeks are skipped
+    assert kept == sel
     assert path.read_bytes() == before
 
 
@@ -476,7 +478,194 @@ def test_tampered_store_does_not_verify(tmp_path: Path) -> None:
 def test_backfill_keeps_a_stored_live_week(tmp_path: Path) -> None:
     store = ResearchStore(tmp_path)
     _eligible(store, "AAAUSDT")
-    live = select_universe(store, AS_OF, _cfg(), _stops(), _live([]))  # AAA not trading
+    live = select_universe(store, AS_OF, _cfg(), _stops(), _live(["AAAUSDT"]))
     save_selection(store, live)
     (kept,) = backfill(store, _cfg(), _stops(), WEEK, WEEK)
-    assert kept == live and kept.selected == []
+    assert kept == live and kept.live and kept.selected == ["AAAUSDT"]
+
+
+# --- review fix round 1 ---------------------------------------------------------------------
+
+
+def test_archive_ready_needs_the_last_day_of_the_reference(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    assert archive_ready(store, AS_OF) is False  # no store at all
+    put_hourly(store, "ETHUSDT", START, AS_OF)
+    assert archive_ready(store, AS_OF) is False  # no BTCUSDT
+    assert archive_ready(store, AS_OF, "ETHUSDT") is True
+    put_hourly(store, "BTCUSDT", START, AS_OF - timedelta(hours=1))  # Sunday 23:00 missing
+    assert archive_ready(store, AS_OF) is False
+    put_hourly(store, "BTCUSDT", AS_OF - timedelta(hours=1), AS_OF)
+    assert archive_ready(store, AS_OF) is True
+    assert archive_ready(store, AS_OF + timedelta(days=1)) is False  # Monday not stored yet
+
+
+def test_archive_ready_needs_a_complete_day_and_known_candles(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    hole = [AS_OF - timedelta(hours=10)]
+    put_hourly(store, "BTCUSDT", START, AS_OF, skip=hole)
+    assert archive_ready(store, AS_OF) is False  # a hole inside the last day
+    late = ResearchStore(tmp_path / "late")
+    put_hourly(late, "BTCUSDT", START, AS_OF)
+    month = late.read_month("1h", "BTCUSDT", "2024-01")
+    assert month is not None
+    month.loc[month.index[-1], "known_at"] = pd.Timestamp(AS_OF + timedelta(hours=2))
+    late.write_klines("1h", "BTCUSDT", "2024-01", month)
+    assert archive_ready(late, AS_OF) is False  # the last candle was published after as_of
+
+
+def test_empty_live_selection_is_not_saved_or_published(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    _eligible(store, "AAAUSDT")
+    empty = select_universe(store, AS_OF, _cfg(), _stops(), _live([]))  # nothing trading
+    assert empty.live and empty.selected == []
+    with pytest.raises(UniverseError, match="empty"):
+        save_selection(store, empty)
+    with pytest.raises(UniverseError, match="empty"):
+        publish_current(store, empty)
+    assert not (tmp_path / "universe").exists()
+
+
+def test_relisted_symbol_counts_from_relisting_in_selection(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    relisted = AS_OF - timedelta(days=200)
+    put_hourly(store, "RELUSDT", START, AS_OF - timedelta(days=300))  # delisted
+    put_hourly(store, "RELUSDT", relisted, AS_OF)  # relisted 200 days ago
+    _eligible(store, "OKUSDT")
+    sel = select_universe(store, AS_OF, _cfg(), _stops())
+    row = _row(sel, "RELUSDT")
+    assert row.reasons == ["listing_age"] and row.metrics.listed_days == 200
+    assert sel.selected == ["OKUSDT"]
+
+
+def _random_walk(hours: int) -> pd.DataFrame:
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, hours)))
+    opens = pd.date_range(START, periods=hours, freq="h")
+    df = pd.DataFrame({"open_time": opens.astype("datetime64[ns, UTC]")})
+    df["close_time"] = df["open_time"] + pd.Timedelta(hours=1)
+    df["known_at"] = df["close_time"]
+    prev = np.concatenate([[100.0], close[:-1]])
+    df["open"] = prev
+    df["close"] = close
+    df["high"] = np.maximum(prev, close) * (1 + np.abs(rng.normal(0, 0.003, hours)))
+    df["low"] = np.minimum(prev, close) * (1 - np.abs(rng.normal(0, 0.003, hours)))
+    df["volume"] = 1000.0
+    df["quote_volume"] = df["volume"] * close
+    df["trades"] = 100
+    df["taker_buy_base"] = 500.0
+    df["taker_buy_quote"] = df["quote_volume"] / 2
+    return df
+
+
+def test_library_stops_on_full_history_equal_prefix_at_as_of() -> None:
+    """Causality: the library stop series computed once over the whole history and sliced at
+    ``as_of`` equals the series computed on the history that ends at ``as_of`` (same first
+    candle). So selection and backfill may compute it once per pair.
+
+    The 1R median still depends on where the stored history starts (more history, more
+    warm-up); Task 10 records that in D-47/D-48."""
+    from trading_system.research.universe.metrics import library_stop_distances
+    from trading_system.strategies.registry import load_registry
+
+    stops = library_stop_distances(load_registry(ROOT / "config" / "strategies"))
+    df = _random_walk(6000)
+    full = stops(df)
+    assert len(full) > 20  # the check is not vacuous
+    for cut in (3000, 4500, 5900):
+        as_of = pd.Timestamp(df["known_at"].iloc[cut - 1])
+        prefix = stops(df[df["known_at"] <= as_of].reset_index(drop=True))
+        sliced = full[pd.DatetimeIndex(full.index) <= as_of]
+        pd.testing.assert_series_equal(prefix, sliced, check_exact=True)
+
+
+# --- backfill skips stored weeks, verify recomputes them ------------------------------------
+
+
+def test_backfill_skips_stored_weeks_without_recomputing(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    for i in range(3):
+        _eligible(store, _sym(i), qv=QV + i * 1e4, end=AS_OF + timedelta(days=14))
+    first = backfill(store, _cfg(), _stops(), WEEK, WEEK + timedelta(days=7))
+    calls: list[int] = []
+
+    def counting(k1h: pd.DataFrame) -> pd.Series:
+        calls.append(1)
+        return _stops()(k1h)
+
+    again = backfill(store, _cfg(), counting, WEEK, WEEK + timedelta(days=14))
+    assert again[:2] == first and len(again) == 3  # two skipped, one new
+    assert calls  # only the new week was evaluated
+    calls.clear()
+    assert backfill(store, _cfg(), counting, WEEK, WEEK + timedelta(days=14)) == again
+    assert calls == []  # everything stored: nothing recomputed
+
+
+def test_backfill_still_verifies_stored_weeks_on_load(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    store = ResearchStore(tmp_path)
+    _eligible(store, "AAAUSDT")
+    (sel,) = backfill(store, _cfg(), _stops(), WEEK, WEEK)
+    path = tmp_path / "universe" / f"week={sel.week}" / "data.parquet"
+    table = pq.read_table(path)
+    flipped = table.set_column(
+        table.schema.get_field_index("selected"), "selected", [[False]]
+    ).replace_schema_metadata(table.schema.metadata)
+    pq.write_table(flipped, path)
+    with pytest.raises(UniverseError, match="does not verify"):
+        backfill(store, _cfg(), _stops(), WEEK, WEEK)
+
+
+def test_verify_reports_changed_weeks_and_never_rewrites(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    for i in range(3):
+        _eligible(store, _sym(i), qv=QV + i * 1e4, end=AS_OF + timedelta(days=14))
+    sels = backfill(store, _cfg(), _stops(), WEEK, WEEK + timedelta(days=14))
+    assert verify(store, _cfg(), _stops(), WEEK, WEEK + timedelta(days=14)) == []
+    files = {p: p.read_bytes() for p in tmp_path.glob("universe/**/*.parquet")}
+    # the archive "changes" for one pair from the middle of the history
+    put_hourly(store, _sym(0), START, AS_OF + timedelta(days=14), quote_volume=5e5)
+    bad = verify(store, _cfg(), _stops(), WEEK, WEEK + timedelta(days=14))
+    assert [m.week for m in bad] == [s.week for s in sels]
+    assert all(m.stored_sha256 == s.sha256 for m, s in zip(bad, sels, strict=True))
+    assert all(m.recomputed_sha256 != m.stored_sha256 for m in bad)
+    assert {p: p.read_bytes() for p in tmp_path.glob("universe/**/*.parquet")} == files
+
+
+def test_verify_ignores_weeks_not_stored_and_live_weeks(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    _eligible(store, "AAAUSDT", end=AS_OF + timedelta(days=14))
+    assert verify(store, _cfg(), _stops(), WEEK, WEEK + timedelta(days=14)) == []
+    save_selection(store, select_universe(store, AS_OF, _cfg(), _stops(), _live(["AAAUSDT"])))
+    assert verify(store, _cfg(), _stops(), WEEK, WEEK) == []  # a live week cannot be recomputed
+    assert not list((tmp_path / "universe").glob("week=2024-01-15"))
+
+
+# --- captured spread needs the pair's own coverage -----------------------------------------
+
+
+def test_captured_spread_needs_per_symbol_coverage(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    for s in ("WIDEUSDT", "SPARSEUSDT"):
+        put_hourly(store, s, START, AS_OF, quote_volume=QV, range_pct=0.005)
+    minutes = pd.date_range(AS_OF - timedelta(days=7), AS_OF, freq="min", inclusive="left")
+    covered = minutes[: int(len(minutes) * 0.8)]
+    out = tmp_path / "capture"
+    (out / "minutes").mkdir(parents=True)
+    (out / "book").mkdir(parents=True)
+    frame = pd.DataFrame({"minute": covered.astype("datetime64[ns, UTC]")})
+    frame["known_at"] = frame["minute"] + pd.Timedelta(minutes=1)
+    frame.assign(expected=2, book_pairs=2, depth_pairs=2, complete=True).to_parquet(
+        out / "minutes" / "data.parquet", index=False
+    )
+    full = frame.assign(symbol="WIDEUSDT", spread_bps_mean=2.0)
+    sparse = frame.iloc[: len(frame) // 2].assign(symbol="SPARSEUSDT", spread_bps_mean=2.0)
+    pd.concat([full, sparse]).to_parquet(out / "book" / "data.parquet", index=False)
+    sel = select_universe(store, AS_OF, _cfg(), _stops())
+    assert _row(sel, "WIDEUSDT").metrics.spread_source == "capture"
+    assert _row(sel, "SPARSEUSDT").metrics.spread_source == "corwin_schultz"
+    assert _row(sel, "SPARSEUSDT").reasons == ["cost"]
+    assert sel.selected == ["WIDEUSDT"]

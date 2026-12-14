@@ -50,6 +50,13 @@ def _store(root: Path) -> ResearchStore:
     return store
 
 
+def _live_store(root: Path) -> ResearchStore:
+    """``_store`` plus the BTCUSDT reference pair that the archive-ready check looks at."""
+    store = _store(root)
+    put_hourly(store, "BTCUSDT", START, AS_OF)
+    return store
+
+
 def test_selection_recorded_in_ledger(ledger: Ledger, tmp_path: Path) -> None:
     store = _store(tmp_path)
     cfg = load_research_data_config(ROOT / "config" / "research" / "data.yaml").universe
@@ -76,7 +83,9 @@ def _announcements() -> Mapping[str, Any]:
 
 @pytest.fixture
 def wired(monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> FakeFetch:
-    info = {"symbols": [{"symbol": s, "status": "TRADING"} for s in ("AAAUSDT", "BBBUSDT")]}
+    info = {
+        "symbols": [{"symbol": s, "status": "TRADING"} for s in ("AAAUSDT", "BBBUSDT", "BTCUSDT")]
+    }
     fetch = FakeFetch({EXCHANGE_INFO_URL: json.dumps(info).encode()})
     monkeypatch.setattr(cli, "_archive_fetch", lambda: fetch)
     monkeypatch.setattr(cli, "_announcements_fetch", lambda: _announcements)
@@ -94,7 +103,7 @@ def test_cli_select_live_publishes_reports_and_records(
     wired: FakeFetch, ledger: Ledger, tmp_path: Path, capsys: Any
 ) -> None:
     root = tmp_path / "md"
-    store = _store(root)
+    store = _live_store(root)
     out = tmp_path / "rep"
     code, res = _run(
         capsys, "select", "--root", str(root), "--out", str(out), "--now", NOW.isoformat()
@@ -102,27 +111,33 @@ def test_cli_select_live_publishes_reports_and_records(
     assert code == 0, res
     assert res["live"] is True and res["week"] == "2024-01-08" and res["published"] is True
     current = json.loads((root / "universe" / "current.json").read_text())
-    assert current["pairs"] == ["AAA/USDT"] and current["week"] == "2024-01-08"
+    assert current["pairs"] == ["AAA/USDT", "BTC/USDT"] and current["week"] == "2024-01-08"
     sel = load_selection(store, AS_OF.date())
     assert sel is not None and sel.live and current["sha256"] == sel.sha256
     report = json.loads((out / "2024-01-08.json").read_text())
     assert report["excluded"][0]["symbol"] == "BBBUSDT"
     assert report["excluded"][0]["reasons"] == ["notice"]
     assert "BBB/USDT" in (out / "2024-01-08.md").read_text()
+    calls = list(wired.calls)
     event = ledger.latest_event([KIND])
     assert event is not None and event.payload["sha256"] == sel.sha256
-    # a re-run with the same inputs is a no-op on the stored week
-    code, res = _run(
-        capsys, "select", "--root", str(root), "--out", str(out), "--now", NOW.isoformat()
-    )
-    assert code == 0 and res["sha256"] == sel.sha256
+    # a re-run for the stored week: "already selected", no report rewrite, no new event
+    (out / "2024-01-08.json").write_text("sentinel")
+    again = (NOW + timedelta(hours=1)).isoformat()
+    code, res = _run(capsys, "select", "--root", str(root), "--out", str(out), "--now", again)
+    assert code == 0
+    assert res == {"week": "2024-01-08", "sha256": sel.sha256, "status": "already selected"}
+    assert (out / "2024-01-08.json").read_text() == "sentinel"
+    event = ledger.latest_event([KIND])
+    assert event is not None and event.recorded_at == NOW
+    assert wired.calls == calls  # nothing was fetched again
 
 
 def test_cli_select_fetch_failure_publishes_nothing(
     wired: FakeFetch, ledger: Ledger, tmp_path: Path, capsys: Any
 ) -> None:
     root = tmp_path / "md"
-    _store(root)
+    _live_store(root)
     current = root / "universe" / "current.json"
     current.parent.mkdir(parents=True)
     current.write_text('{"week": "2024-01-01", "pairs": ["OLD/USDT"], "sha256": "x"}')
@@ -134,7 +149,9 @@ def test_cli_select_fetch_failure_publishes_nothing(
     assert ledger.latest_event([KIND]) is None
 
 
-def test_cli_select_past_week_is_not_live(wired: FakeFetch, tmp_path: Path, capsys: Any) -> None:
+def test_cli_select_past_week_is_not_live(
+    wired: FakeFetch, ledger: Ledger, tmp_path: Path, capsys: Any
+) -> None:
     root = tmp_path / "md"
     _store(root)
     code, res = _run(
@@ -152,6 +169,7 @@ def test_cli_select_past_week_is_not_live(wired: FakeFetch, tmp_path: Path, caps
     assert code == 0 and res["live"] is False and res["published"] is False
     assert not (root / "universe" / "current.json").exists()
     assert wired.calls == []  # past weeks fetch nothing live
+    assert ledger.latest_event([KIND]) is None  # and are not ledgered
     code, res = _run(capsys, "select", "--root", str(root), "--as-of", "2024-01-08T00:00:00")
     assert code == 1 and "timezone" in res["error"]
 
@@ -202,3 +220,96 @@ def test_cli_sync_universe_members(
     both = [*argv, "--universe-members", "--symbols", "AAAUSDT"]
     with pytest.raises(SystemExit):
         cli.main(both)
+
+
+def test_cli_select_waits_for_the_archive(
+    wired: FakeFetch, ledger: Ledger, tmp_path: Path, capsys: Any
+) -> None:
+    root = tmp_path / "md"
+    store = _store(root)
+    put_hourly(store, "BTCUSDT", START, AS_OF - timedelta(hours=3))  # Sunday's file not in
+    code, res = _run(capsys, "select", "--root", str(root), "--now", NOW.isoformat())
+    assert code == 1 and "archive not ready" in res["error"] and res["published"] is False
+    assert not (root / "universe").exists() and ledger.latest_event([KIND]) is None
+    assert wired.calls == []  # nothing fetched, nothing decided
+
+
+def test_cli_select_refuses_an_empty_live_selection(
+    wired: FakeFetch, ledger: Ledger, tmp_path: Path, capsys: Any
+) -> None:
+    root = tmp_path / "md"
+    _live_store(root)
+    info = {"symbols": [{"symbol": "AAAUSDT", "status": "BREAK"}]}
+    wired.responses[EXCHANGE_INFO_URL] = json.dumps(info).encode()
+    code, res = _run(
+        capsys,
+        "select",
+        "--root",
+        str(root),
+        "--out",
+        str(tmp_path / "r"),
+        "--now",
+        NOW.isoformat(),
+    )
+    assert code == 1 and "empty" in res["error"] and res["published"] is False
+    assert not list((root / "universe").glob("*")) and ledger.latest_event([KIND]) is None
+    assert not (tmp_path / "r").exists()
+
+
+def test_cli_live_select_needs_the_ledger(
+    wired: FakeFetch, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any
+) -> None:
+    root = tmp_path / "md"
+    _live_store(root)
+    monkeypatch.setattr(cli, "_ledger_from_settings", lambda: None)
+    code, res = _run(capsys, "select", "--root", str(root), "--now", NOW.isoformat())
+    assert code == 1 and "ledger" in res["error"] and res["published"] is False
+    assert not (root / "universe").exists()
+    # a past week needs no ledger at all
+    code, res = _run(
+        capsys,
+        "select",
+        "--root",
+        str(root),
+        "--out",
+        str(tmp_path / "r"),
+        "--as-of",
+        AS_OF.isoformat(),
+        "--now",
+        (NOW + timedelta(days=30)).isoformat(),
+    )
+    assert code == 0 and res["live"] is False
+
+
+def test_cli_backfill_skips_stored_weeks_and_verify_reports_changes(
+    wired: FakeFetch, tmp_path: Path, capsys: Any
+) -> None:
+    root = tmp_path / "md"
+    store = _store(root)
+    late = NOW + timedelta(days=30)
+    args = ["--root", str(root), "--from", "2024-01-01", "--to", "2024-01-08"]
+    args += ["--now", late.isoformat()]
+    code, res = _run(capsys, "backfill", *args)
+    assert code == 0 and res["weeks"] == 2
+    code, res = _run(capsys, "backfill", *args)  # stored weeks are skipped, not recomputed
+    assert code == 0 and res["weeks"] == 2
+    code, res = _run(capsys, "backfill", "--verify", *args)
+    assert code == 0 and res["verified"] == 2 and res["mismatches"] == []
+    files = {p: p.read_bytes() for p in root.glob("universe/**/*.parquet")}
+    put_hourly(store, "AAAUSDT", START, AS_OF, quote_volume=1e5)  # the archive changed
+    code, res = _run(capsys, "backfill", "--verify", *args)
+    assert code == 1
+    assert [m["week"] for m in res["mismatches"]] == ["2024-01-01", "2024-01-08"]
+    assert all(m["stored_sha256"] != m["recomputed_sha256"] for m in res["mismatches"])
+    assert {p: p.read_bytes() for p in root.glob("universe/**/*.parquet")} == files
+
+
+def test_cli_backfill_empty_range_warns(wired: FakeFetch, tmp_path: Path, capsys: Any) -> None:
+    root = tmp_path / "md"
+    _store(root)
+    base = ["backfill", "--root", str(root), "--from", "2024-01-09", "--to", "2024-01-14"]
+    base += ["--now", NOW.isoformat()]
+    code, res = _run(capsys, *base)  # no Monday inside the range
+    assert code == 0 and res["weeks"] == 0 and res["warning"] == "no weeks in range"
+    code, res = _run(capsys, *base, "--verify")
+    assert code == 0 and res["verified"] == 0 and res["warning"] == "no weeks in range"
