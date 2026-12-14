@@ -126,10 +126,15 @@ def test_trailing_stop_identical(key: str) -> None:
 def test_analyse_bit_identical() -> None:
     legacy_registry = {k: dataclasses.replace(item, spec=LEGACY[k]) for k, item in REGISTRY.items()}
     assert all(isinstance(i, RegistryItem) for i in legacy_registry.values())
-    for seed in (1, 2):
-        df = synthetic_1h(1500, seed)
+    # These (bars, seed) pairs select rows under the shipped registry; most other synthetic
+    # inputs select none, which would make the comparison vacuous.
+    for bars, seed in ((3000, 4), (6000, 2)):
+        df = synthetic_1h(bars, seed)
         a = pl.analyse(df, REGISTRY, REGIME, research=True, evidence=Evidence())
         b = pl.analyse(df, legacy_registry, REGIME, research=True, evidence=Evidence())
         pd.testing.assert_frame_equal(a, b, check_exact=True)
         for col in ("ts_selected", "ts_stop", "ts_target"):
             assert col in a.columns
+        # Non-vacuity: the comparison must see at least one selected row with a stop.
+        assert (a[pl.COL_SELECTED] != "").sum() > 0, "no row was selected"
+        assert a[pl.COL_STOP].notna().sum() > 0, "no row carries a stop"

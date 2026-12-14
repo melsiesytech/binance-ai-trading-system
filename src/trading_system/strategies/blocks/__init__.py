@@ -71,11 +71,25 @@ class BlockDef:
     reason: str | None = None
 
 
-def _code_hash() -> str:
-    root = Path(__file__).resolve().parent
-    parts = [(p.relative_to(root).as_posix(), p.read_text()) for p in sorted(root.glob("*.py"))]
+def _block_files(root: Path) -> list[Path]:
+    return sorted(root.glob("*.py"))
+
+
+def _code_hash(root: Path | None = None) -> str:
+    """sha256 over the sorted ``(file name, text)`` of every block file in ``root``
+    (default: this package).
+
+    Text is read as UTF-8 with universal newlines, so the hash does not depend on the locale
+    or on CRLF/LF line endings of a Windows checkout. An empty library fails closed.
+    """
+    if root is None:
+        root = Path(__file__).resolve().parent
+    files = _block_files(root)
+    if not files:
+        raise ValueError(f"no block files under {root}: refusing to hash an empty block library")
+    parts = [(p.name, p.read_text(encoding="utf-8")) for p in files]
     payload = "\n".join(f"{name}\n{source}" for name, source in parts)
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 BLOCKS_CODE_HASH: str = _code_hash()
@@ -88,7 +102,10 @@ BLOCKS: dict[str, BlockDef] = {
 
 
 def first_exit(ctx: ExitContext, chain: Sequence[tuple[str, Mapping[str, float]]]) -> str | None:
-    """The reason of the first exit block in ``chain`` (order matters) that fires."""
+    """The reason of the first exit block in ``chain`` (order matters) that fires.
+
+    Scalar (Conductor, one open trade) path only: the vectorised screener does not call it.
+    """
     for name, args in chain:
         block = BLOCKS[name]
         if block.hit is not None and block.hit(ctx, **args):

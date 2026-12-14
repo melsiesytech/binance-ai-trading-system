@@ -49,8 +49,9 @@ def _donchian_exit_hit(ctx: ExitContext, **_: Any) -> Any:
 
 
 def _atr_trail(ctx: ExitContext, mult: float) -> Any:
-    """Highest close since entry − ``mult`` × ATR; never below the current stop (a NaN ATR
-    leaves the stop unchanged)."""
+    """Highest close since entry − ``mult`` × ATR; never below the current stop. The NaN rule
+    covers a NaN ATR only: ``np.fmax`` then keeps the stop. Other NaN inputs are not covered
+    by this rule."""
     return np.fmax(ctx.stop, ctx.highest_close - mult * ctx.row["atr14"])
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from features.statekit import synthetic_1h
 
 from trading_system.features.pipeline import build_features
 from trading_system.integrations.freqtrade.pipeline import resample_4h
+from trading_system.strategies import blocks as blocks_package
 from trading_system.strategies import registry as registry_module
 from trading_system.strategies.blocks import (
     BLOCKS,
@@ -20,10 +22,13 @@ from trading_system.strategies.blocks import (
     ArgSpec,
     BlockDef,
     ExitContext,
+    _block_files,
+    _code_hash,
 )
 from trading_system.strategies.registry import load_registry
 
 ROOT = Path(__file__).resolve().parents[3]
+BLOCKS_DIR = Path(blocks_package.__file__).resolve().parent
 EXITS = sorted(n for n, b in BLOCKS.items() if b.kind == "exit")
 EVALUATED = sorted(n for n, b in BLOCKS.items() if b.signal is not None or b.columns is not None)
 
@@ -173,5 +178,39 @@ def test_code_hash_covers_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
         assert item.config_version.config_hash != after[key].config_version.config_hash
 
 
+def test_code_hash_is_sha256_of_every_block_file(tmp_path: Path) -> None:
+    (tmp_path / "b.py").write_text("second\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text("first\n", encoding="utf-8")
+    payload = "a.py\nfirst\n\nb.py\nsecond\n"
+    assert _code_hash(tmp_path) == hashlib.sha256(payload.encode()).hexdigest()
+
+
+def test_code_hash_refuses_an_empty_block_library(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no block files"):
+        _code_hash(tmp_path)
+
+
+def test_code_hash_covers_the_known_block_files() -> None:
+    names = {p.name for p in _block_files(BLOCKS_DIR)}
+    assert {"__init__.py", "entry.py", "exits.py", "stops.py"} <= names
+
+
 def test_frozen_dataclasses() -> None:
     assert dataclasses.is_dataclass(ArgSpec) and dataclasses.is_dataclass(BlockDef)
+    arg = ArgSpec("int", 1, 10, 5)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        arg.min = 0.0  # type: ignore[misc]
+    ctx = ExitContext(
+        close=1.0,
+        row={},
+        entry_price=1.0,
+        stop=0.9,
+        target=None,
+        highest_close=1.0,
+        hours_open=0.0,
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ctx.stop = 0.5  # type: ignore[misc]
+    block = BLOCKS["time_stop"]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        block.reason = "other"  # type: ignore[misc]
