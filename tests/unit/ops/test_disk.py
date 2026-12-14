@@ -86,3 +86,28 @@ def test_budget_must_be_positive(tmp_path: Path) -> None:
     p.write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError):
         load_ops_config(p)
+
+
+def test_disk_budget_walks_once_then_keeps_a_running_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.ops import disk
+
+    (tmp_path / "f").write_bytes(b"x" * 600)
+    walks: list[Path] = []
+    real = disk.usage_bytes
+
+    def counting(root: Path) -> int:
+        walks.append(root)
+        return real(root)
+
+    monkeypatch.setattr(disk, "usage_bytes", counting)
+    budget = disk.DiskBudget(tmp_path, 1000)
+    budget.require(300)
+    budget.add(300)
+    assert budget.used == 900
+    with pytest.raises(BudgetExceeded):
+        budget.require(200)
+    budget.add(-150)  # a rewrite that shrank a file
+    budget.require(200)
+    assert walks == [tmp_path]  # one walk for the whole run

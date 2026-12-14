@@ -12,10 +12,12 @@ import pytest
 
 from trading_system.research.config import UniverseConfig, load_research_data_config
 from trading_system.research.universe.metrics import (
+    PairHistory,
     PairMetrics,
     StopFn,
     corwin_schultz,
     daily_from_hourly,
+    daily_quote_volume,
     eligibility,
     library_stop_distances,
     listed_since,
@@ -144,14 +146,14 @@ def test_median_volume_uses_only_days_before_as_of() -> None:
     start = AS_OF - timedelta(days=40)
     k = _k1h(start, 24 * 40, quote_volume=1e6)
     huge = _k1h(AS_OF, 24, quote_volume=1e12)
-    before = median_daily_quote_volume(daily_from_hourly(k), AS_OF, 30)
-    after = median_daily_quote_volume(daily_from_hourly(pd.concat([k, huge])), AS_OF, 30)
+    before = median_daily_quote_volume(daily_quote_volume(k), AS_OF, 30)
+    after = median_daily_quote_volume(daily_quote_volume(pd.concat([k, huge])), AS_OF, 30)
     assert before == after == pytest.approx(24e6)
 
 
 def test_median_volume_none_without_days() -> None:
     k = _k1h(AS_OF, 48)
-    assert median_daily_quote_volume(daily_from_hourly(k), AS_OF, 30) is None
+    assert median_daily_quote_volume(daily_quote_volume(k), AS_OF, 30) is None
 
 
 def test_volume_threshold_exact() -> None:
@@ -403,10 +405,45 @@ def test_young_pair_fails_listing_age_not_data_quality() -> None:
     assert eligibility(m, cfg) == ["listing_age"]
 
 
-def test_median_volume_needs_full_window() -> None:
-    days = pd.DatetimeIndex([AS_OF - timedelta(days=i) for i in range(1, 30)])  # 29 days
-    d = pd.DataFrame({"quote_volume": 1e9, "known_at": days + pd.Timedelta(days=1)}, index=days)
-    assert median_daily_quote_volume(d, AS_OF, 30) is None
-    more = pd.DatetimeIndex([AS_OF - timedelta(days=i) for i in range(1, 31)])
-    d30 = pd.DataFrame({"quote_volume": 1e9, "known_at": more + pd.Timedelta(days=1)}, index=more)
-    assert median_daily_quote_volume(d30, AS_OF, 30) == 1e9
+def _volume_days(n: int) -> pd.DataFrame:
+    days = pd.DatetimeIndex([AS_OF - timedelta(days=i) for i in range(1, n + 1)])
+    return pd.DataFrame({"quote_volume": 1e9, "known_at": days + pd.Timedelta(days=1)}, index=days)
+
+
+def test_median_volume_needs_28_of_30_days() -> None:
+    """Final-review ruling: the median needs at least 28 of the 30 days, else None."""
+    assert median_daily_quote_volume(_volume_days(27), AS_OF, 30) is None
+    assert median_daily_quote_volume(_volume_days(28), AS_OF, 30) == 1e9
+    assert median_daily_quote_volume(_volume_days(30), AS_OF, 30) == 1e9
+
+
+def test_volume_day_counts_with_20_of_24_candles() -> None:
+    """A day counts for volume with at least 20 of its 24 candles; its quote volume is the
+    sum of the candles present."""
+    k = _k1h(AS_OF, 24 * 3, skip={0, 1, 2, 3, 24, 25, 26, 27, 28})  # day 1: 20, day 2: 19
+    days = daily_quote_volume(k)
+    assert list(days.index) == [AS_OF, AS_OF + timedelta(days=2)]
+    assert days["quote_volume"].iloc[0] == pytest.approx(20e6)
+    assert days["candles"].tolist() == [20, 24]
+    assert days["known_at"].iloc[0] == AS_OF + timedelta(days=1)
+
+
+def test_one_missing_candle_does_not_remove_volume() -> None:
+    cfg = _cfg()
+    k = _k1h(AS_OF - timedelta(days=400), 24 * 400, skip={24 * 400 - 30})  # one hour, yesterday
+    m = pair_metrics("ABCUSDT", k, AS_OF, cfg, _constant_stops(0.05), captured_spread=0.0002)
+    assert m.median_quote_volume == pytest.approx(24e6)
+    assert eligibility(m, cfg) == []
+
+
+def test_pair_metrics_is_the_selection_implementation() -> None:
+    """One implementation decides: ``pair_metrics`` is ``PairHistory.evaluate`` with every
+    criterion computed, and selection's (first-failure) metrics are a prefix of it."""
+    cfg = _cfg()
+    k = _k1h(AS_OF - timedelta(days=400), 24 * 400, quote_volume=1e6, seed=9)
+    stops = _constant_stops(0.05)
+    full, reasons = PairHistory("ABCUSDT", k).evaluate(AS_OF, cfg, stops, None, first_failure=False)
+    assert pair_metrics("ABCUSDT", k, AS_OF, cfg, stops) == full
+    assert reasons == eligibility(full, cfg)
+    first, first_reasons = PairHistory("ABCUSDT", k).evaluate(AS_OF, cfg, stops, None)
+    assert first == full and first_reasons == reasons == ["cost"]

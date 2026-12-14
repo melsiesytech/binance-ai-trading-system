@@ -108,7 +108,7 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Not verified here:** Docker Desktop autostart, Windows sleep behaviour and real Telegram delivery (owner's PC); the 8-week dry-run itself (starts after a promotion).
 - **Owner decisions:** PC now, server later (D-03); drift → pause entries and alert (D-39). Provisional ops values in D-38.
 
-## Phase 8 implementation status (2026-12-12, branch feat/phase-8-evidence-gate, awaiting owner approval to commit)
+## Phase 8 implementation status (2026-12-12, merged into main from feat/phase-8-evidence-gate, PR 12)
 - **Verified fact (tests):** bounds, effective trials, DSR, PBO, the gate, trial registry, holdout guard, report schema 2, promotion recomputation and refusal of old reports, calibration and signature rules.
 - **Verified fact:** calibration with the provisional values fails (power 23/100), so the gate is **unsigned** and promotion is closed until the owner decides D-42.
 - **Open questions:** D-42 (drawdown measure, pair share), D-43 (parallel validations), D-44 (system comparison, Phase 11), D-45 (gate hashes vs the image).

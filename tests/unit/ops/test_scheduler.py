@@ -210,3 +210,38 @@ def test_resume_detection_can_be_switched_off(ledger: Ledger) -> None:
     s.tick(T0)
     s.tick(T0 + timedelta(hours=2))
     assert alerts == [] and ledger.latest_event(["ops.resumed"]) is None
+
+
+def test_busy_job_is_retried_next_tick_and_not_recorded(ledger: Ledger) -> None:
+    """A job that reports ``retry_next_tick`` (the research store lock is held) is neither
+    recorded as run nor remembered: both kinds of job run again on the next tick."""
+    busy = {"on": True}
+    runs: dict[str, list[datetime]] = {"daily": [], "every": []}
+
+    def job(name: str):  # type: ignore[no-untyped-def]
+        def run_(now: datetime) -> JobResult:
+            runs[name].append(now)
+            if busy["on"]:
+                return JobResult(False, "busy", retry_next_tick=True)
+            return JobResult(True, "done")
+
+        return run_
+
+    alerts: list[Alert] = []
+    s = Scheduler(
+        [
+            Job("daily", Daily("01:00", UTC), job("daily")),
+            Job("every", Every(timedelta(hours=6)), job("every")),
+        ],
+        ledger,
+        notify=alerts.append,
+    )
+    t = T0 + timedelta(hours=1)
+    s.tick(t)
+    s.tick(t + MIN)
+    assert runs == {"daily": [t, t + MIN], "every": [t, t + MIN]}
+    assert ledger.latest_event(["ops.job.daily"]) is None and alerts == []
+    busy["on"] = False
+    s.tick(t + 2 * MIN)
+    s.tick(t + 3 * MIN)
+    assert runs["daily"] == [t, t + MIN, t + 2 * MIN] and runs["every"] == runs["daily"]

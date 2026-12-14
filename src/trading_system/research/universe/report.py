@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from trading_system.research.universe.select import (
@@ -15,9 +16,15 @@ from trading_system.research.universe.select import (
 NOT_CANDIDATE = "not_candidate"
 
 
-def report(sel: UniverseSelection, previous: UniverseSelection | None) -> dict[str, Any]:
+def report(
+    sel: UniverseSelection,
+    previous: UniverseSelection | None,
+    stragglers: Sequence[str] = (),
+) -> dict[str, Any]:
     """The week's selection against ``previous`` (normally last week's). A pair that left
-    carries this week's reasons, or ``not_candidate`` when it had no recent candles."""
+    carries this week's reasons, or ``not_candidate`` when it had no recent candles.
+    ``stragglers`` are candidates whose last complete day was not in the archive when a live
+    week was selected on the 95% rule (D-52)."""
     rows = {r.symbol: r for r in sel.rows}
     before = set(previous.selected) if previous is not None else set()
     now = set(sel.selected)
@@ -44,6 +51,13 @@ def report(sel: UniverseSelection, previous: UniverseSelection | None) -> dict[s
         )
     if not sel.live:
         notes.append(MONITORING_LIMITATION)
+    late = sorted(stragglers)
+    if late:
+        notes.append(
+            f"Archive stragglers: {len(late)} candidate pair(s) had no complete last day in the "
+            "archive when this week was selected (selected more than 24 h late with at least "
+            "95% of candidates complete): " + ", ".join(pair_name(s) for s in late) + "."
+        )
     return {
         "week": sel.week.isoformat(),
         "as_of": sel.as_of.isoformat(),
@@ -78,6 +92,7 @@ def report(sel: UniverseSelection, previous: UniverseSelection | None) -> dict[s
         ],
         "failures": failures,
         "excluded": excluded,
+        "archive_stragglers": late,
         "notes": notes,
     }
 

@@ -81,10 +81,7 @@ def test_budget_stop_exits_1(
 
     _add(world)
 
-    def full(*_: Any) -> None:
-        raise disk.BudgetExceeded("full")
-
-    monkeypatch.setattr(disk, "require_room", full)
+    monkeypatch.setattr(disk, "usage_bytes", lambda _root: 10**15)  # the volume is full
     code, out = _run(capsys, "sync", "--interval", "1h", "--root", str(tmp_path))
     assert code == 1 and out["budget_stop"] is True
     assert not list(tmp_path.rglob("*.parquet"))
@@ -120,3 +117,17 @@ def test_verify_fetch_failure_exits_1_with_json(
         "--symbols", "BTCUSDT", "--root", root,
     )  # fmt: skip
     assert code == 1 and out["results"][0]["match"] is False
+
+
+def test_sync_refuses_while_the_store_is_locked(
+    world: ArchiveWorld, tmp_path: Path, capsys: Any
+) -> None:
+    from trading_system.research.data.store import ResearchStore
+
+    _add(world)
+    root = tmp_path / "md"
+    with ResearchStore(root).lock():  # the research service is syncing
+        code, out = _run(capsys, "sync", "--interval", "1h", "--root", str(root))
+    assert code == 1 and "busy" in out["error"]
+    assert world.downloads() == [] and not list(root.rglob("*.parquet"))
+    assert _run(capsys, "sync", "--interval", "1h", "--root", str(root))[0] == 0

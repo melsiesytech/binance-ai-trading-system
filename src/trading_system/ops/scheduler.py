@@ -3,7 +3,8 @@
 Daily jobs record each run as an ``ops.job.<name>`` system event, so a restart never runs
 one twice, and after a gap (a sleeping PC) an overdue job runs once, not once per missed
 day. Interval jobs keep their last run in memory. A failed daily job (it raised or
-reported not ok) is alerted and retried every ``retry_after`` until it succeeds. The loop
+reported not ok) is alerted and retried every ``retry_after`` until it succeeds; a job that
+reports ``retry_next_tick`` (busy) is logged, not recorded, and runs again next tick. The loop
 never stops on a job error, and never on a ledger error either: while the ledger is down,
 daily jobs wait (their last run is unknown) and interval jobs such as health keep running,
 so the owner is told the database is down."""
@@ -32,6 +33,9 @@ class JobResult:
     ok: bool
     summary: str
     alerts: Sequence[Alert] = field(default_factory=tuple)
+    retry_next_tick: bool = False
+    """The job could not start (a research job found the store lock held): it is logged,
+    not recorded as run, and runs again on the next tick."""
 
 
 @dataclass(frozen=True)
@@ -115,7 +119,9 @@ class Scheduler:
                     [Alert("critical", f"job.{job.name}", f"{job.name} failed: {text}")],
                 )
             results.append(result)
-            if isinstance(job.schedule, Daily):
+            if result.retry_next_tick:
+                _log.info("job_busy", job=job.name, summary=result.summary[:SUMMARY_MAX])
+            elif isinstance(job.schedule, Daily):
                 self._record(
                     SystemEvent(
                         recorded_at=now,

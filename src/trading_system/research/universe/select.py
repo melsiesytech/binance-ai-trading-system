@@ -15,18 +15,20 @@ Each selection is stored once as ``universe/week=<YYYY-MM-DD>/data.parquet``; ev
 ``known_at`` = the selection's ``as_of``. A stored week is never rewritten: recomputing it
 must give the same sha256 or ``UniverseError("past universe changed")`` is raised.
 
-Plan calls (for Task 10 to record; docs are not edited here):
+Rules the spec leaves open (recorded in D-48 and D-52):
 - Exclusions (not trading, notice) are checked before the metrics, whose fields then stay null.
-- The library's stop distances are computed once per pair over its whole stored history and
-  sliced by ``as_of``; they are causal, so this equals computing them on the history known
-  then (verified bit-for-bit on synthetic data). This feeds more history than
-  ``pair_metrics`` (which starts at the stop window minus STOP_WARMUP), so the 1R median can
-  differ slightly from ``pair_metrics``; selection and backfill both use this path.
+- Each criterion is computed and decided by ``metrics.PairHistory`` / ``metrics.eligibility``
+  (one implementation, shared with ``pair_metrics``). The library's stop distances are computed
+  once per pair over its whole stored history and sliced by ``as_of``; they are causal.
 - Captured spread: the median of the pair's ``spread_bps_mean`` minutes / 10^4 in the 7 days
   before ``as_of``, used when complete capture minutes cover at least 80% of those 7 days
   and the pair's own book minutes cover at least 80% of them (else Corwin-Schultz).
 - Backfill skips stored weeks (``load_selection`` still verifies them); ``verify`` recomputes
-  them and reports mismatches without rewriting. ``archive_ready`` guards a live selection.
+  them and reports mismatches without rewriting. ``archive_ready`` guards a live selection:
+  every candidate's last complete day must be stored, or at least 95% of them once the week
+  is more than 24 h old (the stragglers are reported).
+- The sha256 covers the decisions and the metrics rounded to 10 significant digits
+  (UNIVERSE_CODE_VERSION 9.1), so float noise between platforms does not change it.
 - The CLI selects the current week live at ``as_of`` = Monday 00:00 UTC by default; backfill
   stops before the current week, so a past (non-live) selection never collides with it.
 """
@@ -38,13 +40,12 @@ import json
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import duckdb
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -54,25 +55,16 @@ from trading_system.intelligence.fundamentals import announcements
 from trading_system.persistence.ledger import Ledger
 from trading_system.research.config import UniverseConfig
 from trading_system.research.data.fetch import Fetch
-from trading_system.research.data.quality import gap_report
 from trading_system.research.data.store import ResearchStore
-from trading_system.research.universe.metrics import (
-    PairMetrics,
-    SpreadSource,
-    StopFn,
-    corwin_schultz,
-    daily_from_hourly,
-    eligibility,
-    listed_since,
-    median_daily_quote_volume,
-    round_trip_cost,
-)
+from trading_system.research.universe.metrics import PairHistory, PairMetrics, StopFn
 
-UNIVERSE_CODE_VERSION = "9.0"
+UNIVERSE_CODE_VERSION = "9.1"
 EXCHANGE_INFO_URL = "https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT"
 CANDIDATE_WINDOW = timedelta(days=7)
 CAPTURE_WINDOW = timedelta(days=7)
 CAPTURE_MIN_COVERAGE = 0.8
+ARCHIVE_LATE_AFTER = timedelta(hours=24)
+ARCHIVE_QUORUM = 0.95
 EVENT_KIND = "research.universe.selected"
 CRITERIA = (
     "not_trading",
@@ -194,113 +186,6 @@ def fetch_live_inputs(
 # ---- per-pair evaluation ------------------------------------------------------------------
 
 
-def _ns(values: Any) -> np.ndarray:
-    ts = pd.to_datetime(pd.Series(values), utc=True).astype("datetime64[ns, UTC]")
-    return cast(np.ndarray, ts.to_numpy(dtype="datetime64[ns]").astype("int64"))
-
-
-def _f(value: Any) -> float | None:
-    return None if value is None else float(value)
-
-
-class _PairHistory:
-    """One pair's stored 1h history, loaded once and evaluated at any ``as_of`` it covers.
-    Every evaluation uses only rows with ``known_at <= as_of``."""
-
-    def __init__(self, symbol: str, k1h: pd.DataFrame) -> None:
-        self.symbol = symbol
-        df = k1h.drop_duplicates("open_time").sort_values("open_time", kind="stable")
-        self.frame = df.reset_index(drop=True)
-        self.opens = _ns(self.frame["open_time"])
-        self.known_at = _ns(self.frame["known_at"])
-        daily = daily_from_hourly(self.frame)
-        day = pd.to_datetime(self.frame["open_time"], utc=True).dt.floor("D")
-        last_known = pd.Series(self.known_at, index=pd.DatetimeIndex(day)).groupby(level=0).max()
-        self.daily = daily
-        # when the day's last candle became known: a day counts only once all of it is known
-        self.daily_known = last_known.reindex(pd.DatetimeIndex(daily.index)).to_numpy("int64")
-        self._stops: pd.Series | None = None
-
-    def is_candidate(self, as_of: datetime) -> bool:
-        hi = pd.Timestamp(as_of).value
-        lo = pd.Timestamp(as_of - CANDIDATE_WINDOW).value
-        return bool(((self.known_at > lo) & (self.known_at <= hi)).any())
-
-    def _stop_series(self, stops: StopFn) -> pd.Series:
-        if self._stops is None:
-            s = stops(self.frame)
-            self._stops = s[np.isfinite(s.to_numpy(float))]
-        return self._stops
-
-    def evaluate(
-        self,
-        as_of: datetime,
-        cfg: UniverseConfig,
-        stops: StopFn,
-        captured_spread: float | None,
-    ) -> tuple[PairMetrics, list[str]]:
-        a = pd.Timestamp(as_of)
-        end = a.floor("D")
-        source: SpreadSource = "capture" if captured_spread is not None else "corwin_schultz"
-        m = PairMetrics(self.symbol, None, None, None, source, None, None, None, None, None)
-
-        # 1. volume
-        daily = self.daily[self.daily_known <= a.value]
-        volume = median_daily_quote_volume(daily, as_of, cfg.volume_window_days)
-        m = replace(m, median_quote_volume=_f(volume))
-        if volume is None:
-            return m, ["insufficient_data"]
-        if "volume" in eligibility(m, cfg):
-            return m, ["volume"]
-
-        # 2. listing age (restarts after a relisting gap)
-        opens = self.opens[self.known_at <= a.value]
-        since = pd.Timestamp(
-            listed_since(
-                pd.Series(pd.to_datetime(opens, utc=True)), timedelta(days=cfg.relist_gap_days)
-            )
-        )
-        m = replace(m, listed_days=int((a - since).days))
-        if "listing_age" in eligibility(m, cfg):
-            return m, ["listing_age"]
-
-        # 3. data quality over the last year of the current listing
-        q_start = max(end - pd.Timedelta(days=cfg.quality_window_days), since)
-        window = opens[(opens >= q_start.value) & (opens < end.value)]
-        rep = gap_report(
-            pd.Series(pd.DatetimeIndex(window.view("datetime64[ns]")).tz_localize(UTC)),
-            "1h",
-            q_start.to_pydatetime(),
-            end.to_pydatetime(),
-        )
-        m = replace(m, missing_share=float(rep.missing_share), max_gap_hours=rep.max_gap_hours)
-        if "data_quality" in eligibility(m, cfg):
-            return m, ["data_quality"]
-
-        # 4. round-trip cost against the library's median 1R stop distance
-        spread = captured_spread
-        if spread is None:
-            tail = daily[daily.index >= end - pd.Timedelta(days=cfg.spread_window_days + 1)]
-            cs = corwin_schultz(tail)
-            spread_start = end - pd.Timedelta(days=cfg.spread_window_days)
-            cs = cs[(cs.index >= spread_start) & (cs.index < end)]
-            spread = float(cs.mean()) if len(cs) else None
-        cost = round_trip_cost(spread, cfg) if spread is not None else None
-        pooled = self._stop_series(stops)
-        stop_start = end - pd.Timedelta(days=cfg.stop_window_days)
-        idx = pd.DatetimeIndex(pooled.index)
-        pooled = pooled[(idx > stop_start) & (idx <= end)]
-        stop = float(pooled.median()) if len(pooled) else None
-        m = replace(
-            m,
-            spread=_f(spread),
-            cost=_f(cost),
-            stop_distance=stop,
-            cost_to_stop=cost / stop if cost is not None and stop else None,
-        )
-        return m, eligibility(m, cfg)
-
-
 @dataclass(frozen=True)
 class _Evaluation:
     symbol: str
@@ -310,7 +195,7 @@ class _Evaluation:
 
 
 def _evaluate(
-    hist: _PairHistory,
+    hist: PairHistory,
     as_of: datetime,
     cfg: UniverseConfig,
     stops: StopFn,
@@ -329,7 +214,7 @@ def _evaluate(
                 hist.symbol, None, None, None, "corwin_schultz", None, None, None, None, None
             )
             return _Evaluation(hist.symbol, empty, excluded, notice)
-    metrics, reasons = hist.evaluate(as_of, cfg, stops, captured.get(hist.symbol))
+    metrics, reasons = hist.evaluate(as_of, cfg, stops, captured.get(hist.symbol))  # first failure
     return _Evaluation(hist.symbol, metrics, reasons, notice)
 
 
@@ -340,7 +225,7 @@ def _captured_spreads(store: ResearchStore, as_of: datetime) -> dict[str, float]
     if not (store.root / "capture" / "minutes").is_dir():
         return {}
     start = as_of - CAPTURE_WINDOW
-    con = store.connect(as_of)
+    con = store.connect(as_of, ["capture_minutes", "capture_book"])
     try:
         (covered,) = cast(
             tuple[int],
@@ -396,7 +281,7 @@ def candidates(store: ResearchStore, as_of: datetime) -> list[str]:
     maybe = _maybe_candidates(store, at, at)
     if not maybe:
         return []
-    con = store.connect(at)
+    con = store.connect(at, ["klines_1h"])
     try:
         rows = con.execute(
             "SELECT DISTINCT symbol FROM klines_1h WHERE symbol IN (SELECT unnest(?)) "
@@ -408,54 +293,81 @@ def candidates(store: ResearchStore, as_of: datetime) -> list[str]:
     return sorted(str(s) for (s,) in rows)
 
 
-def archive_ready(store: ResearchStore, as_of: datetime, reference: str = "BTCUSDT") -> bool:
-    """True when the reference pair's 1h candles of the last 24 hours before ``as_of`` are all
-    stored and known: the last complete day (Sunday for a Monday ``as_of``) has been
-    downloaded. A live selection before that would see every pair as ``insufficient_data``."""
+@dataclass(frozen=True)
+class ArchiveReadiness:
+    """Whether the archive holds the last complete UTC day before a live selection.
+    ``missing`` lists the candidates without that whole day (the stragglers)."""
+
+    ready: bool
+    day: date
+    candidates: int
+    missing: list[str]
+
+
+def archive_ready(
+    store: ResearchStore, as_of: datetime, now: datetime | None = None
+) -> ArchiveReadiness:
+    """Ready when the last complete UTC day before ``as_of`` (Sunday for a Monday) is fully
+    stored and known (24 candles) for every candidate (symbols with a 1h candle known in the 7
+    days before ``as_of``). Once ``now`` is more than ARCHIVE_LATE_AFTER past the week's start,
+    at least ARCHIVE_QUORUM of the candidates is enough; the rest are listed in ``missing``
+    and in the week's report. No candidates: not ready."""
     at = _utc(as_of)
-    if reference not in store.symbols("1h"):
-        return False
-    con = store.connect(at)
+    clock = _utc(now, "now") if now is not None else at
+    end = datetime(at.year, at.month, at.day, tzinfo=UTC)
+    day = end - timedelta(days=1)
+    names = candidates(store, at)
+    if not names:
+        return ArchiveReadiness(False, day.date(), 0, [])
+    con = store.connect(at, ["klines_1h"])
     try:
-        (n,) = cast(
-            tuple[int],
-            con.execute(
-                "SELECT count(DISTINCT open_time) FROM klines_1h WHERE symbol = ? "
-                "AND open_time >= ? AND open_time < ? AND known_at <= ?",
-                [reference, at - timedelta(days=1), at, at],
-            ).fetchone(),
-        )
-    except duckdb.CatalogException:
-        return False
+        rows = con.execute(
+            "SELECT symbol, count(DISTINCT open_time) FROM klines_1h "
+            "WHERE symbol IN (SELECT unnest(?)) AND open_time >= ? AND open_time < ? "
+            "AND known_at <= ? GROUP BY symbol",
+            [names, day, end, at],
+        ).fetchall()
     finally:
         con.close()
-    return n == 24
+    full = {str(s) for s, n in rows if int(n) == 24}
+    missing = [s for s in names if s not in full]
+    late = clock - week_start(at) > ARCHIVE_LATE_AFTER
+    quorum = (len(names) - len(missing)) / len(names) >= ARCHIVE_QUORUM
+    return ArchiveReadiness(not missing or (late and quorum), day.date(), len(names), missing)
 
 
 # ---- assembling and hashing ---------------------------------------------------------------
 
 
-def _row_json(r: UniverseRow) -> dict[str, Any]:
+def _rounded(value: Any) -> Any:
+    """Floats as text with 10 significant digits, so float noise never changes the hash."""
+    return format(value, ".10g") if isinstance(value, float) else value
+
+
+def _hashed_row(r: UniverseRow) -> dict[str, Any]:
     return {
-        "week": r.week.isoformat(),
-        "as_of": r.as_of.isoformat(),
-        "known_at": r.known_at.isoformat(),
         "symbol": r.symbol,
         "selected": r.selected,
         "rank": r.rank,
         "reasons": list(r.reasons),
-        "metrics": asdict(r.metrics),
         "notice": r.notice,
         "monitoring_tag_known": r.monitoring_tag_known,
+        "metrics": {k: _rounded(v) for k, v in asdict(r.metrics).items()},
     }
 
 
 def _sha256(rows: Sequence[UniverseRow]) -> str:
+    """sha256 of the decisions (symbol, selected, rank, reasons, notice) and the metrics
+    rounded to 10 significant digits, with the code version."""
     body = json.dumps(
-        {"code_version": UNIVERSE_CODE_VERSION, "rows": [_row_json(r) for r in rows]},
+        {
+            "code_version": UNIVERSE_CODE_VERSION,
+            "weeks": sorted({r.week.isoformat() for r in rows}),
+            "as_of": sorted({r.as_of.isoformat() for r in rows}),
+            "rows": [_hashed_row(r) for r in rows],
+        },
         sort_keys=True,
         separators=(",", ":"),
-        allow_nan=False,
     )
     return hashlib.sha256(body.encode()).hexdigest()
 
@@ -510,12 +422,12 @@ def select_universe(
     notice exclusions of a live week."""
     at = _utc(as_of)
     captured = _captured_spreads(store, at)
-    con = store.connect(at)
+    con = store.connect(at, ["klines_1h"])
     try:
         evaluations = []
         for s in _maybe_candidates(store, at, at):
-            hist = _PairHistory(s, _load(con, s))
-            if hist.is_candidate(at):
+            hist = PairHistory(s, _load(con, s))
+            if hist.has_candle_known_in(at - CANDIDATE_WINDOW, at):
                 evaluations.append(_evaluate(hist, at, cfg, stops, captured, live))
     finally:
         con.close()
@@ -548,12 +460,12 @@ def _compute(
         return {}
     captured = {m: _captured_spreads(store, m) for m in moments}
     per_week: dict[datetime, list[_Evaluation]] = {m: [] for m in moments}
-    con = store.connect(moments[-1])
+    con = store.connect(moments[-1], ["klines_1h"])
     try:
         for s in _maybe_candidates(store, moments[0], moments[-1]):
-            hist = _PairHistory(s, _load(con, s))
+            hist = PairHistory(s, _load(con, s))
             for m in moments:
-                if hist.is_candidate(m):
+                if hist.has_candle_known_in(m - CANDIDATE_WINDOW, m):
                     per_week[m].append(_evaluate(hist, m, cfg, stops, captured[m], None))
     finally:
         con.close()
@@ -772,7 +684,7 @@ def publish_current(store: ResearchStore, sel: UniverseSelection) -> Path:
 
 def universe_members(store: ResearchStore) -> list[str]:
     """Every symbol selected in any stored week."""
-    con = store.connect(datetime.now(UTC))
+    con = store.connect(datetime.now(UTC), ["universe"])
     try:
         rows = con.execute("SELECT DISTINCT symbol FROM universe WHERE selected").fetchall()
     except duckdb.CatalogException:  # no stored universe yet

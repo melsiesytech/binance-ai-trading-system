@@ -368,3 +368,63 @@ def test_universe_info_alert_gives_the_host_report_path(env: Env) -> None:
     [info] = result.alerts
     assert "./reports/universe/2024-01-08.md" in info.text
     assert str(env.reports) not in info.text
+
+
+# --- final review: store lock, one disk walk per run, stragglers ---------------------------
+
+
+def test_archive_update_is_busy_while_the_store_is_locked(env: Env) -> None:
+    _month(env.fetch, "AAAUSDT", "1h", "2024-01")
+    with env.store.lock():  # a manual `research data sync` holds the lock
+        result = env.jobs()["archive_update"].run(NOW)
+    assert result.ok is False and "busy" in result.summary and not result.alerts
+    assert result.retry_next_tick and env.store.symbols("1h") == []
+    assert env.jobs()["archive_update"].run(NOW + timedelta(minutes=1)).ok  # the next tick
+
+
+def test_universe_job_is_busy_while_the_store_is_locked(env: Env) -> None:
+    _history(env.store)
+    with env.store.lock():
+        result = env.jobs()["universe"].run(NOW)
+    assert result.ok is False and "busy" in result.summary and not result.alerts
+    assert result.retry_next_tick
+    assert not (env.root / "universe").exists() and EXCHANGE_INFO_URL not in env.fetch.calls
+    assert env.jobs()["universe"].run(NOW + timedelta(minutes=1)).ok
+
+
+def test_archive_update_walks_the_store_once_per_run(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.ops import disk
+
+    for month in ("2024-01", "2024-02", "2024-03"):
+        _month(env.fetch, "AAAUSDT", "1h", month)
+    walks: list[Path] = []
+    real = disk.usage_bytes
+
+    def counting(root: Path) -> int:
+        walks.append(root)
+        return real(root)
+
+    monkeypatch.setattr(disk, "usage_bytes", counting)
+    result = env.jobs()["archive_update"].run(NOW)
+    assert result.ok, result.summary
+    assert env.store.months("1h", "AAAUSDT") == ["2024-01", "2024-02", "2024-03"]
+    assert walks == [env.root]
+
+
+def test_universe_job_selects_after_24h_with_stragglers_in_the_report(env: Env) -> None:
+    for i in range(19):
+        put_hourly(env.store, f"S{i:02d}USDT", START, WEEK)
+    put_hourly(env.store, "LATEUSDT", START, WEEK - timedelta(hours=5))
+    symbols = [f"S{i:02d}USDT" for i in range(19)] + ["LATEUSDT"]
+    info = {"symbols": [{"symbol": s, "status": "TRADING"} for s in symbols]}
+    env.fetch.responses[EXCHANGE_INFO_URL] = json.dumps(info).encode()
+    universe = env.jobs()["universe"]
+    waiting = universe.run(NOW)
+    assert waiting.ok is False and "LATEUSDT" in waiting.summary
+    done = universe.run(WEEK + timedelta(hours=25))
+    assert done.ok, done.summary
+    r = json.loads((env.reports / "2024-01-08.json").read_text())
+    assert r["archive_stragglers"] == ["LATEUSDT"]
+    assert "LATE/USDT" in (env.reports / "2024-01-08.md").read_text()

@@ -12,11 +12,17 @@ ok with a critical alert naming them.
 - the week is stored but not published (a crash between saving and publishing): its report
   is written if missing, it is recorded in the ledger if it is not, and it is published. A
   stored week is never selected again;
-- the reference pair's last day before the week is not stored yet: not ok, "waiting for
-  archive"; the scheduler retries it, nothing is fetched or decided;
+- the last complete day before the week is not stored for every candidate pair (or, once the
+  week is more than 24 h old, for at least 95% of them): not ok, "waiting for archive" naming
+  the stragglers; the scheduler retries it, nothing is fetched or decided. Stragglers of a
+  week selected on the 95% rule are listed in its report;
 - else: live inputs are fetched, the week is selected, saved, reported, recorded and then
   published (``current.json`` last, so a published week is always a recorded one), with an
   info alert listing the pairs in and out. A failure publishes nothing (fail closed).
+
+Both jobs hold the store lock (``ResearchStore.lock``) while they run; a job that finds it
+held by a manual command returns "busy" (not ok, no alert): the scheduler logs it and runs the
+job again on the next tick.
 
 Public market data only: no API keys. The universe is research data; it never changes the
 trading allowlist.
@@ -32,13 +38,13 @@ from typing import Any
 
 from trading_system.ops.alerts import Alert
 from trading_system.ops.config import OpsConfig
-from trading_system.ops.disk import BudgetExceeded, require_room
+from trading_system.ops.disk import BudgetExceeded, DiskBudget
 from trading_system.ops.scheduler import Job, JobResult, Scheduler
 from trading_system.persistence.ledger import Ledger
 from trading_system.research.config import ResearchDataConfig
 from trading_system.research.data.archive import usdt_symbols
 from trading_system.research.data.fetch import Fetch, FetchError
-from trading_system.research.data.store import ResearchStore
+from trading_system.research.data.store import ResearchStore, StoreBusy
 from trading_system.research.data.sync import Manifest, sync_symbol
 from trading_system.research.universe import select as uni
 from trading_system.research.universe.metrics import StopFn
@@ -59,6 +65,12 @@ def _names(items: Sequence[str]) -> str:
 # ---- archive ----------------------------------------------------------------------------
 
 
+def _busy(exc: StoreBusy) -> JobResult:
+    """Another research command holds the store lock: not ok, no alert; the scheduler logs
+    "busy" and runs the job again on the next tick."""
+    return JobResult(False, str(exc), retry_next_tick=True)
+
+
 def archive_update(
     cfg: ResearchDataConfig,
     store: ResearchStore,
@@ -66,16 +78,29 @@ def archive_update(
     budget_bytes: int,
     now: datetime,
 ) -> JobResult:
-    """One sync pass over every configured interval. Not ok, with a critical alert, on any
-    refused file, symbol error, listing failure or budget stop."""
+    """One sync pass over every configured interval, under the store lock. Not ok, with a
+    critical alert, on any refused file, symbol error, listing failure or budget stop; not ok
+    without an alert ("busy") while another research command holds the lock."""
+    try:
+        with store.lock():
+            return _archive_update(cfg, store, fetch, budget_bytes, now)
+    except StoreBusy as exc:
+        return _busy(exc)
+
+
+def _archive_update(
+    cfg: ResearchDataConfig,
+    store: ResearchStore,
+    fetch: Fetch,
+    budget_bytes: int,
+    now: datetime,
+) -> JobResult:
     manifest = Manifest(store.root)
     downloaded = 0
     refused: list[str] = []
     errors: dict[str, str] = {}
     notes: list[str] = []
-
-    def room(n: int) -> None:
-        require_room(store.root, budget_bytes, n)
+    budget = DiskBudget(store.root, budget_bytes)  # one walk per run, then a running total
 
     for interval, spec in cfg.archive.intervals.items():
         if spec.symbols == "all":
@@ -91,7 +116,17 @@ def archive_update(
                 continue
         for symbol in symbols:
             try:
-                res = sync_symbol(fetch, store, manifest, symbol, interval, spec.since, now, room)
+                res = sync_symbol(
+                    fetch,
+                    store,
+                    manifest,
+                    symbol,
+                    interval,
+                    spec.since,
+                    now,
+                    budget.require,
+                    budget.add,
+                )
             except BudgetExceeded as exc:
                 text = f"archive update stopped at the disk budget: {exc}"
                 return JobResult(False, text, [Alert("critical", ARCHIVE_KEY, text)])
@@ -151,15 +186,17 @@ def finish_live_week(
     ledger: Ledger,
     reports_dir: Path,
     now: datetime,
+    stragglers: Sequence[str] = (),
 ) -> Alert:
     """Report (if missing), record (if not recorded) and publish a stored live week. Each step
     is idempotent, so a run that crashed half way is completed, never repeated. Returns the
     info alert with the pairs in and out. A past (non-live) week is refused before anything is
-    written or recorded."""
+    written or recorded. ``stragglers`` (candidates whose last day was not in the archive) go
+    into the report."""
     if not sel.live:
         raise uni.UniverseError(f"week {sel.week} is not a live selection; not published")
     previous = uni.load_selection(store, sel.week - timedelta(days=7))
-    r = report(sel, previous)
+    r = report(sel, previous, stragglers)
     md, js = reports_dir / f"{sel.week}.md", reports_dir / f"{sel.week}.json"
     if not (md.is_file() and js.is_file()):
         reports_dir.mkdir(parents=True, exist_ok=True)
@@ -209,6 +246,47 @@ def universe_job(
     warned: dict[str, datetime] | None = None,
     repeat_after: timedelta = timedelta(hours=6),
 ) -> JobResult:
+    """The weekly live selection, under the store lock ("busy" while another research
+    command holds it; retried)."""
+    try:
+        with store.lock():
+            return _universe_job(
+                cfg,
+                store,
+                ledger,
+                fetch,
+                announcements_fetch,
+                stops,
+                reports_dir,
+                now,
+                warned,
+                repeat_after,
+            )
+    except StoreBusy as exc:
+        return _busy(exc)
+
+
+def _waiting_text(status: uni.ArchiveReadiness) -> str:
+    if status.candidates == 0:
+        return "waiting for archive: no candidate pairs stored yet"
+    return (
+        f"waiting for archive: {len(status.missing)} of {status.candidates} candidate pairs "
+        f"lack the complete 1h day {status.day}: {_names(status.missing)}"
+    )
+
+
+def _universe_job(
+    cfg: ResearchDataConfig,
+    store: ResearchStore,
+    ledger: Ledger,
+    fetch: Fetch,
+    announcements_fetch: Callable[[], Mapping[str, Any]],
+    stops: StopFn,
+    reports_dir: Path,
+    now: datetime,
+    warned: dict[str, datetime] | None,
+    repeat_after: timedelta,
+) -> JobResult:
     as_of = uni.week_start(now)
     week = as_of.date()
     try:
@@ -218,8 +296,9 @@ def universe_job(
                 return JobResult(True, f"week {week} already selected")
             alert = finish_live_week(store, existing, ledger, reports_dir, now)
             return JobResult(True, f"week {week} already selected; published", [alert])
-        if not uni.archive_ready(store, as_of):
-            text = f"waiting for archive: BTCUSDT 1h for the day before {week} is not stored yet"
+        status = uni.archive_ready(store, as_of, now)
+        if not status.ready:
+            text = _waiting_text(status)
             return JobResult(
                 False, text, _late_warning(week, text, as_of, now, warned, repeat_after)
             )
@@ -232,7 +311,7 @@ def universe_job(
         )
         sel = uni.select_universe(store, as_of, cfg.universe, stops, inputs)
         uni.save_selection(store, sel)  # refuses an empty live selection
-        alert = finish_live_week(store, sel, ledger, reports_dir, now)
+        alert = finish_live_week(store, sel, ledger, reports_dir, now, status.missing)
     except uni.UniverseError as exc:
         text = f"Research universe week {week} not published: {exc}"
         return JobResult(False, text, [Alert("critical", UNIVERSE_KEY, text)])

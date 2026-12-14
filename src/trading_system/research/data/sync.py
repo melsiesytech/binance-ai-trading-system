@@ -141,11 +141,21 @@ def sync_symbol(
     since: str,
     now: datetime,
     room: Callable[[int], None],
+    wrote: Callable[[int], None] | None = None,
 ) -> SyncResult:
     """Monthly zips for finished months; daily zips of complete UTC days for months whose
     monthly zip is not listed yet. A later monthly zip replaces the merged daily month.
-    ``room`` raising (budget) propagates before anything is written."""
+    ``room`` raising (budget) propagates before anything is written; ``wrote`` is told the
+    net bytes each write added (new file size minus the size of the file it replaced)."""
     result = SyncResult()
+
+    def write(month: str, df: pd.DataFrame) -> None:
+        path = store.kline_path(interval, symbol, month)
+        before = path.stat().st_size if path.is_file() else 0
+        store.write_klines(interval, symbol, month, df)
+        if wrote is not None:
+            wrote(path.stat().st_size - before)
+
     files = [f for f in archive_files(fetch, symbol, interval) if f.period[:7] >= since]
     monthly = [f for f in files if f.kind == "monthly"]
     listed_months = {f.period for f in monthly}
@@ -175,7 +185,7 @@ def sync_symbol(
         if got is None:
             continue
         _, sha, df = got
-        store.write_klines(interval, symbol, f.period, df)
+        write(f.period, df)
         manifest.append(_entry(f, "ingested", sha, df, "", now))
         result.downloaded += 1
 
@@ -191,7 +201,7 @@ def sync_symbol(
             existing = store.read_month(interval, symbol, month)
             merged = df if existing is None else pd.concat([existing, df], ignore_index=True)
             merged = merged.drop_duplicates(subset="open_time", keep="last")
-            store.write_klines(interval, symbol, month, merged)
+            write(month, merged)
             manifest.append(_entry(f, "ingested", sha, df, "", now))
             result.downloaded += 1
     return result

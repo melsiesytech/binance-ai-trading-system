@@ -206,3 +206,60 @@ def test_macro_view_hides_unannounced_releases(tmp_path: Path) -> None:
     starts = [datetime.fromtimestamp(r[0], UTC) for r in rows]
     assert datetime(2023, 2, 1, 19, 0, tzinfo=UTC) in starts
     assert datetime(2023, 3, 22, 18, 0, tzinfo=UTC) not in starts
+
+
+# --- final review: lazy views, per-symbol files, store lock ----------------------------------
+
+
+def test_connect_creates_only_requested_views(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path, macro_path=_macro(tmp_path / "macro.yaml"))
+    store.write_klines("1h", "BTCUSDT", "2024-01", _frame())
+    store.write_klines("1m", "BTCUSDT", "2024-01", _frame(interval="1m", rows=60))
+    at = T0 + timedelta(days=5)
+
+    def views(con: duckdb.DuckDBPyConnection) -> set[str]:
+        rows = con.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall()
+        tables = con.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+        names = {str(v) for (v,) in rows} | {str(t) for (t,) in tables}
+        return names | ({"macro_events"} if _has(con, "macro_events") else set())
+
+    assert views(store.connect(at, ["klines_1h"])) == {"klines_1h"}
+    assert views(store.connect(at, ["klines_1m", "macro_events"])) == {"klines_1m", "macro_events"}
+    assert views(store.connect(at)) == {"klines_1h", "klines_1m", "macro_events"}
+    with pytest.raises(ValueError, match="unknown dataset"):
+        store.connect(at, ["klines_5m"])
+
+
+def _has(con: duckdb.DuckDBPyConnection, name: str) -> bool:
+    try:
+        con.execute(f"SELECT 1 FROM {name} LIMIT 0")  # noqa: S608 - test constant
+    except duckdb.CatalogException:
+        return False
+    return True
+
+
+def test_klines_for_symbols_reads_only_their_files(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    store.write_klines("1h", "BTCUSDT", "2024-01", _frame())
+    other = store.write_klines("1h", "ETHUSDT", "2024-01", _frame("ETHUSDT"))
+    other.write_bytes(b"not parquet")  # any read of ETHUSDT's file would fail
+    at = T0 + timedelta(days=5)
+    df = store.klines("1h", ["BTCUSDT"], T0, at, at)
+    assert len(df) == 24 and set(df["symbol"]) == {"BTCUSDT"}
+    with pytest.raises(duckdb.Error):
+        store.klines("1h", None, T0, at, at)
+
+
+def test_store_lock_is_exclusive(tmp_path: Path) -> None:
+    from trading_system.research.data.store import StoreBusy
+
+    store = ResearchStore(tmp_path / "md")
+    with store.lock():
+        assert (tmp_path / "md" / ".lock").is_file()
+        with pytest.raises(StoreBusy, match="busy"), ResearchStore(tmp_path / "md").lock():
+            pass
+    with store.lock():  # released on exit
+        pass
+    store.write_klines("1h", "BTCUSDT", "2024-01", _frame())
+    con = store.connect(T0 + timedelta(days=5))
+    assert con.execute("SELECT count(*) FROM klines_1h").fetchone() == (24,)  # .lock ignored

@@ -234,3 +234,20 @@ def test_verify_fetch_error_is_a_mismatch_not_a_traceback(tmp_path: Path) -> Non
 
     res = verify_period(boom, store, manifest, "BTCUSDT", "1h", "2024-01")
     assert res.match is False and "503" in res.detail
+
+
+def test_sync_reports_bytes_written_net_of_replaced_files(tmp_path: Path) -> None:
+    w = ArchiveWorld()
+    _month(w, "2024-01")
+    store, manifest = ResearchStore(tmp_path), Manifest(tmp_path)
+    written: list[int] = []
+    sync_symbol(w, store, manifest, "BTCUSDT", "1h", "2024-01", NOW, _noroom, written.append)
+    path = store.kline_path("1h", "BTCUSDT", "2024-01")
+    assert written == [path.stat().st_size]
+    for d in (1, 2):  # daily files merged into March: each rewrite adds only its growth
+        p = f"2024-03-{d:02d}"
+        start = datetime(2024, 3, d, tzinfo=UTC)
+        w.add("BTCUSDT", "1h", "daily", p, kline_zip("BTCUSDT", "1h", p, 24, start=start))
+    sync_symbol(w, store, manifest, "BTCUSDT", "1h", "2024-01", NOW, _noroom, written.append)
+    march = store.kline_path("1h", "BTCUSDT", "2024-03")
+    assert sum(written[1:]) == march.stat().st_size and len(written) == 3

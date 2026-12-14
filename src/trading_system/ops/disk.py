@@ -38,6 +38,35 @@ def require_room(root: Path, budget_bytes: int, incoming: int) -> None:
         )
 
 
+class DiskBudget:
+    """The budget for one writer run (an archive sync): the tree is walked once, on the first
+    ``require``, and each write then adds the bytes it wrote (``add``), so a sync of thousands
+    of files does not walk the store before each one."""
+
+    def __init__(self, root: Path, budget_bytes: int) -> None:
+        self.root = root
+        self.budget_bytes = budget_bytes
+        self._used: int | None = None
+
+    @property
+    def used(self) -> int:
+        if self._used is None:
+            self._used = usage_bytes(self.root)
+        return self._used
+
+    def require(self, incoming: int) -> None:
+        """Raise ``BudgetExceeded`` if ``incoming`` more bytes would exceed the budget."""
+        if self.used + incoming > self.budget_bytes:
+            raise BudgetExceeded(
+                f"market-data budget {self.budget_bytes / 1e9:.1f} GB: "
+                f"{self.used / 1e9:.1f} GB used, {incoming / 1e9:.3f} GB incoming"
+            )
+
+    def add(self, written: int) -> None:
+        """Count bytes written (negative when a rewrite shrank a file)."""
+        self._used = self.used + written
+
+
 def disk_state(usage: int, budget_bytes: int, warn_fraction: Decimal) -> CheckState:
     detail = f"market data uses {usage / 1e9:.1f} GB of the {budget_bytes / 1e9:.1f} GB budget"
     if usage > budget_bytes:

@@ -655,8 +655,23 @@ def _research_verify(args: argparse.Namespace, store: Any, symbols: list[str] | 
 def _research_sync(
     args: argparse.Namespace, store: Any, symbols: list[str] | None, config_dir: Path
 ) -> int:
+    """Archive sync under the store lock: exits 1 ("busy") while the research service or
+    another command holds it."""
+    from trading_system.research.data.store import StoreBusy
+
+    try:
+        with store.lock():
+            return _research_sync_locked(args, store, symbols, config_dir)
+    except StoreBusy as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+
+
+def _research_sync_locked(
+    args: argparse.Namespace, store: Any, symbols: list[str] | None, config_dir: Path
+) -> int:
     from trading_system.ops.config import load_ops_config
-    from trading_system.ops.disk import BudgetExceeded, require_room
+    from trading_system.ops.disk import BudgetExceeded, DiskBudget
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.archive import usdt_symbols
     from trading_system.research.data.fetch import FetchError
@@ -691,6 +706,7 @@ def _research_sync(
         return 1
     downloaded = skipped = 0
     refused: list[str] = []
+    disk = DiskBudget(root, budget)  # one walk per run, then a running total
     for symbol in symbols:
         try:
             res = sync_symbol(
@@ -701,7 +717,8 @@ def _research_sync(
                 args.interval,
                 args.since or spec.since,
                 now,
-                lambda n: require_room(root, budget, n),
+                disk.require,
+                disk.add,
             )
         except BudgetExceeded as exc:
             print(json.dumps({"error": str(exc), "budget_stop": True, "downloaded": downloaded}))
@@ -743,11 +760,24 @@ def _aware(value: datetime | None, name: str) -> datetime | None:
 
 
 def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) -> int:
+    """``universe select`` under the store lock: exits 1 ("busy") while the research service
+    or another command holds it."""
+    from trading_system.research.data.store import StoreBusy
+
+    try:
+        with store.lock():
+            return _research_universe_select_locked(args, store, cfg)
+    except StoreBusy as exc:
+        print(json.dumps({"error": str(exc), "published": False}))
+        return 1
+
+
+def _research_universe_select_locked(args: argparse.Namespace, store: Any, cfg: Any) -> int:
     from trading_system.research.universe import select as uni
 
     now = _aware(args.now, "--now") or datetime.now(UTC)
     current = uni.week_start(now)
-    as_of = _aware(args.as_of, "--as-of") or current
+    as_of = args.as_of or current  # parsed as Monday 00:00 UTC by argparse
     if as_of > now:
         print(json.dumps({"error": "--as-of is in the future"}))
         return 1
@@ -767,17 +797,23 @@ def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) ->
                 )
             )
             return 0
-        if live and not uni.archive_ready(store, as_of):
-            print(
-                json.dumps(
-                    {
-                        "error": "archive not ready: the last complete day of the reference "
-                        "pair is not stored yet; run research data sync and retry",
-                        "published": False,
-                    }
+        stragglers: list[str] = []
+        if live:
+            status = uni.archive_ready(store, as_of, now)
+            if not status.ready:
+                print(
+                    json.dumps(
+                        {
+                            "error": f"archive not ready: {len(status.missing)} of "
+                            f"{status.candidates} candidate pairs lack the complete 1h day "
+                            f"{status.day}; run research data sync and retry",
+                            "missing": status.missing,
+                            "published": False,
+                        }
+                    )
                 )
-            )
-            return 1
+                return 1
+            stragglers = status.missing
     except uni.UniverseError as exc:
         print(json.dumps({"error": str(exc), "published": False}))
         return 1
@@ -793,7 +829,9 @@ def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) ->
         return 1
     ledger, engine = opened
     try:
-        return _select_week(args, store, cfg, as_of, now, live=True, ledger=ledger)
+        return _select_week(
+            args, store, cfg, as_of, now, live=True, ledger=ledger, stragglers=stragglers
+        )
     finally:
         engine.dispose()
 
@@ -844,6 +882,7 @@ def _select_week(
     *,
     live: bool,
     ledger: Ledger | None,
+    stragglers: list[str] | None = None,
 ) -> int:
     from trading_system.research.universe import select as uni
     from trading_system.research.universe.report import render_markdown, report
@@ -864,7 +903,7 @@ def _select_week(
         print(json.dumps({"error": str(exc), "published": False}))
         return 1
     previous = uni.load_selection(store, sel.week - timedelta(days=7))
-    r = report(sel, previous)
+    r = report(sel, previous, stragglers or [])
     args.out.mkdir(parents=True, exist_ok=True)
     md, js = args.out / f"{sel.week}.md", args.out / f"{sel.week}.json"
     js.write_text(json.dumps(r, indent=2))
@@ -881,6 +920,7 @@ def _select_week(
                 "sha256": sel.sha256,
                 "published": live,
                 "report": [str(md), str(js)],
+                "archive_stragglers": r["archive_stragglers"],
             }
         )
     )
@@ -891,6 +931,7 @@ def _research_universe(args: argparse.Namespace, store: Any, config_dir: Path) -
     from datetime import date
 
     from trading_system.research.config import load_research_data_config
+    from trading_system.research.data.store import StoreBusy
     from trading_system.research.universe import select as uni
 
     cfg = load_research_data_config(config_dir / "research" / "data.yaml").universe
@@ -918,8 +959,9 @@ def _research_universe(args: argparse.Namespace, store: Any, config_dir: Path) -
                 out["warning"] = "no weeks in range"
             print(json.dumps(out))
             return 1 if bad else 0
-        sels = uni.backfill(store, cfg, _universe_stops(), start, end)
-    except (ValueError, uni.UniverseError) as exc:
+        with store.lock():  # writes weeks: never beside a sync or another backfill
+            sels = uni.backfill(store, cfg, _universe_stops(), start, end)
+    except (ValueError, uni.UniverseError, StoreBusy) as exc:
         print(json.dumps({"error": str(exc)}))
         return 1
     result: dict[str, Any] = {
@@ -942,6 +984,21 @@ def _positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
     return number
+
+
+def _monday_utc(value: str) -> datetime:
+    """``--as-of``: an ISO time that is a Monday 00:00 UTC (weeks start then)."""
+    hint = "expected a Monday 00:00 UTC with a timezone, e.g. 2024-01-08T00:00:00+00:00"
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{hint}; got {value!r}") from exc
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise argparse.ArgumentTypeError(f"{hint}; got {value!r} (no timezone)")
+    utc = moment.astimezone(UTC)
+    if utc.weekday() != 0 or (utc.hour, utc.minute, utc.second, utc.microsecond) != (0, 0, 0, 0):
+        raise argparse.ArgumentTypeError(f"{hint}; got {value!r}")
+    return utc
 
 
 def _iso_date(value: str) -> Any:
@@ -1177,7 +1234,10 @@ def main(argv: list[str] | None = None) -> int:
         "select", help="select a week; the current week is live and publishes current.json"
     )
     usel.add_argument(
-        "--as-of", type=datetime.fromisoformat, default=None, help="ISO time with timezone"
+        "--as-of",
+        type=_monday_utc,
+        default=None,
+        help="a Monday 00:00 UTC, e.g. 2024-01-08T00:00:00+00:00",
     )
     usel.add_argument("--out", type=Path, default=Path("reports/universe"))
     ubf = universe_sub.add_parser(

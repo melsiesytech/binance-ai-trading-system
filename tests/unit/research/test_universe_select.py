@@ -99,7 +99,7 @@ def test_top_30_by_volume(tmp_path: Path) -> None:
     assert [_row(sel, s).rank for s in sel.selected] == list(range(1, 31))
     assert all(r.reasons == [] for r in sel.rows if r.selected)
     assert sel.week == WEEK and sel.as_of == AS_OF and not sel.live
-    assert sel.code_version == UNIVERSE_CODE_VERSION == "9.0"
+    assert sel.code_version == UNIVERSE_CODE_VERSION == "9.1"
     assert all(r.known_at == AS_OF and r.known_at.tzinfo is not None for r in sel.rows)
 
 
@@ -487,31 +487,62 @@ def test_backfill_keeps_a_stored_live_week(tmp_path: Path) -> None:
 # --- review fix round 1 ---------------------------------------------------------------------
 
 
-def test_archive_ready_needs_the_last_day_of_the_reference(tmp_path: Path) -> None:
+def test_archive_ready_needs_the_last_day_of_every_candidate(tmp_path: Path) -> None:
+    """Final-review ruling: ready when the last complete day before as_of is fully stored for
+    ALL candidates, not just BTCUSDT."""
     store = ResearchStore(tmp_path)
-    assert archive_ready(store, AS_OF) is False  # no store at all
+    assert archive_ready(store, AS_OF).ready is False  # no store at all
     put_hourly(store, "ETHUSDT", START, AS_OF)
-    assert archive_ready(store, AS_OF) is False  # no BTCUSDT
-    assert archive_ready(store, AS_OF, "ETHUSDT") is True
+    status = archive_ready(store, AS_OF)
+    assert status.ready is True and status.candidates == 1 and status.missing == []
+    assert status.day == date(2024, 1, 7)
     put_hourly(store, "BTCUSDT", START, AS_OF - timedelta(hours=1))  # Sunday 23:00 missing
-    assert archive_ready(store, AS_OF) is False
+    status = archive_ready(store, AS_OF)
+    assert status.ready is False and status.missing == ["BTCUSDT"] and status.candidates == 2
     put_hourly(store, "BTCUSDT", AS_OF - timedelta(hours=1), AS_OF)
-    assert archive_ready(store, AS_OF) is True
-    assert archive_ready(store, AS_OF + timedelta(days=1)) is False  # Monday not stored yet
+    assert archive_ready(store, AS_OF).ready is True
+    assert archive_ready(store, AS_OF + timedelta(days=1)).ready is False  # Monday not stored
 
 
 def test_archive_ready_needs_a_complete_day_and_known_candles(tmp_path: Path) -> None:
     store = ResearchStore(tmp_path)
     hole = [AS_OF - timedelta(hours=10)]
     put_hourly(store, "BTCUSDT", START, AS_OF, skip=hole)
-    assert archive_ready(store, AS_OF) is False  # a hole inside the last day
+    assert archive_ready(store, AS_OF).ready is False  # a hole inside the last day
     late = ResearchStore(tmp_path / "late")
     put_hourly(late, "BTCUSDT", START, AS_OF)
     month = late.read_month("1h", "BTCUSDT", "2024-01")
     assert month is not None
     month.loc[month.index[-1], "known_at"] = pd.Timestamp(AS_OF + timedelta(hours=2))
     late.write_klines("1h", "BTCUSDT", "2024-01", month)
-    assert archive_ready(late, AS_OF) is False  # the last candle was published after as_of
+    assert archive_ready(late, AS_OF).ready is False  # the last candle was published late
+
+
+def test_archive_ready_after_24h_with_95_percent_lists_stragglers(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    for i in range(19):
+        put_hourly(store, _sym(i), AS_OF - timedelta(days=3), AS_OF)
+    put_hourly(store, "LATEUSDT", AS_OF - timedelta(days=3), AS_OF - timedelta(hours=5))
+    early = archive_ready(store, AS_OF, AS_OF + timedelta(hours=4))
+    assert early.ready is False and early.missing == ["LATEUSDT"]
+    edge = archive_ready(store, AS_OF, AS_OF + timedelta(hours=24))  # not yet > 24 h
+    assert edge.ready is False
+    late = archive_ready(store, AS_OF, AS_OF + timedelta(hours=25))
+    assert late.ready is True and late.candidates == 20 and late.missing == ["LATEUSDT"]
+    put_hourly(store, "LATE2USDT", AS_OF - timedelta(days=3), AS_OF - timedelta(hours=5))
+    below = archive_ready(store, AS_OF, AS_OF + timedelta(days=3))  # 19 of 21 < 95%
+    assert below.ready is False and below.missing == ["LATE2USDT", "LATEUSDT"]
+
+
+def test_report_lists_archive_stragglers(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    _eligible(store, "AAAUSDT")
+    sel = select_universe(store, AS_OF, _cfg(), _stops(), _live(["AAAUSDT"]))
+    r = report(sel, None, stragglers=["LATEUSDT"])
+    assert r["archive_stragglers"] == ["LATEUSDT"]
+    assert any("LATE/USDT" in n and "straggler" in n.lower() for n in r["notes"])
+    assert "LATE/USDT" in render_markdown(r)
+    assert report(sel, None)["archive_stragglers"] == []
 
 
 def test_empty_live_selection_is_not_saved_or_published(tmp_path: Path) -> None:
@@ -669,3 +700,150 @@ def test_captured_spread_needs_per_symbol_coverage(tmp_path: Path) -> None:
     assert _row(sel, "SPARSEUSDT").metrics.spread_source == "corwin_schultz"
     assert _row(sel, "SPARSEUSDT").reasons == ["cost"]
     assert sel.selected == ["WIDEUSDT"]
+
+
+# --- final review: volume gaps, one implementation, spec boundaries via select_universe -------
+
+
+def _rewrite(store: ResearchStore, symbol: str, edit: Any) -> None:
+    """Apply ``edit(frame)`` to every stored month of ``symbol``."""
+    for month in store.months("1h", symbol):
+        df = store.read_month("1h", symbol, month)
+        assert df is not None
+        store.write_klines("1h", symbol, month, edit(df))
+
+
+def _hours(df: pd.DataFrame) -> pd.Series:
+    return pd.to_datetime(df["open_time"], utc=True).dt.hour
+
+
+def test_exchange_wide_one_hour_gap_keeps_eligibility(tmp_path: Path) -> None:
+    """One missing hourly candle (an archive gap for every pair) must not empty the universe
+    for 30 days: the day still counts for volume; the gap is the data-quality rule's job."""
+    gap = [AS_OF - timedelta(days=3, hours=-5)]  # Thursday 05:00, inside the volume window
+    sels = []
+    for name, skip in (("full", []), ("gap", gap)):
+        store = ResearchStore(tmp_path / name)
+        for i in range(5):
+            put_hourly(store, _sym(i), START, AS_OF, quote_volume=QV + i * 1e4, skip=skip)
+        put_hourly(store, "LOWVUSDT", START, AS_OF, quote_volume=5e5, skip=skip)
+        sels.append(select_universe(store, AS_OF, _cfg(), _stops()))
+    full, gapped = sels
+    assert gapped.selected == full.selected == [_sym(i) for i in range(4, -1, -1)]
+    assert [(r.symbol, r.reasons) for r in gapped.rows] == [
+        (r.symbol, r.reasons) for r in full.rows
+    ]
+    assert _row(gapped, _sym(0)).metrics.missing_share == pytest.approx(1 / 8760)
+
+
+def test_volume_boundary_through_selection(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    for s in ("EXACTUSDT", "BELOWUSDT"):
+        put_hourly(store, s, START, AS_OF, quote_volume=1e6)
+
+    def exact(df: pd.DataFrame) -> pd.DataFrame:  # 20 x 1M + 4 x 0 = 20,000,000 a day
+        df.loc[_hours(df) >= 20, "quote_volume"] = 0.0
+        return df
+
+    def below(df: pd.DataFrame) -> pd.DataFrame:  # 19,999,999 a day
+        df = exact(df)
+        df.loc[_hours(df) == 0, "quote_volume"] = 999_999.0
+        return df
+
+    _rewrite(store, "EXACTUSDT", exact)
+    _rewrite(store, "BELOWUSDT", below)
+    sel = select_universe(store, AS_OF, _cfg(), _stops())
+    assert _row(sel, "EXACTUSDT").metrics.median_quote_volume == 20_000_000.0
+    assert _row(sel, "EXACTUSDT").reasons == []
+    assert _row(sel, "BELOWUSDT").metrics.median_quote_volume == 19_999_999.0
+    assert _row(sel, "BELOWUSDT").reasons == ["volume"]
+    assert sel.selected == ["EXACTUSDT"]
+
+
+def _capture_spread(root: Path, symbols: list[str], bps: float) -> None:
+    minutes = pd.date_range(AS_OF - timedelta(days=7), AS_OF, freq="min", inclusive="left")
+    frame = pd.DataFrame({"minute": minutes.astype("datetime64[ns, UTC]")})
+    frame["known_at"] = frame["minute"] + pd.Timedelta(minutes=1)
+    (root / "capture" / "minutes").mkdir(parents=True)
+    (root / "capture" / "book").mkdir(parents=True)
+    n = len(symbols)
+    frame.assign(expected=n, book_pairs=n, depth_pairs=n, complete=True).to_parquet(
+        root / "capture" / "minutes" / "data.parquet", index=False
+    )
+    book = pd.concat([frame.assign(symbol=s, spread_bps_mean=bps) for s in symbols])
+    book.to_parquet(root / "capture" / "book" / "data.parquet", index=False)
+
+
+@pytest.mark.parametrize(("stop", "eligible"), [(0.032, True), (0.0319, False)])
+def test_cost_boundary_through_selection(tmp_path: Path, stop: float, eligible: bool) -> None:
+    store = ResearchStore(tmp_path)
+    _eligible(store, "AAAUSDT")
+    _capture_spread(tmp_path, ["AAAUSDT"], 2.0)  # 0.0002 spread: cost exactly 0.0032
+    row = _row(select_universe(store, AS_OF, _cfg(), _stops(stop)), "AAAUSDT")
+    assert row.metrics.spread_source == "capture"
+    assert row.metrics.cost == pytest.approx(0.0032, abs=1e-15)
+    assert row.metrics.stop_distance == stop
+    assert row.reasons == ([] if eligible else ["cost"])
+
+
+def _last_year_hours(*offsets: int) -> list[datetime]:
+    """Open times ``offsets`` hours before AS_OF, kept more than 30 days back so the volume
+    window is untouched."""
+    return [AS_OF - timedelta(days=60) - timedelta(hours=o) for o in offsets]
+
+
+@pytest.mark.parametrize(
+    ("skip", "reasons"),
+    [
+        (_last_year_hours(0, 10, 20, 30, 40, 50, 60, 70), []),  # 8 missing of 8760
+        (_last_year_hours(0, 10, 20, 30, 40, 50, 60, 70, 80), ["data_quality"]),  # 9
+        (_last_year_hours(*range(100, 106)), []),  # a 6 h gap
+        (_last_year_hours(*range(100, 107)), ["data_quality"]),  # a 7 h gap
+    ],
+)
+def test_quality_boundaries_through_selection(
+    tmp_path: Path, skip: list[datetime], reasons: list[str]
+) -> None:
+    store = ResearchStore(tmp_path)
+    put_hourly(store, "AAAUSDT", START, AS_OF, quote_volume=QV, skip=skip)
+    row = _row(select_universe(store, AS_OF, _cfg(), _stops()), "AAAUSDT")
+    assert row.reasons == reasons
+
+
+@pytest.mark.parametrize(("days", "reasons"), [(365, []), (364, ["listing_age"])])
+def test_listing_boundary_through_selection(tmp_path: Path, days: int, reasons: list[str]) -> None:
+    store = ResearchStore(tmp_path)
+    put_hourly(store, "AAAUSDT", AS_OF - timedelta(days=days), AS_OF, quote_volume=QV)
+    row = _row(select_universe(store, AS_OF, _cfg(), _stops()), "AAAUSDT")
+    assert row.metrics.listed_days == days and row.reasons == reasons
+
+
+def test_selection_metrics_equal_pair_metrics(tmp_path: Path) -> None:
+    """One implementation: a selected pair's stored metrics are ``pair_metrics`` exactly."""
+    from trading_system.research.universe.metrics import pair_metrics
+
+    store = ResearchStore(tmp_path)
+    put_hourly(store, "AAAUSDT", START, AS_OF, quote_volume=QV, range_pct=0.0001)
+    sel = select_universe(store, AS_OF, _cfg(), _stops())
+    k = store.klines("1h", ["AAAUSDT"], START, AS_OF, AS_OF)
+    assert _row(sel, "AAAUSDT").metrics == pair_metrics("AAAUSDT", k, AS_OF, _cfg(), _stops())
+
+
+def test_sha256_hashes_decisions_and_rounded_metrics(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from trading_system.research.universe.select import _sha256
+
+    store = ResearchStore(tmp_path)
+    for i in range(3):
+        _eligible(store, _sym(i), qv=QV + i * 1e4)
+    sel = select_universe(store, AS_OF, _cfg(), _stops())
+    r0 = sel.rows[0]
+    v = r0.metrics.median_quote_volume
+    assert v is not None
+    noisy = replace(r0, metrics=replace(r0.metrics, median_quote_volume=v * (1 + 1e-14)))
+    assert _sha256([noisy, *sel.rows[1:]]) == sel.sha256  # float noise below 10 digits
+    moved = replace(r0, metrics=replace(r0.metrics, median_quote_volume=v * (1 + 1e-6)))
+    assert _sha256([moved, *sel.rows[1:]]) != sel.sha256
+    flipped = replace(r0, selected=False, reasons=["rank"])
+    assert _sha256([flipped, *sel.rows[1:]]) != sel.sha256

@@ -170,8 +170,72 @@ def test_cli_select_past_week_is_not_live(
     assert not (root / "universe" / "current.json").exists()
     assert wired.calls == []  # past weeks fetch nothing live
     assert ledger.latest_event([KIND]) is None  # and are not ledgered
-    code, res = _run(capsys, "select", "--root", str(root), "--as-of", "2024-01-08T00:00:00")
-    assert code == 1 and "timezone" in res["error"]
+
+
+@pytest.mark.parametrize(
+    "as_of",
+    [
+        "2024-01-08T00:00:00",  # no timezone
+        "2024-01-09T00:00:00+00:00",  # a Tuesday
+        "2024-01-08T01:00:00+00:00",  # Monday, not 00:00
+        "2024-01-08T00:00:00+02:00",  # Sunday 22:00 UTC
+        "next monday",
+    ],
+)
+def test_cli_select_as_of_must_be_monday_midnight_utc(
+    wired: FakeFetch, tmp_path: Path, capsys: Any, as_of: str
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["research", "universe", "select", "--root", str(tmp_path), "--as-of", as_of])
+    assert exc.value.code == 2
+    assert "Monday 00:00 UTC" in capsys.readouterr().err
+
+
+def test_cli_select_accepts_monday_midnight_in_another_offset(
+    wired: FakeFetch, tmp_path: Path, capsys: Any
+) -> None:
+    root = tmp_path / "md"
+    _store(root)
+    code, res = _run(
+        capsys, "select", "--root", str(root), "--out", str(tmp_path / "rep"),
+        "--as-of", "2024-01-08T02:00:00+02:00", "--now", (NOW + timedelta(days=30)).isoformat(),
+    )  # fmt: skip
+    assert code == 0 and res["week"] == "2024-01-08" and res["live"] is False
+
+
+def test_cli_select_and_backfill_refuse_while_the_store_is_locked(
+    wired: FakeFetch, ledger: Ledger, tmp_path: Path, capsys: Any
+) -> None:
+    root = tmp_path / "md"
+    store = _live_store(root)
+    with store.lock():  # the research service is running a job
+        code, res = _run(capsys, "select", "--root", str(root), "--now", NOW.isoformat())
+        assert code == 1 and "busy" in res["error"] and res["published"] is False
+        code, res = _run(
+            capsys, "backfill", "--root", str(root), "--from", "2024-01-01",
+            "--now", NOW.isoformat(),
+        )  # fmt: skip
+        assert code == 1 and "busy" in res["error"]
+    assert not (root / "universe").exists() and wired.calls == []
+    assert ledger.latest_event([KIND]) is None
+
+
+def test_cli_select_lists_archive_stragglers(
+    wired: FakeFetch, ledger: Ledger, tmp_path: Path, capsys: Any
+) -> None:
+    root = tmp_path / "md"
+    store = _live_store(root)
+    for i in range(18):
+        put_hourly(store, f"S{i:02d}USDT", AS_OF - timedelta(days=3), AS_OF)
+    put_hourly(store, "LATEUSDT", AS_OF - timedelta(days=3), AS_OF - timedelta(hours=5))
+    code, res = _run(capsys, "select", "--root", str(root), "--now", NOW.isoformat())
+    assert code == 1 and res["missing"] == ["LATEUSDT"] and res["published"] is False
+    late = (AS_OF + timedelta(hours=25)).isoformat()
+    out = tmp_path / "rep"
+    code, res = _run(capsys, "select", "--root", str(root), "--out", str(out), "--now", late)
+    assert code == 0, res
+    assert res["archive_stragglers"] == ["LATEUSDT"] and res["published"] is True
+    assert json.loads((out / "2024-01-08.json").read_text())["archive_stragglers"] == ["LATEUSDT"]
 
 
 def test_cli_backfill_stops_before_current_week(
