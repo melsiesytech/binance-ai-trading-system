@@ -68,15 +68,8 @@
           "type": "string"
         },
         "value": {
-          "anyOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "string"
-            }
-          ],
-          "title": "Value"
+          "title": "Value",
+          "type": "number"
         }
       },
       "required": [

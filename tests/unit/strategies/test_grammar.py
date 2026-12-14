@@ -12,12 +12,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
-from framekit import make_frame
+from framekit import make_frame, param_sets, trade_samples
 from pydantic import ValidationError
-from test_block_identity import FRAMES, KEYS, REGISTRY, _param_sets, _samples
+from test_block_identity import FRAMES, KEYS, REGISTRY
 
+from trading_system.features.state.registry import FEATURES
 from trading_system.strategies.base import StrategySpec
 from trading_system.strategies.blocks import BLOCKS, BLOCKS_CODE_HASH
+from trading_system.strategies.grammar import MissingFeatureError
 from trading_system.strategies.grammar.compile import GrammarStrategy, compile_spec, registry_item
 from trading_system.strategies.grammar.model import (
     GRAMMAR_VERSION,
@@ -25,6 +27,7 @@ from trading_system.strategies.grammar.model import (
     GrammarSpec,
     canonical_json,
     family_key,
+    int_params,
     library,
     load_spec,
 )
@@ -62,7 +65,7 @@ def test_library_grammar_equals_module_signals(key: str) -> None:
     module = REGISTRY[key].spec
     assert strategy.regimes == module.regimes
     entries = 0
-    for params in _param_sets(key):
+    for params in param_sets(dict(REGISTRY[key].params)):
         for frame in FRAMES:
             got = strategy.signals(frame, params)
             want = module.signals(frame, params)
@@ -76,7 +79,8 @@ def test_library_exits_equal_module(key: str) -> None:
     strategy = compile_spec(LIBRARY[key])
     module = REGISTRY[key].spec
     seen: set[str | None] = set()
-    samples = _samples(key, 500)
+    params0 = dict(REGISTRY[key].params)
+    samples = trade_samples(FRAMES, lambda fr: module.signals(fr, params0), params0, 500)
     trade, row, params = samples[0]
     samples.append((trade, {**row, "atr14": float("nan")}, params))
     for trade, row, params in samples:
@@ -300,3 +304,93 @@ def test_schema_json_current() -> None:
     )
     assert schema["$id"]
     assert set(schema["$defs"]["BlockRef"]["properties"]["block"]["enum"]) == set(BLOCKS)
+
+
+def test_all_state_features_are_st_prefixed() -> None:
+    assert FEATURES and all(k.startswith("st_") for k in FEATURES)
+
+
+@pytest.mark.parametrize("value", ["1", "abc", float("nan"), float("inf"), -float("inf")])
+def test_condition_value_must_be_finite_number(value: object) -> None:
+    raw = _raw()
+    raw["market_state"]["conditions"] = [{"feature": "st_ret_24", "op": ">", "value": value}]
+    with pytest.raises(ValidationError):
+        GrammarSpec.model_validate(raw)
+
+
+def test_not_equal_condition_rejects_nan_rows() -> None:
+    raw = _raw("vol-breakout")
+    raw["market_state"]["conditions"] = [{"feature": "st_ret_24", "op": "!=", "value": 5.0}]
+    cond = compile_spec(GrammarSpec.model_validate(raw))
+    params = dict(REGISTRY["vol-breakout"].params)
+    frame = FRAMES[2].copy()
+    base = compile_spec(LIBRARY["vol-breakout"]).signals(frame, params)["entry"]
+    assert base.any()
+    frame["st_ret_24"] = 1.0
+    assert cond.signals(frame, params)["entry"].equals(base)
+    frame["st_ret_24"] = np.nan
+    assert not cond.signals(frame, params)["entry"].any()
+
+
+def test_missing_feature_column_raises_typed_error() -> None:
+    raw = _raw("vol-breakout")
+    raw["market_state"]["conditions"] = [{"feature": "st_ret_24", "op": ">", "value": 0}]
+    strategy = compile_spec(GrammarSpec.model_validate(raw))
+    frame = FRAMES[2]
+    assert "st_ret_24" not in frame.columns
+    with pytest.raises(MissingFeatureError, match="vol-breakout.*st_ret_24"):
+        strategy.signals(frame, dict(REGISTRY["vol-breakout"].params))
+    assert issubclass(MissingFeatureError, ValueError)
+
+
+def test_int_arg_param_needs_whole_number_range() -> None:
+    raw = _raw("vol-breakout")
+    int_param = next(
+        v[1:]
+        for ref in [raw["entry"]["trigger"], *raw["filters"], raw["stop"], *raw["exits"]]
+        for n, v in ref["args"].items()
+        if isinstance(v, str) and BLOCKS[ref["block"]].args[n].kind == "int"
+    )
+    raw["params"][int_param]["default"] = raw["params"][int_param]["default"] + 0.5
+    raw["params"][int_param]["max"] = raw["params"][int_param]["max"] + 0.5
+    _refused(raw, "whole numbers")
+
+
+def test_registry_item_checks_argspec_bounds_not_param_range() -> None:
+    doc = LIBRARY["vol-breakout"]
+    name = sorted(int_params(doc))[0]
+    rng = doc.params[name]
+    bounds = [
+        BLOCKS[ref.block].args[arg]
+        for ref in [doc.entry.trigger, *doc.entry.confirmations, *doc.filters, doc.stop, *doc.exits]
+        for arg, v in ref.args.items()
+        if v == f"${name}"
+    ]
+    lo = max(b.min for b in bounds)
+    hi = min(b.max for b in bounds)
+    assert registry_item(doc, {name: rng.max}).params[name] == rng.max
+    # outside the ParamRange but inside the ArgSpec bounds: accepted
+    beyond = min(rng.max * 1.2, hi)
+    assert beyond > rng.max or hi == rng.max
+    assert registry_item(doc, {name: beyond}).params[name] == beyond
+    with pytest.raises(ValueError, match="outside"):
+        registry_item(doc, {name: hi + 1})
+    with pytest.raises(ValueError, match="outside"):
+        registry_item(doc, {name: lo - 1})
+    with pytest.raises(ValueError, match="not finite"):
+        registry_item(doc, {name: float("nan")})
+
+
+def test_registry_item_accepts_fractional_int_override() -> None:
+    doc = LIBRARY["vol-breakout"]
+    name = sorted(int_params(doc))[0]
+    base = doc.params[name].default
+    frac = registry_item(doc, {name: base + 0.7})
+    assert frac.params[name] == base + 0.7
+    trunc = registry_item(doc, {name: float(int(base + 0.7))})
+    for frame in FRAMES:
+        pd.testing.assert_frame_equal(
+            frac.spec.signals(frame, dict(frac.params)),
+            trunc.spec.signals(frame, dict(trunc.params)),
+            check_exact=True,
+        )

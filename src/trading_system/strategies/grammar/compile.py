@@ -32,7 +32,11 @@ from trading_system.strategies.blocks import (
     run_signal,
     run_trail,
 )
-from trading_system.strategies.grammar.model import BlockRef, GrammarSpec, canonical_json
+from trading_system.strategies.grammar.model import (
+    BlockRef,
+    GrammarSpec,
+    canonical_json,
+)
 from trading_system.strategies.registry import RegistryItem
 
 _OPS: dict[str, Callable[[Any, Any], Any]] = {
@@ -43,6 +47,10 @@ _OPS: dict[str, Callable[[Any, Any], Any]] = {
     "==": operator.eq,
     "!=": operator.ne,
 }
+
+
+class MissingFeatureError(ValueError):
+    """The feature frame lacks columns the spec reads (fail closed: no signals)."""
 
 
 def _args(ref: BlockRef, params: Params) -> dict[str, float]:
@@ -74,6 +82,7 @@ class GrammarStrategy:
             cols |= BLOCKS[ref.block].reads
         cols |= {c.feature for c in doc.market_state.conditions}
         self.features: frozenset[str] = frozenset(cols)
+        # Relies on every FEATURES key being "st_"-prefixed (enforced by a unit test).
         self.confirmable: bool = all(
             FEATURES[c].scope in CONFIRMABLE_SCOPES for c in cols if c.startswith("st_")
         )
@@ -81,13 +90,17 @@ class GrammarStrategy:
     def signals(self, features: pd.DataFrame, params: Params) -> pd.DataFrame:
         f = features
         doc = self.doc
+        missing = self.features - set(f.columns)
+        if missing:
+            raise MissingFeatureError(f"{self.key}: feature frame lacks columns {sorted(missing)}")
         close = f["close"]
         stop = run_signal(doc.stop.block, f, **_args(doc.stop, params))
         entry = run_signal(doc.entry.trigger.block, f, **_args(doc.entry.trigger, params))
         for ref in (*doc.entry.confirmations, *doc.filters):
             entry = entry & run_signal(ref.block, f, **_args(ref, params))
         for cond in doc.market_state.conditions:
-            entry = entry & _OPS[cond.op](f[cond.feature], cond.value)
+            col = f[cond.feature]
+            entry = entry & col.notna() & _OPS[cond.op](col, cond.value)
         entry = entry & tradeable(close, stop)
         extra: dict[str, pd.Series] = {}
         for ref in doc.exits:
@@ -127,12 +140,31 @@ def registry_item(
     params: Mapping[str, float] | None = None,
     now: datetime | None = None,
 ) -> RegistryItem:
-    """A DRAFT, enabled registry item for ``doc`` with ``params`` over the defaults. The values
-    are not range-checked (sensitivity runs go outside); they are recorded in the config hash."""
+    """A DRAFT, enabled registry item for ``doc`` with ``params`` over the defaults.
+
+    ParamRange is the search space; the ArgSpec bounds are the safety limits. An override must
+    be a known, finite parameter inside the ArgSpec [min, max] of every block argument that
+    references it, so a robustness perturbation may step outside the ParamRange. Overrides need
+    not be whole numbers: int-kind arguments truncate with ``int()``, as the baseline modules
+    do. Overrides are recorded in the config hash."""
     overrides = dict(params or {})
     unknown = set(overrides) - set(doc.params)
     if unknown:
         raise ValueError(f"unknown parameters {sorted(unknown)} for {doc.key}")
+    refs = [doc.entry.trigger, *doc.entry.confirmations, *doc.filters, doc.stop, *doc.exits]
+    for k, v in overrides.items():
+        if not np.isfinite(v):
+            raise ValueError(f"parameter {k}={v} is not finite for {doc.key}")
+        for ref in refs:
+            for arg, ref_value in ref.args.items():
+                if ref_value != f"${k}":
+                    continue
+                spec = BLOCKS[ref.block].args[arg]
+                if not spec.min <= v <= spec.max:
+                    raise ValueError(
+                        f"parameter {k}={v} is outside the bounds [{spec.min}, {spec.max}] "
+                        f"of {ref.block}.{arg} for {doc.key}"
+                    )
     values = {k: p.default for k, p in doc.params.items()} | {
         k: float(v) for k, v in overrides.items()
     }

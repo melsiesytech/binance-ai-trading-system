@@ -51,7 +51,7 @@ class Source(_Strict):
 class Condition(_Strict):
     feature: str
     op: Literal["<", "<=", ">", ">=", "==", "!="]
-    value: float | str
+    value: Annotated[float, Field(strict=True, allow_inf_nan=False)]
 
     @model_validator(mode="after")
     def _known_feature(self) -> Condition:
@@ -117,11 +117,29 @@ def _check_ref(ref: BlockRef, kind: Kind, params: Mapping[str, ParamRange]) -> N
         rng = params.get(ref_name)
         if rng is None:
             raise ValueError(f"block {ref.block!r}: arg {name!r} refers to unknown param {value!r}")
+        if spec.kind == "int" and not all(
+            float(v).is_integer() for v in (rng.default, rng.min, rng.max)
+        ):
+            raise ValueError(
+                f"param {ref_name!r} feeds the int arg {ref.block}.{name}: its default, min "
+                f"and max must be whole numbers"
+            )
         if rng.min < spec.min or rng.max > spec.max:
             raise ValueError(
                 f"param {ref_name!r} range [{rng.min}, {rng.max}] is outside the bounds "
                 f"[{spec.min}, {spec.max}] of {ref.block}.{name}"
             )
+
+
+def int_params(doc: GrammarSpec) -> frozenset[str]:
+    """Names of the parameters that feed an int-kind block argument."""
+    refs = [doc.entry.trigger, *doc.entry.confirmations, *doc.filters, doc.stop, *doc.exits]
+    return frozenset(
+        v[1:]
+        for ref in refs
+        for name, v in ref.args.items()
+        if isinstance(v, str) and BLOCKS[ref.block].args[name].kind == "int"
+    )
 
 
 def _check_literal(block: str, name: str, spec: ArgSpec, value: float) -> None:

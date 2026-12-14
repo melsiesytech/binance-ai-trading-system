@@ -10,12 +10,11 @@ import numpy as np
 import pandas as pd
 import pytest
 from features.statekit import synthetic_1h
-from framekit import make_frame
+from framekit import make_frame, param_sets, trade_samples
 from legacy.range_reversion import LegacyRangeReversion
 from legacy.trend_pullback import LegacyTrendPullback
 from legacy.vol_breakout import LegacyVolBreakout
 
-from trading_system.evidence.inputs import perturbations
 from trading_system.features.pipeline import build_features
 from trading_system.integrations.freqtrade import pipeline as pl
 from trading_system.intelligence.regime.rules import load_regime_config
@@ -57,8 +56,7 @@ FRAMES = [_synthetic(s) for s in (1, 2, 3)] + _framekit()
 
 
 def _param_sets(key: str) -> list[dict[str, float]]:
-    base = dict(REGISTRY[key].params)
-    return [base, *({**base, **p} for p in perturbations(base, 0.2))]
+    return param_sets(dict(REGISTRY[key].params))
 
 
 @pytest.mark.parametrize("key", KEYS)
@@ -76,28 +74,8 @@ def test_signals_bit_identical(key: str) -> None:
 
 
 def _samples(key: str, n: int) -> list[tuple[TradeView, dict[str, Any], dict[str, float]]]:
-    rng = np.random.default_rng(42)
-    frame = FRAMES[int(rng.integers(0, 3))]
     params = dict(REGISTRY[key].params)
-    sig = LEGACY[key].signals(frame, params)
-    out = []
-    for _ in range(n):
-        i = int(rng.integers(0, len(frame)))
-        row: dict[str, Any] = {**frame.iloc[i].to_dict(), **sig.iloc[i].to_dict()}
-        close = float(row["close"])
-        entry = close * float(rng.uniform(0.97, 1.03))
-        target = None if rng.random() < 0.2 else close * float(rng.uniform(0.98, 1.04))
-        trade = TradeView(
-            entry_price=entry,
-            stop=entry * float(rng.uniform(0.95, 0.99)),
-            target=target,
-            hours_open=float(rng.uniform(0, 110)),
-            highest_close=entry * float(rng.uniform(1.0, 1.06)),
-        )
-        if rng.random() < 0.3:
-            row["h4_close"] = float(row["h4_ema50"]) * float(rng.uniform(0.98, 1.02))
-        out.append((trade, row, params))
-    return out
+    return trade_samples(FRAMES, lambda fr: LEGACY[key].signals(fr, params), params, n)
 
 
 @pytest.mark.parametrize("key", KEYS)
