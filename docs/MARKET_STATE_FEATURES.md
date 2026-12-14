@@ -99,3 +99,16 @@ State feature set version: 1.0.0. All features are causal, computed on closed ca
 | `st_amihud_24` | 1h | pair | 25 | Mean over 24 candles of \|st_ret_1\| / (close x volume), times 1e6; NaN if any volume is 0. | Amihud |
 | `st_cap_spread_bps` | 1h | research_data | 1 | Mean spread_bps_mean of the book-capture minutes inside the candle that were known by its close; NaN without capture minutes. | capture_book |
 | `st_cap_depth_usdt` | 1h | research_data | 1 | Mean of bid_depth_0_5pct_usdt + ask_depth_0_5pct_usdt of the depth-capture minutes inside the candle that were known by its close; NaN without capture minutes. | capture_depth |
+
+## Context
+
+| Column | Timeframe | Scope | Warm-up | Definition | Source |
+|---|---|---|---|---|---|
+| `st_btc_trend_state` | 4h | reference | 800 | BTC/USDT st_ema_stack_4h (+1 / 0 / -1) at the same candle; NaN without a reference. | st_ema_stack_4h of the reference |
+| `st_btc_vol_state` | 1h | reference | 2179 | BTC/USDT st_vol_state (-1 / 0 / +1) at the same candle; NaN without a reference. | st_vol_state of the reference |
+| `st_rs_btc_168` | 1h | reference | 169 | st_ret_168 minus the BTC/USDT st_ret_168 at the same candle; NaN without a reference. | st_ret_168 |
+| `st_macro_window` | 1h | research_data | 1 | 1.0 when a macro event starts within [candle close - 2 h, candle close + 2 h] and was known by the candle close, else 0.0 (D-33 window). | macro calendar |
+| `st_event_window` | 1h | research_data | 1 | 1.0 when an exchange event starts within [candle close - 2 h, candle close + 2 h] and was known by the candle close, else 0.0 (D-33 window). | exchange event calendar |
+| `st_xs_mom_rank_168` | 1h | universe | 169 | Percentile rank in [0, 1] (average ranks on ties) of st_ret_168 among the universe members with a value at the candle; NaN for a non-member or with fewer than 5 members. | st_ret_168 of the members |
+| `st_breadth_h4_ema50` | 4h | universe | 200 | Share of the universe members whose latest closed 4h close is above the 4h EMA50; NaN with fewer than 5 members. | indicators.ema |
+| `st_avg_corr_168` | 1h | universe | 169 | Mean pairwise correlation of the members' 1h log returns over 168 candles, from (Var(sum z) - N) / (N (N - 1)) with z the standardised returns (population std) of the N members with complete windows; NaN with fewer than 5 members. | st_ret_1 of the members |

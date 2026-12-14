@@ -12,6 +12,8 @@ from collections.abc import Collection
 
 import pandas as pd
 
+from trading_system.features.state import context as _context
+from trading_system.features.state import cross as _cross  # noqa: F401  (registers the features)
 from trading_system.features.state import liquidity as _liquidity
 from trading_system.features.state import momentum as _momentum
 from trading_system.features.state import structure as _structure
@@ -33,7 +35,6 @@ def build_state(
     """``df_1h`` with the requested ``pair``/``reference`` state columns added (``None`` = all
     of those scopes). An unknown column or one whose scope is not confirmable raises
     ``ValueError``. ``reference_1h`` (BTC/USDT 1h) feeds the reference scope."""
-    del reference_1h  # no reference-scope feature yet; later feature groups use it
     if columns is None:
         wanted = [c for c, f in FEATURES.items() if f.scope in CONFIRMABLE_SCOPES]
     else:
@@ -52,6 +53,7 @@ def build_state(
         _volume.compute_volume(frames, wanted),
         _volatility.compute_volatility(frames, wanted),
         _liquidity.compute_liquidity(frames, wanted),
+        _context.compute_reference(df_1h, reference_1h, wanted),
     ]
     out = df_1h.copy()
     for part in parts:

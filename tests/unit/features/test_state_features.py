@@ -157,7 +157,7 @@ def test_build_state_all_confirmable_by_default_and_subset() -> None:
 
 def test_warmup_matches_first_valid_row() -> None:
     df = synthetic_1h(6000, 3)
-    state = build_state(df)
+    state = build_state(df, reference_1h=synthetic_1h(6000, 103))
     for column, feature in FEATURES.items():
         if feature.scope not in CONFIRMABLE_SCOPES:
             continue  # research_data columns are not reachable through build_state
