@@ -5,3 +5,19 @@ archive:
     "1h": {from: "2017-08", symbols: all}          # every USDT symbol, delisted included
     "1m": {from: "2023-01", symbols: universe_members}
   exclude_bases: [USDC, FDUSD, TUSD, BUSD, DAI, USDP, PAX, USDS, EUR, GBP, TRY, BRL, AEUR, EURI]
+universe:                       # spec 6.1 values; provisional
+  size: 30
+  min_median_daily_quote_volume_usdt: 20000000
+  volume_window_days: 30
+  min_listed_days: 365
+  relist_gap_days: 30           # plan's call: listing age restarts after a gap this long
+  fee_per_side: "0.001"
+  slippage_per_side: "0.0005"   # = config/intelligence/research.yaml est_slippage
+  max_cost_to_stop: "0.10"
+  stop_window_days: 365
+  spread_window_days: 30
+  max_missing_share: "0.001"
+  max_gap_hours: 6
+  quality_window_days: 365
+  notice_lookback_days: 180
+  history_from: "2023-01-02"
