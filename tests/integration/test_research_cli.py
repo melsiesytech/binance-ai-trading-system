@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import json
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from research.helpers import ArchiveWorld, kline_zip  # pythonpath = tests/unit (pyproject)
 
 import trading_system.__main__ as cli
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "unit"))  # shared fake archive
-from research.helpers import ArchiveWorld, kline_zip  # noqa: E402
 
 
 @pytest.fixture
@@ -63,6 +60,11 @@ def test_sync_verify_report(world: ArchiveWorld, tmp_path: Path, capsys: Any) ->
     assert code == 0 and out["symbols"] == 1
     report = json.loads(Path(out["report"]).read_text())
     assert report[0]["symbol"] == "BTCUSDT" and report[0]["delisted"] is True
+    code, out = _run(  # the clock is injectable: two days after the last candle is not delisted
+        capsys, "report", "--interval", "1h", "--root", root, "--out", str(tmp_path / "rep"),
+        "--now", "2024-01-03T00:00:00+00:00",
+    )  # fmt: skip
+    assert json.loads(Path(out["report"]).read_text())[0]["delisted"] is False
 
 
 def test_checksum_refusal_exits_1(world: ArchiveWorld, tmp_path: Path, capsys: Any) -> None:
@@ -91,3 +93,30 @@ def test_budget_stop_exits_1(
 def test_1m_needs_symbols(world: ArchiveWorld, tmp_path: Path, capsys: Any) -> None:
     code, out = _run(capsys, "sync", "--interval", "1m", "--root", str(tmp_path))
     assert code == 1 and "symbols" in out["error"]
+
+
+def test_from_must_be_year_month(world: ArchiveWorld, tmp_path: Path, capsys: Any) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["research", "data", "sync", "--interval", "1h", "--from", "2024-13"])
+    assert exc.value.code == 2
+    assert "YYYY-MM" in capsys.readouterr().err
+
+
+def test_verify_fetch_failure_exits_1_with_json(
+    world: ArchiveWorld, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.research.data.fetch import FetchError
+
+    _add(world)
+    root = str(tmp_path / "md")
+    assert _run(capsys, "sync", "--interval", "1h", "--root", root)[0] == 0
+
+    def boom(url: str) -> bytes:
+        raise FetchError("503")
+
+    monkeypatch.setattr(cli, "_archive_fetch", lambda: boom)
+    code, out = _run(
+        capsys, "verify", "--interval", "1h", "--period", "2024-01",
+        "--symbols", "BTCUSDT", "--root", root,
+    )  # fmt: skip
+    assert code == 1 and out["results"][0]["match"] is False

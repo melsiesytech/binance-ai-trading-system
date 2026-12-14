@@ -180,7 +180,7 @@ def download_verified(fetch: Fetch, f: ArchiveFile) -> tuple[bytes, str]:
     return data, actual
 
 
-def _interval_seconds(interval: str) -> int:
+def interval_seconds(interval: str) -> int:
     m = _INTERVAL.match(interval)
     if not m:
         raise ValueError(f"unsupported interval {interval!r}")
@@ -189,7 +189,7 @@ def _interval_seconds(interval: str) -> int:
 
 def parse_klines(zip_bytes: bytes, interval: str) -> pd.DataFrame:
     """Parse an archive zip to candles; ms and µs timestamps give identical output."""
-    seconds = _interval_seconds(interval)
+    seconds = interval_seconds(interval)
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         names = [n for n in zf.namelist() if n.endswith(".csv")]
         if len(names) != 1:

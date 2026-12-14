@@ -157,3 +157,80 @@ def test_budget_refusal_stops_sync(tmp_path: Path) -> None:
         sync_symbol(w, store, manifest, "BTCUSDT", "1h", "2024-01", NOW, full)
     assert store.months("1h", "BTCUSDT") == [] and manifest.entries() == []
     assert not list(tmp_path.rglob("*.parquet"))
+
+
+def _entry(i: int, status: str = "ingested"):  # type: ignore[no-untyped-def]
+    from trading_system.research.data.sync import ManifestEntry
+
+    return ManifestEntry(
+        url=f"u{i}",
+        symbol="BTCUSDT",
+        interval="1h",
+        kind="monthly",
+        period="2024-01",
+        status=status,  # type: ignore[arg-type]
+        zip_sha256="a" * 64,
+        rows=1,
+        first_open=None,
+        last_open=None,
+        detail="",
+        recorded_at=NOW,
+    )
+
+
+def test_manifest_lookups_use_an_index_and_are_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.research.data.sync import ManifestEntry
+
+    first = Manifest(tmp_path)
+    for i in range(500):
+        first.append(_entry(i))
+    second = Manifest(tmp_path)  # a fresh instance sees what the first appended
+    assert second.ingested("u499") is not None and second.ingested("nope") is None
+    parsed = 0
+    real = ManifestEntry.from_json.__func__  # type: ignore[attr-defined]
+
+    def counting(cls, line):  # type: ignore[no-untyped-def]
+        nonlocal parsed
+        parsed += 1
+        return real(cls, line)
+
+    monkeypatch.setattr(ManifestEntry, "from_json", classmethod(counting))
+    for i in range(500):
+        assert second.ingested(f"u{i}") is not None
+    second.append(_entry(900))
+    assert second.ingested("u900") is not None
+    assert parsed == 0  # no re-parse of the file per lookup
+    assert Manifest(tmp_path).ingested("u900") is not None  # and it was written to disk
+
+
+def test_daily_file_ingested_twice_does_not_duplicate_rows(tmp_path: Path) -> None:
+    w = ArchiveWorld()
+    p = "2024-03-01"
+    w.add(
+        "BTCUSDT",
+        "1h",
+        "daily",
+        p,
+        kline_zip("BTCUSDT", "1h", p, 24, start=datetime(2024, 3, 1, tzinfo=UTC)),
+    )
+    store, _, _ = _sync(w, tmp_path)
+    # a second run with a fresh manifest (bypass): the same file is merged again
+    sync_symbol(w, store, Manifest(tmp_path / "other"), "BTCUSDT", "1h", "2024-01", NOW, _noroom)
+    df = store.read_month("1h", "BTCUSDT", "2024-03")
+    assert df is not None and len(df) == 24 and df["open_time"].is_unique
+
+
+def test_verify_fetch_error_is_a_mismatch_not_a_traceback(tmp_path: Path) -> None:
+    from trading_system.research.data.fetch import FetchError
+
+    w = ArchiveWorld()
+    _month(w, "2024-01")
+    store, manifest, _ = _sync(w, tmp_path)
+
+    def boom(url: str) -> bytes:
+        raise FetchError("503")
+
+    res = verify_period(boom, store, manifest, "BTCUSDT", "1h", "2024-01")
+    assert res.match is False and "503" in res.detail

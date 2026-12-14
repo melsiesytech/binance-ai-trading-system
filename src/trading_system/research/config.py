@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from trading_system.domain.versions import SemVer
 
-_MONTH = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 class _Strict(BaseModel):
@@ -25,7 +25,7 @@ class IntervalSpec(_Strict):
     @field_validator("since")
     @classmethod
     def _month(cls, v: str) -> str:
-        if not _MONTH.match(v):
+        if not MONTH_PATTERN.match(v):
             raise ValueError(f"from must look like YYYY-MM, got {v!r}")
         return v
 

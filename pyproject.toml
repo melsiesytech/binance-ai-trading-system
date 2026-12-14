@@ -67,6 +67,7 @@ strict = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers"
+pythonpath = ["tests/unit"]  # shared builders: `from research.helpers import ...`
 markers = [
     "contract: tests that run against the pinned Freqtrade release (need the freqtrade dependency group)",
     "postgres: ledger tests against PostgreSQL (need TEST_DATABASE_URL)",

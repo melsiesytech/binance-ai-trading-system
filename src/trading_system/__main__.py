@@ -543,50 +543,57 @@ def _archive_fetch() -> Any:
     return http_fetch  # pragma: no cover - network
 
 
-def _research(args: argparse.Namespace) -> int:
-    """Research data platform (Phase 9): public market data only, no keys, no orders."""
-    from trading_system.integrations.freqtrade.launch import _config_dir
+def _year_month(value: str) -> str:
+    from trading_system.research.config import MONTH_PATTERN
+
+    if not MONTH_PATTERN.match(value):
+        raise argparse.ArgumentTypeError(f"expected YYYY-MM, got {value!r}")
+    return value
+
+
+def _research_report(args: argparse.Namespace, store: Any, symbols: list[str] | None) -> int:
+    from trading_system.research.data.quality import data_report
+
+    report = data_report(store, args.interval, args.now or datetime.now(UTC), symbols)
+    args.out.mkdir(parents=True, exist_ok=True)
+    path = args.out / f"data-report-{args.interval}.json"
+    path.write_text(json.dumps(report, indent=2))
+    print(json.dumps({"report": str(path), "symbols": len(report)}))
+    return 0
+
+
+def _research_verify(args: argparse.Namespace, store: Any, symbols: list[str] | None) -> int:
+    from dataclasses import asdict
+
+    from trading_system.research.data.sync import Manifest, verify_period
+
+    if not args.period or symbols is None:
+        print(json.dumps({"error": "verify needs --period and --symbols"}))
+        return 1
+    fetch, manifest = _archive_fetch(), Manifest(args.root)
+    results = [
+        verify_period(fetch, store, manifest, s, args.interval, args.period) for s in symbols
+    ]
+    print(json.dumps({"results": [asdict(r) for r in results]}))
+    return 0 if all(r.match for r in results) else 1
+
+
+def _research_sync(
+    args: argparse.Namespace, store: Any, symbols: list[str] | None, config_dir: Path
+) -> int:
     from trading_system.ops.config import load_ops_config
     from trading_system.ops.disk import BudgetExceeded, require_room
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.archive import usdt_symbols
     from trading_system.research.data.fetch import FetchError
-    from trading_system.research.data.quality import data_report
-    from trading_system.research.data.store import ResearchStore
-    from trading_system.research.data.sync import Manifest, sync_symbol, verify_period
+    from trading_system.research.data.sync import Manifest, sync_symbol
 
-    config_dir = _config_dir()
     cfg = load_research_data_config(config_dir / "research" / "data.yaml")
     budget = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.budget_bytes
     root: Path = args.root
-    store = ResearchStore(root)
-    now = datetime.now(UTC)
-    symbols = (
-        [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
-        if (getattr(args, "symbols", None))
-        else None
-    )
-
-    if args.data_command == "report":
-        report = data_report(store, args.interval, now, symbols)
-        args.out.mkdir(parents=True, exist_ok=True)
-        path = args.out / f"data-report-{args.interval}.json"
-        path.write_text(json.dumps(report, indent=2))
-        print(json.dumps({"report": str(path), "symbols": len(report)}))
-        return 0
-
+    now = args.now or datetime.now(UTC)
     fetch = _archive_fetch()
     manifest = Manifest(root)
-    if args.data_command == "verify":
-        if not args.period or symbols is None:
-            print(json.dumps({"error": "verify needs --period and --symbols"}))
-            return 1
-        results = [
-            verify_period(fetch, store, manifest, s, args.interval, args.period) for s in symbols
-        ]
-        print(json.dumps({"results": [r.__dict__ for r in results]}))
-        return 0 if all(r.match for r in results) else 1
-
     spec = cfg.archive.intervals.get(args.interval)
     if spec is None:
         print(json.dumps({"error": f"interval {args.interval} is not configured"}))
@@ -630,6 +637,24 @@ def _research(args: argparse.Namespace) -> int:
         )
     )
     return 1 if refused or errors else 0
+
+
+def _research(args: argparse.Namespace) -> int:
+    """Research data platform (Phase 9): public market data only, no keys, no orders."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.research.data.store import ResearchStore
+
+    store = ResearchStore(args.root)
+    symbols = (
+        [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+        if (getattr(args, "symbols", None))
+        else None
+    )
+    if args.data_command == "report":
+        return _research_report(args, store, symbols)
+    if args.data_command == "verify":
+        return _research_verify(args, store, symbols)
+    return _research_sync(args, store, symbols, _config_dir())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -757,8 +782,9 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--interval", required=True, choices=["1h", "1m"])
         cmd.add_argument("--root", type=Path, default=Path("user_data/marketdata"))
         cmd.add_argument("--symbols", default=None, help="comma separated, e.g. BTCUSDT,ETHUSDT")
+        cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
         if name == "sync":
-            cmd.add_argument("--from", dest="since", default=None, help="YYYY-MM")
+            cmd.add_argument("--from", dest="since", type=_year_month, default=None, help="YYYY-MM")
         if name == "verify":
             cmd.add_argument("--period", required=True, help="YYYY-MM or YYYY-MM-DD")
         if name == "report":

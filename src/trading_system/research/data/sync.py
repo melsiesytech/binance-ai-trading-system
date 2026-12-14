@@ -19,7 +19,7 @@ from trading_system.research.data.archive import (
     download_verified,
     parse_klines,
 )
-from trading_system.research.data.fetch import Fetch, NotFound
+from trading_system.research.data.fetch import Fetch, FetchError, NotFound
 from trading_system.research.data.store import ResearchStore
 
 
@@ -53,28 +53,40 @@ class ManifestEntry:
 
 
 class Manifest:
-    """``manifest.jsonl`` under the store root: one line per file seen, never rewritten."""
+    """``manifest.jsonl`` under the store root: one line per file seen, never rewritten.
+
+    The file is parsed once, on first use, into an in-memory index; ``append`` updates both."""
 
     def __init__(self, root: Path) -> None:
         self.path = Path(root) / "manifest.jsonl"
+        self._entries: list[ManifestEntry] | None = None
+        self._ingested: dict[str, ManifestEntry] = {}
+
+    def _load(self) -> list[ManifestEntry]:
+        if self._entries is None:
+            loaded: list[ManifestEntry] = []
+            if self.path.is_file():
+                lines = self.path.read_text(encoding="utf-8").splitlines()
+                loaded = [ManifestEntry.from_json(line) for line in lines if line.strip()]
+            self._entries = loaded
+            self._ingested = {e.url: e for e in loaded if e.status == "ingested"}
+        return self._entries
 
     def append(self, entry: ManifestEntry) -> None:
+        entries = self._load()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(entry.to_json() + "\n")
+        entries.append(entry)
+        if entry.status == "ingested":
+            self._ingested[entry.url] = entry
 
     def entries(self) -> list[ManifestEntry]:
-        if not self.path.is_file():
-            return []
-        lines = self.path.read_text(encoding="utf-8").splitlines()
-        return [ManifestEntry.from_json(line) for line in lines if line.strip()]
+        return list(self._load())
 
     def ingested(self, url: str) -> ManifestEntry | None:
-        found: ManifestEntry | None = None
-        for e in self.entries():
-            if e.url == url and e.status == "ingested":
-                found = e
-        return found
+        self._load()
+        return self._ingested.get(url)
 
 
 @dataclass
@@ -178,6 +190,7 @@ def sync_symbol(
             _, sha, df = got
             existing = store.read_month(interval, symbol, month)
             merged = df if existing is None else pd.concat([existing, df], ignore_index=True)
+            merged = merged.drop_duplicates(subset="open_time", keep="last")
             store.write_klines(interval, symbol, month, merged)
             manifest.append(_entry(f, "ingested", sha, df, "", now))
             result.downloaded += 1
@@ -192,7 +205,10 @@ def verify_period(
     interval: str,
     period: str,
 ) -> VerifyResult:
-    """Re-download one file and compare its sha256 with the one recorded at ingestion."""
+    """Re-download one file and compare its archive sha256 with the one recorded at ingestion.
+
+    This checks the archive against the manifest, not the stored Parquet. A failed download is a
+    mismatch (``match`` False), never an exception."""
     kind: Literal["monthly", "daily"] = "monthly" if len(period) == 7 else "daily"
     f = ArchiveFile(symbol, interval, kind, period)
     recorded = manifest.ingested(f.url)
@@ -200,7 +216,7 @@ def verify_period(
         return VerifyResult(f.url, False, "not ingested; nothing to verify against")
     try:
         _, sha = download_verified(fetch, f)
-    except (ChecksumError, NotFound) as exc:
+    except (ChecksumError, FetchError) as exc:  # NotFound is a FetchError
         return VerifyResult(f.url, False, f"re-download refused: {exc}")
     if sha != recorded.zip_sha256:
         return VerifyResult(
