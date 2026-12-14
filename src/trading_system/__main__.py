@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -599,6 +599,13 @@ def _research_sync(
         print(json.dumps({"error": f"interval {args.interval} is not configured"}))
         return 1
     errors: dict[str, str] = {}
+    if getattr(args, "universe_members", False):
+        from trading_system.research.universe.select import universe_members
+
+        symbols = universe_members(store)
+        if not symbols:
+            print(json.dumps({"error": "no universe members yet: run research universe first"}))
+            return 1
     try:
         if symbols is None:
             if spec.symbols != "all":
@@ -639,12 +646,132 @@ def _research_sync(
     return 1 if refused or errors else 0
 
 
+def _announcements_fetch() -> Any:
+    """The keyless Binance announcements fetch; tests replace this with a fake."""
+    from trading_system.intelligence.fundamentals import announcements  # pragma: no cover
+
+    return announcements.fetch_latest  # pragma: no cover - network
+
+
+def _universe_stops() -> Any:
+    """The library's 1R stop distances (every registered strategy); tests replace this."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.research.universe.metrics import library_stop_distances
+    from trading_system.strategies.registry import load_registry
+
+    return library_stop_distances(load_registry(_config_dir() / "strategies"))
+
+
+def _aware(value: datetime | None, name: str) -> datetime | None:
+    if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+        raise ValueError(f"{name} must include a timezone, e.g. +00:00")
+    return value
+
+
+def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) -> int:
+    from trading_system.research.universe import select as uni
+    from trading_system.research.universe.report import render_markdown, report
+
+    now = _aware(args.now, "--now") or datetime.now(UTC)
+    current = uni.week_start(now)
+    as_of = _aware(args.as_of, "--as-of") or current
+    if as_of > now:
+        print(json.dumps({"error": "--as-of is in the future"}))
+        return 1
+    live = uni.week_start(as_of) == current
+    stops = _universe_stops()
+    inputs = None
+    try:
+        if live:
+            inputs = uni.fetch_live_inputs(
+                _archive_fetch(),
+                _announcements_fetch(),
+                uni.candidates(store, as_of),
+                now,
+                timedelta(days=cfg.notice_lookback_days),
+            )
+        sel = uni.select_universe(store, as_of, cfg, stops, inputs)
+        uni.save_selection(store, sel)
+    except uni.UniverseError as exc:
+        print(json.dumps({"error": str(exc), "published": False}))
+        return 1
+    previous = uni.load_selection(store, sel.week - timedelta(days=7))
+    r = report(sel, previous)
+    args.out.mkdir(parents=True, exist_ok=True)
+    md, js = args.out / f"{sel.week}.md", args.out / f"{sel.week}.json"
+    js.write_text(json.dumps(r, indent=2))
+    md.write_text(render_markdown(r))
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1  # nothing published without the ledger record
+    ledger, engine = opened
+    try:
+        uni.record_selection(ledger, sel, now)
+    finally:
+        engine.dispose()
+    if live:
+        uni.publish_current(store, sel)
+    print(
+        json.dumps(
+            {
+                "week": sel.week.isoformat(),
+                "live": live,
+                "selected": len(sel.selected),
+                "sha256": sel.sha256,
+                "published": live,
+                "report": [str(md), str(js)],
+            }
+        )
+    )
+    return 0
+
+
+def _research_universe(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    from datetime import date
+
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.universe import select as uni
+
+    cfg = load_research_data_config(config_dir / "research" / "data.yaml").universe
+    try:
+        if args.universe_command == "select":
+            return _research_universe_select(args, store, cfg)
+        now = _aware(args.now, "--now") or datetime.now(UTC)
+        start: date = args.since or cfg.history_from
+        last_past = (uni.week_start(now) - timedelta(days=7)).date()
+        end = min(args.to or last_past, last_past)  # the current week is selected live only
+        sels = uni.backfill(store, cfg, _universe_stops(), start, end)
+    except (ValueError, uni.UniverseError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    print(
+        json.dumps(
+            {
+                "weeks": len(sels),
+                "first": sels[0].week.isoformat() if sels else None,
+                "last": sels[-1].week.isoformat() if sels else None,
+                "sizes": {s.week.isoformat(): len(s.selected) for s in sels},
+            }
+        )
+    )
+    return 0
+
+
+def _iso_date(value: str) -> Any:
+    try:
+        return datetime.fromisoformat(value).date()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected an ISO date, got {value!r}") from exc
+
+
 def _research(args: argparse.Namespace) -> int:
     """Research data platform (Phase 9): public market data only, no keys, no orders."""
     from trading_system.integrations.freqtrade.launch import _config_dir
     from trading_system.research.data.store import ResearchStore
 
     store = ResearchStore(args.root)
+    if args.research_command == "universe":
+        return _research_universe(args, store, _config_dir())
     symbols = (
         [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
         if (getattr(args, "symbols", None))
@@ -785,11 +912,37 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
         if name == "sync":
             cmd.add_argument("--from", dest="since", type=_year_month, default=None, help="YYYY-MM")
+            cmd.add_argument(
+                "--universe-members",
+                action="store_true",
+                help="every symbol ever selected in the stored universe (for 1m)",
+            )
         if name == "verify":
             cmd.add_argument("--period", required=True, help="YYYY-MM or YYYY-MM-DD")
         if name == "report":
             cmd.add_argument("--out", type=Path, default=Path("reports/data"))
+    universe = research_sub.add_parser(
+        "universe", help="weekly point-in-time universe (research data; never the allowlist)"
+    )
+    universe_sub = universe.add_subparsers(dest="universe_command", required=True)
+    usel = universe_sub.add_parser(
+        "select", help="select a week; the current week is live and publishes current.json"
+    )
+    usel.add_argument(
+        "--as-of", type=datetime.fromisoformat, default=None, help="ISO time with timezone"
+    )
+    usel.add_argument("--out", type=Path, default=Path("reports/universe"))
+    ubf = universe_sub.add_parser(
+        "backfill", help="past weekly selections (stops before the current week)"
+    )
+    ubf.add_argument("--from", dest="since", type=_iso_date, default=None, help="YYYY-MM-DD")
+    ubf.add_argument("--to", type=_iso_date, default=None, help="YYYY-MM-DD (inclusive)")
+    for cmd in (usel, ubf):
+        cmd.add_argument("--root", type=Path, default=Path("user_data/marketdata"))
+        cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if getattr(args, "universe_members", False) and args.symbols:
+        parser.error("--universe-members and --symbols are mutually exclusive")
     if args.command == "research":
         return _research(args)
     if args.command == "ops":

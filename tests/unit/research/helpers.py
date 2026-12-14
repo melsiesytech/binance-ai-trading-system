@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import zipfile
+from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from trading_system.research.data.fetch import NotFound
 
@@ -120,3 +121,40 @@ class ArchiveWorld(FakeFetch):
 
     def downloads(self) -> list[str]:
         return [c for c in self.calls if c.endswith(".zip")]
+
+
+def put_hourly(
+    store: Any,
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    *,
+    quote_volume: float = 1e6,
+    range_pct: float = 0.0,
+    skip: Sequence[datetime] = (),
+    price: float = 100.0,
+) -> None:
+    """Flat 1h candles ``[start, end)`` written into a ``ResearchStore`` month by month and
+    merged with what is stored. ``range_pct`` sets high/low around the price (a 0.5% range
+    gives a Corwin-Schultz spread of about 1%); ``skip`` leaves those open times missing."""
+    import pandas as pd
+
+    opens = pd.date_range(start, end, freq="h", inclusive="left")
+    if skip:
+        opens = opens[~opens.isin(pd.DatetimeIndex(list(skip)))]
+    df = pd.DataFrame({"open_time": opens.astype("datetime64[ns, UTC]")})
+    df["close_time"] = df["open_time"] + pd.Timedelta(hours=1)
+    df["known_at"] = df["close_time"]
+    df["open"] = price
+    df["high"] = price * (1 + range_pct)
+    df["low"] = price * (1 - range_pct)
+    df["close"] = price
+    df["volume"] = quote_volume / price
+    df["quote_volume"] = quote_volume
+    df["trades"] = 100
+    df["taker_buy_base"] = df["volume"] / 2
+    df["taker_buy_quote"] = quote_volume / 2
+    for month, part in df.groupby(df["open_time"].dt.strftime("%Y-%m")):
+        existing = store.read_month("1h", symbol, month)
+        merged = part if existing is None else pd.concat([existing, part], ignore_index=True)
+        store.write_klines("1h", symbol, str(month), merged)
