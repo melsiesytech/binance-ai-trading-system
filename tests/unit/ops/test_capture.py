@@ -446,6 +446,12 @@ def test_capture_commands_need_no_database(
     assert main(["ops", "capture-report", "--root", str(tmp_path)]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["uptime"] == 0.0 and report["meets_target"] is False
+    assert main(["ops", "capture-report", "--root", str(tmp_path), "--days", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)["uptime"] == 0.0
+    for bad in ("0", "-3"):
+        with pytest.raises(SystemExit) as exc:
+            main(["ops", "capture-report", "--root", str(tmp_path), "--days", bad])
+        assert exc.value.code == 2
 
 
 def test_capture_never_imports_research() -> None:

@@ -303,13 +303,13 @@ docker compose exec research python -m trading_system research data report --int
 docker compose exec research python -m trading_system research universe backfill --from 2023-01-02
 docker compose exec research python -m trading_system research universe backfill --from 2023-01-02 --verify
 ```
-**Success looks like:** the first prints one line per week selected or skipped; `--verify` recomputes the stored weeks, rewrites nothing and exits 0 with no mismatches. A week for a pair whose data is not stored yet is reported, not guessed.
+**Success looks like:** the first prints ONE JSON summary and exits 0: `{"weeks": n, "first": "<week>", "last": "<week>", "sizes": {"<week>": <pairs>, ...}}`, with a `warning` ("no weeks in range") if nothing was in range; weeks already stored are skipped and not listed, and it stops before the current week (that one is selected live, step 5). `--verify` recomputes the stored weeks, rewrites nothing and prints `{"verified": n, "mismatches": []}`; it exits 0 when `mismatches` is empty and 1 if any week differs. A week for a pair whose data is not stored yet is reported, not guessed.
 
 **5. This week's universe (live).** The `research` service does this by itself on Mondays; run it by hand to see the result now:
 ```powershell
 docker compose exec research python -m trading_system research universe select
 ```
-**Success looks like:** it prints the week and the pairs; `reports\universe\<week>.md` lists the pairs in and out, why each dropped pair failed and how many pairs failed each rule; `universe\current.json` is published (capture picks it up). If Sunday's archive file is not in yet it says "waiting for archive" and publishes nothing; run it again later. It never publishes an empty universe.
+**Success looks like:** it prints the week and the pairs; `reports\universe\<week>.md` lists the pairs in and out, why each dropped pair failed and how many pairs failed each rule; `universe\current.json` is published (capture picks it up). If the week is already stored it prints `{"week": ..., "sha256": ..., "status": "already selected"}` and exits 0 (a no-op; it only re-publishes `current.json` if that is stale). If Sunday's archive file is not in yet, the manual command prints `{"error": "archive not ready: the last complete day of the reference pair is not stored yet; run research data sync and retry", "published": false}`, exits 1 and publishes nothing; run `research data sync --interval 1h`, then run it again. (Only the `research run` job waits and retries by itself.) It never publishes an empty universe.
 
 **Fewer than 30 pairs is possible and is not an error (open question D-54).** With the spec's cost rule (round trip at most 10% of the median stop distance) many pairs may fail, so the universe is smaller; it is never padded. Read the per-rule counts in the weekly report and decide D-54.
 

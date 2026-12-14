@@ -578,7 +578,7 @@ def _capture(args: argparse.Namespace) -> int:
     if args.ops_command == "capture-report":
         end = now.replace(second=0, microsecond=0)
         days = getattr(args, "days", None)
-        start = end - (timedelta(days=days) if days and days > 0 else cfg.capture.uptime_window)
+        start = end - (timedelta(days=days) if days else cfg.capture.uptime_window)
         uptime = cap.capture_uptime(root, start, end)
         status_path = root / "capture" / "status.json"
         try:
@@ -934,6 +934,16 @@ def _research_universe(args: argparse.Namespace, store: Any, config_dir: Path) -
     return 0
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return number
+
+
 def _iso_date(value: str) -> Any:
     try:
         return datetime.fromisoformat(value).date()
@@ -1108,7 +1118,10 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
         if name == "capture-report":
             cmd.add_argument(
-                "--days", type=int, default=None, help="window in days (default: ops.yaml, 30)"
+                "--days",
+                type=_positive_int,
+                default=None,
+                help="window in days (default: ops.yaml, 30)",
             )
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)

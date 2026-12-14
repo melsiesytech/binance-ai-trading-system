@@ -63,6 +63,7 @@ Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry
 | 15 | Capture | Sidecar writing per-minute `bookTicker` summaries and depth-20 snapshots for the universe pairs from Binance's public stream; reads the universe from `universe/current.json`; imports nothing from `research`. | `trading_system.ops.capture`, service `capture` |
 
 **Import boundary (verified fact, AST test).** Only `trading_system.research` itself and `__main__.py` (lazily, inside the command branch) may import `trading_system.research`. `research` may import trading code (strategies, features, fundamentals) but never `freqtrade` or `ccxt`. The trading loop, risk engine, Freqtrade config and allowlist are unchanged. The `ops` service mounts `marketdata` read-only for health checks.
+
 ## Mandatory decision flow
 
 Market data → quality check → technical features + fundamental assessment → regime → eligible strategies → selection → opportunity ranking → portfolio sizing → **risk engine** → Freqtrade dry-run order → ledger.
