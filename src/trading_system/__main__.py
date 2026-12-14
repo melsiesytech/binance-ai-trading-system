@@ -577,7 +577,8 @@ def _capture(args: argparse.Namespace) -> int:
         return 1 if state.level == "critical" else 0
     if args.ops_command == "capture-report":
         end = now.replace(second=0, microsecond=0)
-        start = end - cfg.capture.uptime_window
+        days = getattr(args, "days", None)
+        start = end - (timedelta(days=days) if days and days > 0 else cfg.capture.uptime_window)
         uptime = cap.capture_uptime(root, start, end)
         status_path = root / "capture" / "status.json"
         try:
@@ -1105,6 +1106,10 @@ def main(argv: list[str] | None = None) -> int:
     ):
         cmd = ops_sub.add_parser(name, help=text)
         cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+        if name == "capture-report":
+            cmd.add_argument(
+                "--days", type=int, default=None, help="window in days (default: ops.yaml, 30)"
+            )
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
     calib = evid_sub.add_parser(

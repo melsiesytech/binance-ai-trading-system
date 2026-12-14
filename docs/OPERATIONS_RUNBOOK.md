@@ -258,6 +258,77 @@ To restore Freqtrade's database: `docker compose stop freqtrade`, then `docker c
 
 **Moving to a server later.** Copy the repository, `.env` and the `backups` folder, restore as above and run `docker compose up -d`; nothing in the code changes. Before that, check that Binance's public data is reachable and allowed from the server's country (D-03).
 
+## 9. Market data platform (Phase 9)
+
+Phase 9 adds a research data store, a weekly point-in-time universe and live book capture. All of it is **research data**: it never changes the trading allowlist (`config/freqtrade/pairs.json`), the risk limits, a strategy status or `dry_run`. Nothing here uses an exchange key; it reads public data only (`data.binance.vision`, `data-api.binance.vision`, `wss://data-stream.binance.vision`).
+
+| Service | What it does |
+|---|---|
+| `research` | every 6 hours: updates the checksum-verified archive (1h candles for every USDT symbol, 1m for pairs ever selected); every Monday at 04:00 UTC: selects that week's universe (it waits and retries until Sunday's archive file is in) and publishes `universe/current.json`. Alerts by Telegram if configured. |
+| `capture` | the live book capture: per-minute `bookTicker` summaries and one 20-level depth snapshot a minute for the universe pairs (or the trading allowlist until a universe exists). |
+| `ops` | mounts the `marketdata` volume read-only; its health checks report capture age, capture uptime and disk use. |
+
+Everything is stored in the Docker volume `marketdata` (inside the containers: `/freqtrade/user_data/marketdata`), under a **50 GB budget** (owner-approved target in the spec; warning at 80%; writers refuse to write over budget). Reports go to `reports\` on this PC.
+
+**Start (after a pull):**
+```powershell
+docker compose build
+docker compose up -d
+docker compose ps
+```
+**Success looks like:** `research` and `capture` show `running` (`capture` turns `healthy` after about 3 minutes).
+
+**Keep the PC awake.** Capture only counts minutes while the PC is awake and Docker runs. A sleeping PC leaves holes: those minutes are missing (never filled in), and the 30-day uptime target of 99% (about 7 hours of gaps in 30 days) is missed. Use the sleep setting from section 8.
+
+**1. First archive download (1h candles, all USDT symbols).** Run once; later the `research` service keeps it current every 6 hours.
+```powershell
+docker compose exec research python -m trading_system research data sync --interval 1h
+```
+**Success looks like:** a JSON summary with `downloaded` greater than 0 and an empty `refused` list. Estimate (assumption, not measured): several hours for the first full download (about 2,000 symbols, monthly files, a checksum for each). It is safe to stop and run again; files already stored are skipped. A file whose checksum is missing or wrong is never stored and makes the command exit 1: run it again later; if it persists, send the output. Exit 1 on "budget" means the 50 GB budget is reached: stop and tell Claude Code.
+
+**2. Check one stored month against the archive:**
+```powershell
+docker compose exec research python -m trading_system research data verify --interval 1h --period 2025-11 --symbols BTCUSDT
+```
+**Success looks like:** `"match": true` for every result (the file is downloaded again and compared with the stored sha256 in `manifest.jsonl`).
+
+**3. Gap and quality report:**
+```powershell
+docker compose exec research python -m trading_system research data report --interval 1h --out /freqtrade/reports/data
+```
+**Success looks like:** `reports\data\data-report-1h.json` exists, with one entry per symbol listing its gaps (every gap is reported per pair, none hidden).
+
+**4. Past universes (weekly, from 2023-01-02).** Needs step 1 finished first. Stored weeks are never changed; running it again skips them.
+```powershell
+docker compose exec research python -m trading_system research universe backfill --from 2023-01-02
+docker compose exec research python -m trading_system research universe backfill --from 2023-01-02 --verify
+```
+**Success looks like:** the first prints one line per week selected or skipped; `--verify` recomputes the stored weeks, rewrites nothing and exits 0 with no mismatches. A week for a pair whose data is not stored yet is reported, not guessed.
+
+**5. This week's universe (live).** The `research` service does this by itself on Mondays; run it by hand to see the result now:
+```powershell
+docker compose exec research python -m trading_system research universe select
+```
+**Success looks like:** it prints the week and the pairs; `reports\universe\<week>.md` lists the pairs in and out, why each dropped pair failed and how many pairs failed each rule; `universe\current.json` is published (capture picks it up). If Sunday's archive file is not in yet it says "waiting for archive" and publishes nothing; run it again later. It never publishes an empty universe.
+
+**Fewer than 30 pairs is possible and is not an error (open question D-54).** With the spec's cost rule (round trip at most 10% of the median stop distance) many pairs may fail, so the universe is smaller; it is never padded. Read the per-rule counts in the weekly report and decide D-54.
+
+**6. 1m candles for pairs ever selected** (after step 4; large, so it comes last):
+```powershell
+docker compose exec research python -m trading_system research data sync --interval 1m --universe-members
+```
+**Success looks like:** the same JSON summary as step 1. It refuses with "no universe members yet" if no universe is stored.
+
+**7. Capture uptime** (30 days, the target is 99%):
+```powershell
+docker compose exec ops python -m trading_system ops capture-report --days 30
+```
+**Success looks like:** JSON with `"meets_target": true`. In the first weeks it is below target simply because capture has not run 30 days yet. `silent_pairs` lists pairs that sent no data for 10 minutes while others did (halted or delisted); they are left out of the minute check and flagged as a warning. A capture that has had no complete minute for 5 minutes is **critical** in `ops status`.
+
+**Disk.** `docker compose exec ops python -m trading_system ops status` shows the `disk` check: a warning at 80% of the budget, critical at 100%. Depth snapshots older than 365 days are pruned.
+
+**Limits to know.** Past universes use an estimated spread (Corwin-Schultz from daily candles), because real order-book history before capture does not exist; trading-halt and monitoring-tag history before capture is not available; capture speed at 30 pairs has not been measured on this PC (open question, check `docker stats capture` after a day).
+
 ## Safety notes
 
 - The bot refuses to start if anything would allow real trading: `dry_run` off, exchange keys present, futures or margin, manual force-entry, more than one open trade, pairs outside the reviewed list, or the API open beyond this computer. This includes settings passed through `FREQTRADE__…` environment variables.
