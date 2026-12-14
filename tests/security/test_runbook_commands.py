@@ -45,3 +45,21 @@ def test_validate_runs_in_container_form_with_the_ledger_up() -> None:
         assert "--entrypoint python freqtrade -m trading_system validate" in line, line
         assert "--out /freqtrade/reports/validation" in line, line
         assert ":/freqtrade/reports" in line, line
+
+
+def test_research_commands_run_in_their_containers() -> None:
+    """Phase 9 commands run in the `research` container (the store lives on the `marketdata`
+    volume, which the Windows host does not see); capture-report runs in `ops`."""
+    text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+    prefix = "docker compose exec research python -m trading_system research"
+    for command in (
+        "data sync --interval 1h",
+        "data verify --interval 1h --period",
+        "data report --interval 1h --out /freqtrade/reports/data",
+        "universe backfill --from 2023-01-02",
+        "universe select",
+        "data sync --interval 1m --universe-members",
+    ):
+        assert f"{prefix} {command}" in text, command
+    assert "docker compose exec ops python -m trading_system ops capture-report --days 30" in text
+    assert not re.findall(r"^uv run python -m trading_system research.*$", text, re.M)

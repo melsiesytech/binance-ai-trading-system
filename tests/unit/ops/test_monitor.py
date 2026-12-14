@@ -74,6 +74,20 @@ def env(tmp_path: Path) -> dict[str, Any]:
         f.write_bytes(b"x")
         t = (NOW - timedelta(hours=11)).timestamp()
         os.utime(f, (t, t))
+    capture = tmp_path / "marketdata" / "capture"
+    capture.mkdir(parents=True)
+    (capture / "status.json").write_text(
+        json.dumps(
+            {
+                "last_complete_minute": (NOW - timedelta(minutes=2)).isoformat(),
+                "pairs": ["BTC/USDT"],
+                "universe_source": "universe",
+                "daily_complete_minutes": {"2026-12-11": 12 * 60},
+                "over_budget": False,
+                "started_at": "2026-12-11T00:00:00+00:00",
+            }
+        )
+    )
     ledger = Ledger(make_engine(url))
     ledger.record(snap(NOW - timedelta(minutes=30)))
     pings = {"ok": True}
@@ -81,7 +95,7 @@ def env(tmp_path: Path) -> dict[str, Any]:
         CFG,
         make_engine(url),
         ledger,
-        OpsPaths(fundamentals_dir=fund, announcements_cache=cache, backups_dir=backups),
+        OpsPaths(fund, cache, backups, tmp_path / "marketdata"),
         load_safety_settings({}),
         ping=lambda url: pings["ok"],
     )
@@ -114,8 +128,32 @@ def test_all_ok(env: dict[str, Any]) -> None:
         "health.emergency_stop",
         "health.breaker",
         "health.backups",
+        "health.disk",
+        "health.capture",
     }
     assert set(got.values()) == {"ok"}, got
+
+
+def test_disk_over_budget_is_critical(env: dict[str, Any], tmp_path: Path) -> None:
+    md = tmp_path / "md"
+    md.mkdir()
+    (md / "f").write_bytes(b"x" * 10)
+    env["mon"]._paths = OpsPaths(env["fund"], env["cache"], env["backups"], marketdata_dir=md)
+    env["mon"]._cfg = CFG.model_copy(
+        update={"marketdata": CFG.marketdata.model_copy(update={"budget_bytes": 5})}
+    )
+    assert levels(env["mon"])["health.disk"] == "critical"
+
+
+def test_capture_not_started_or_stale(env: dict[str, Any], tmp_path: Path) -> None:
+    assert levels(env["mon"], NOW + timedelta(minutes=10))["health.capture"] == "critical"
+    (tmp_path / "marketdata/capture/status.json").unlink()
+    got = env["mon"].check(NOW)["health.capture"]
+    assert (got.level, got.detail) == ("warning", "capture not started")
+
+
+def test_no_marketdata_yet_is_ok(env: dict[str, Any]) -> None:
+    assert levels(env["mon"])["health.disk"] == "ok"
 
 
 def test_bot_down_only_after_three_failed_pings(env: dict[str, Any]) -> None:

@@ -43,3 +43,30 @@ def test_bad_database_url_is_reported_without_the_url(
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:hunter2@nowhere.invalid:1/x")
     assert main(["ops", "status", "--no-ping"]) == 1
     assert "hunter2" not in capsys.readouterr().out
+
+
+def test_disk_check_measures_the_configured_marketdata_root(
+    env: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """ops.yaml marketdata.root is what health.disk measures (not a hard-coded default)."""
+    import shutil
+
+    import trading_system.integrations.freqtrade.launch as launch
+
+    src = Path(__file__).resolve().parents[2] / "config"
+    cfg_dir = env / "config"
+    shutil.copytree(src, cfg_dir)
+    ops = cfg_dir / "ops" / "ops.yaml"
+    custom = env / "elsewhere"
+    text = ops.read_text().replace("root: user_data/marketdata", f"root: {custom}")
+    ops.write_text(text.replace("budget_gb: 50 ", "budget_gb: 0.000000001 "))
+    monkeypatch.setattr(launch, "_config_dir", lambda: cfg_dir)
+    (env / "user_data" / "marketdata").mkdir(parents=True)  # the old default: empty
+    main(["ops", "status", "--no-ping"])
+    disk = json.loads(capsys.readouterr().out)["checks"]["health.disk"]
+    assert disk["level"] == "ok"
+    custom.mkdir()
+    (custom / "f").write_bytes(b"x" * 10)
+    main(["ops", "status", "--no-ping"])
+    disk = json.loads(capsys.readouterr().out)["checks"]["health.disk"]
+    assert disk["level"] == "critical", disk

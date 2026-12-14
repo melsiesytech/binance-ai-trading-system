@@ -119,7 +119,7 @@ def test_owner_password_reaches_only_the_database_and_migrate() -> None:
         "postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
         "@db:5432/trading"
     )
-    for name in ("freqtrade", "app", "ops"):
+    for name in ("freqtrade", "app", "ops", "research"):
         assert services[name]["environment"]["POSTGRES_PASSWORD"] == "", name
     example = dotenv_values(ROOT / ".env.example")
     assert "POSTGRES_APP_PASSWORD" in example  # scripts/init_env.* fill it
@@ -140,7 +140,7 @@ def test_app_role_credentials_have_one_source() -> None:
     assert services["migrate"]["environment"]["POSTGRES_APP_PASSWORD"].startswith(
         "${POSTGRES_APP_PASSWORD:?"
     )
-    for name in ("app", "freqtrade", "ops"):
+    for name in ("app", "freqtrade", "ops", "research"):
         assert services[name]["environment"]["DATABASE_URL"] == APP_URL, name
     assert services["backup"]["environment"]["PGPASSWORD"].startswith("${POSTGRES_APP_PASSWORD:?")
 
@@ -169,6 +169,56 @@ def test_ops_service() -> None:
     assert "ftfund:/freqtrade/user_data/fundamentals" in vols
     assert "./config/fundamentals:/freqtrade/config/fundamentals:ro" in vols
     assert "./backups:/freqtrade/backups" in vols and "./reports:/freqtrade/reports" in vols
+
+
+def test_capture_service() -> None:
+    """Public market data only: no .env, no database, no ports. Writes the marketdata volume;
+    ops reads it (health.capture, health.disk) and never writes it."""
+    services = _compose()["services"]
+    svc = services["capture"]
+    assert svc["command"] == ["ops", "capture"]
+    assert svc["restart"] == "unless-stopped" and not svc.get("ports")
+    assert "env_file" not in svc
+    assert "DATABASE_URL" not in (svc.get("environment") or {})
+    assert "depends_on" not in svc
+    health = " ".join(str(c) for c in svc["healthcheck"]["test"])
+    assert "python -m trading_system ops capture-health" in health
+    assert svc["volumes"] == ["marketdata:/freqtrade/user_data/marketdata"]
+    assert "marketdata:/freqtrade/user_data/marketdata:ro" in services["ops"]["volumes"]
+    assert "marketdata" in _compose()["volumes"]
+    # the volume mount point exists in the image, owned by ftuser (else root-owned, unwritable)
+    assert "/freqtrade/user_data/marketdata" in (ROOT / "Dockerfile").read_text()
+
+
+def test_research_service() -> None:
+    """Weekly universe and archive jobs (Phase 9): public market data only, no API keys and
+    no .env (it holds the Freqtrade API secrets). Ledger access as the app role; Telegram
+    alerts are send-only and the only other secrets it gets."""
+    services = _compose()["services"]
+    svc = services["research"]
+    assert svc["command"] == ["research", "run"]
+    assert svc["restart"] == "unless-stopped" and not svc.get("ports")
+    assert "env_file" not in svc
+    env = svc["environment"]
+    assert env["DATABASE_URL"] == APP_URL
+    assert env["POSTGRES_PASSWORD"] == ""
+    assert set(env) == {
+        "DATABASE_URL",
+        "POSTGRES_PASSWORD",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+    }
+    assert env["TELEGRAM_BOT_TOKEN"] == "${TELEGRAM_BOT_TOKEN:-}"
+    assert env["TELEGRAM_CHAT_ID"] == "${TELEGRAM_CHAT_ID:-}"
+    assert not any(re.search(r"BINANCE|EXCHANGE|API_KEY|SECRET", str(k), re.I) for k in env)
+    assert svc["depends_on"] == services["ops"]["depends_on"]
+    vols = svc["volumes"]
+    assert "marketdata:/freqtrade/user_data/marketdata" in vols  # read-write: it writes the store
+    assert "./reports:/freqtrade/reports" in vols
+    assert set(vols) == {
+        "marketdata:/freqtrade/user_data/marketdata",
+        "./reports:/freqtrade/reports",
+    }
 
 
 def test_every_long_running_service_restarts() -> None:

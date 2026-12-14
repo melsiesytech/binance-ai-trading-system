@@ -3,7 +3,8 @@
 Daily jobs record each run as an ``ops.job.<name>`` system event, so a restart never runs
 one twice, and after a gap (a sleeping PC) an overdue job runs once, not once per missed
 day. Interval jobs keep their last run in memory. A failed daily job (it raised or
-reported not ok) is alerted and retried every ``retry_after`` until it succeeds. The loop
+reported not ok) is alerted and retried every ``retry_after`` until it succeeds; a job that
+reports ``retry_next_tick`` (busy) is logged, not recorded, and runs again next tick. The loop
 never stops on a job error, and never on a ledger error either: while the ledger is down,
 daily jobs wait (their last run is unknown) and interval jobs such as health keep running,
 so the owner is told the database is down."""
@@ -32,6 +33,9 @@ class JobResult:
     ok: bool
     summary: str
     alerts: Sequence[Alert] = field(default_factory=tuple)
+    retry_next_tick: bool = False
+    """The job could not start (a research job found the store lock held): it is logged,
+    not recorded as run, and runs again on the next tick."""
 
 
 @dataclass(frozen=True)
@@ -46,15 +50,17 @@ class Scheduler:
         self,
         jobs: Sequence[Job],
         ledger: Ledger,
-        notify: Callable[[Alert], None],
+        notify: Callable[[Alert], object],
         tick: timedelta = timedelta(minutes=1),
         retry_after: timedelta = timedelta(minutes=30),
+        detect_resume: bool = True,
     ) -> None:
         self._jobs = list(jobs)
         self._ledger = ledger
         self._notify = notify
         self._tick = tick
         self._retry = retry_after
+        self._detect_resume = detect_resume  # off where one job may outlast several ticks
         self._memory: dict[str, datetime] = {}
         self._last_tick: datetime | None = None
 
@@ -97,7 +103,8 @@ class Scheduler:
         self._record(SystemEvent(recorded_at=now, kind="ops.started"))
 
     def tick(self, now: datetime) -> list[JobResult]:
-        self._resumed(now)
+        if self._detect_resume:
+            self._resumed(now)
         results = []
         for job in self._jobs:
             if not self._due(job, now):
@@ -112,7 +119,9 @@ class Scheduler:
                     [Alert("critical", f"job.{job.name}", f"{job.name} failed: {text}")],
                 )
             results.append(result)
-            if isinstance(job.schedule, Daily):
+            if result.retry_next_tick:
+                _log.info("job_busy", job=job.name, summary=result.summary[:SUMMARY_MAX])
+            elif isinstance(job.schedule, Daily):
                 self._record(
                     SystemEvent(
                         recorded_at=now,

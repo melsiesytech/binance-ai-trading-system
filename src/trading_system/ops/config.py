@@ -65,6 +65,20 @@ class DriftConfig(_Strict):
     drawdown_multiple: Decimal = Field(gt=0)
 
 
+class MarketDataConfig(_Strict):
+    root: Path
+    budget_bytes: int = Field(gt=0)
+    warn_fraction: Decimal = Field(gt=0, le=1)
+    depth_retention: timedelta
+
+
+class CaptureConfig(_Strict):
+    max_age: timedelta
+    uptime_target: Decimal = Field(gt=0, le=1)
+    uptime_window: timedelta
+    flush_every: timedelta
+
+
 class OpsConfig(_Strict):
     version: SemVer
     timezone: ZoneInfo
@@ -74,6 +88,8 @@ class OpsConfig(_Strict):
     backup_keep: int = Field(ge=1)
     health: HealthConfig
     drift: DriftConfig
+    marketdata: MarketDataConfig
+    capture: CaptureConfig
 
     @field_validator("schedules")
     @classmethod
@@ -99,10 +115,15 @@ def _schedule(raw: dict[str, Any]) -> Schedule:
     raise ValueError(f"a schedule is {{every_minutes}} or {{at, tz}}, got {sorted(raw)}")
 
 
+parse_schedule = _schedule
+
+
 def load_ops_config(path: Path) -> OpsConfig:
     data = yaml.safe_load(path.read_text())
     h = data.pop("health")
     hours = timedelta(hours=1)
+    md = data.pop("marketdata")
+    cap = data.pop("capture")
     return OpsConfig.model_validate(
         {
             "version": data.pop("version"),
@@ -120,6 +141,18 @@ def load_ops_config(path: Path) -> OpsConfig:
                 "unlocks_max_age": int(h["unlocks_max_age_hours"]) * hours,
                 "macro_coverage_warn": timedelta(days=int(h["macro_coverage_warn_days"])),
                 "backup_max_age": int(h["backup_max_age_hours"]) * hours,
+            },
+            "marketdata": {
+                "root": Path(md["root"]),
+                "budget_bytes": int(Decimal(str(md["budget_gb"])) * 10**9),
+                "warn_fraction": md["warn_fraction"],
+                "depth_retention": timedelta(days=int(md["depth_retention_days"])),
+            },
+            "capture": {
+                "max_age": timedelta(minutes=int(cap["max_age_minutes"])),
+                "uptime_target": cap["uptime_target"],
+                "uptime_window": timedelta(days=int(cap["uptime_window_days"])),
+                "flush_every": timedelta(minutes=int(cap["flush_minutes"])),
             },
             **data,  # anything left over is rejected by extra="forbid"
         }

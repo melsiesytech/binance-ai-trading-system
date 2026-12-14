@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -469,7 +469,13 @@ def _ops(args: argparse.Namespace) -> int:
     risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
     telegram = TelegramSink.from_env(os.environ)
     alerter = Alerter(telegram or LogSink(), cfg.alert_repeat)
-    layout = Layout(config_dir, Path("user_data"), Path("backups"), Path("reports/daily"))
+    layout = Layout(
+        config_dir,
+        Path("user_data"),
+        Path("backups"),
+        Path("reports/daily"),
+        cfg.marketdata.root,  # health.disk and health.capture measure the configured root
+    )
     ledger = Ledger(engine)
     if args.ops_command == "run":  # pragma: no cover - the long-running service
         configure_logging(settings.log_level, stream=sys.stderr)
@@ -528,6 +534,542 @@ def _ops(args: argparse.Namespace) -> int:
     path.write_text(render_markdown(r))
     print(json.dumps({"report": str(path)}))
     return 0
+
+
+def _archive_fetch() -> Any:
+    """The network fetcher for the research archive; tests replace this with a fake."""
+    from trading_system.research.data.fetch import http_fetch  # pragma: no cover - network
+
+    return http_fetch  # pragma: no cover - network
+
+
+def _year_month(value: str) -> str:
+    from trading_system.research.config import MONTH_PATTERN
+
+    if not MONTH_PATTERN.match(value):
+        raise argparse.ArgumentTypeError(f"expected YYYY-MM, got {value!r}")
+    return value
+
+
+CAPTURE_COMMANDS = ("capture", "capture-health", "capture-report")
+
+
+def _capture(args: argparse.Namespace) -> int:
+    """The book-capture sidecar and its checks. Public market data only: no API keys, no
+    database, no .env (dispatched before ``_ops`` loads database settings)."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops import capture as cap
+    from trading_system.ops.config import load_ops_config
+
+    config_dir = _config_dir()
+    cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
+    root: Path = args.root if args.root is not None else cfg.marketdata.root
+    now = datetime.now(UTC)
+    if args.ops_command == "capture-health":
+        path = root / "capture" / "status.json"
+        try:
+            status = json.loads(path.read_text()) if path.is_file() else None
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"level": "critical", "detail": f"status: {type(exc).__name__}"}))
+            return 1
+        state = cap.capture_state(status, now, cfg)
+        print(json.dumps({"level": state.level, "detail": state.detail}))
+        return 1 if state.level == "critical" else 0
+    if args.ops_command == "capture-report":
+        end = now.replace(second=0, microsecond=0)
+        days = getattr(args, "days", None)
+        start = end - (timedelta(days=days) if days else cfg.capture.uptime_window)
+        uptime = cap.capture_uptime(root, start, end)
+        status_path = root / "capture" / "status.json"
+        try:
+            silent = list(json.loads(status_path.read_text()).get("silent_pairs") or [])
+        except (OSError, ValueError, AttributeError):
+            silent = []
+        print(
+            json.dumps(
+                {
+                    "silent_pairs": silent,
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "uptime": uptime,
+                    "target": float(cfg.capture.uptime_target),
+                    "meets_target": uptime >= float(cfg.capture.uptime_target),
+                }
+            )
+        )
+        return 0
+    return _capture_run(root, cfg, config_dir / "freqtrade" / "pairs.json")
+
+
+def _capture_run(root: Path, cfg: Any, allowlist: Path) -> int:  # pragma: no cover - service
+    import signal
+
+    from trading_system.ops import capture as cap
+
+    stop = {"now": False}
+
+    def _stop(signum: int, frame: object) -> None:
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    configure_logging("INFO", stream=sys.stderr)
+    cap.run_capture(
+        root,
+        cfg,
+        cap.websocket_source,
+        lambda: datetime.now(UTC),
+        lambda: cap.read_pairs(root, allowlist),
+        lambda: stop["now"],
+    )
+    return 0
+
+
+def _research_report(args: argparse.Namespace, store: Any, symbols: list[str] | None) -> int:
+    from trading_system.research.data.quality import data_report
+
+    report = data_report(store, args.interval, args.now or datetime.now(UTC), symbols)
+    args.out.mkdir(parents=True, exist_ok=True)
+    path = args.out / f"data-report-{args.interval}.json"
+    path.write_text(json.dumps(report, indent=2))
+    print(json.dumps({"report": str(path), "symbols": len(report)}))
+    return 0
+
+
+def _research_verify(args: argparse.Namespace, store: Any, symbols: list[str] | None) -> int:
+    from dataclasses import asdict
+
+    from trading_system.research.data.sync import Manifest, verify_period
+
+    if not args.period or symbols is None:
+        print(json.dumps({"error": "verify needs --period and --symbols"}))
+        return 1
+    fetch, manifest = _archive_fetch(), Manifest(args.root)
+    results = [
+        verify_period(fetch, store, manifest, s, args.interval, args.period) for s in symbols
+    ]
+    print(json.dumps({"results": [asdict(r) for r in results]}))
+    return 0 if all(r.match for r in results) else 1
+
+
+def _research_sync(
+    args: argparse.Namespace, store: Any, symbols: list[str] | None, config_dir: Path
+) -> int:
+    """Archive sync under the store lock: exits 1 ("busy") while the research service or
+    another command holds it."""
+    from trading_system.research.data.store import StoreBusy
+
+    try:
+        with store.lock():
+            return _research_sync_locked(args, store, symbols, config_dir)
+    except StoreBusy as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+
+
+def _research_sync_locked(
+    args: argparse.Namespace, store: Any, symbols: list[str] | None, config_dir: Path
+) -> int:
+    from trading_system.ops.config import load_ops_config
+    from trading_system.ops.disk import BudgetExceeded, DiskBudget
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.data.archive import usdt_symbols
+    from trading_system.research.data.fetch import FetchError
+    from trading_system.research.data.sync import Manifest, sync_symbol
+
+    cfg = load_research_data_config(config_dir / "research" / "data.yaml")
+    budget = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.budget_bytes
+    root: Path = args.root
+    now = args.now or datetime.now(UTC)
+    fetch = _archive_fetch()
+    manifest = Manifest(root)
+    spec = cfg.archive.intervals.get(args.interval)
+    if spec is None:
+        print(json.dumps({"error": f"interval {args.interval} is not configured"}))
+        return 1
+    errors: dict[str, str] = {}
+    if getattr(args, "universe_members", False):
+        from trading_system.research.universe.select import universe_members
+
+        symbols = universe_members(store)
+        if not symbols:
+            print(json.dumps({"error": "no universe members yet: run research universe first"}))
+            return 1
+    try:
+        if symbols is None:
+            if spec.symbols != "all":
+                print(json.dumps({"error": f"{args.interval} needs --symbols (universe members)"}))
+                return 1
+            symbols = usdt_symbols(fetch, cfg.archive.exclude_bases)
+    except FetchError as exc:
+        print(json.dumps({"error": f"symbol listing failed: {exc}"}))
+        return 1
+    downloaded = skipped = 0
+    refused: list[str] = []
+    disk = DiskBudget(root, budget)  # one walk per run, then a running total
+    for symbol in symbols:
+        try:
+            res = sync_symbol(
+                fetch,
+                store,
+                manifest,
+                symbol,
+                args.interval,
+                args.since or spec.since,
+                now,
+                disk.require,
+                disk.add,
+            )
+        except BudgetExceeded as exc:
+            print(json.dumps({"error": str(exc), "budget_stop": True, "downloaded": downloaded}))
+            return 1
+        except (FetchError, ValueError) as exc:  # a symbol that cannot be listed or parsed
+            errors[symbol] = str(exc)
+            continue
+        downloaded += res.downloaded
+        skipped += res.skipped
+        refused += res.refused
+    print(
+        json.dumps(
+            {"downloaded": downloaded, "skipped": skipped, "refused": refused, "errors": errors}
+        )
+    )
+    return 1 if refused or errors else 0
+
+
+def _announcements_fetch() -> Any:
+    """The keyless Binance announcements fetch; tests replace this with a fake."""
+    from trading_system.intelligence.fundamentals import announcements  # pragma: no cover
+
+    return announcements.fetch_latest  # pragma: no cover - network
+
+
+def _universe_stops() -> Any:
+    """The library's 1R stop distances (every registered strategy); tests replace this."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.research.universe.metrics import library_stop_distances
+    from trading_system.strategies.registry import load_registry
+
+    return library_stop_distances(load_registry(_config_dir() / "strategies"))
+
+
+def _aware(value: datetime | None, name: str) -> datetime | None:
+    if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+        raise ValueError(f"{name} must include a timezone, e.g. +00:00")
+    return value
+
+
+def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) -> int:
+    """``universe select`` under the store lock: exits 1 ("busy") while the research service
+    or another command holds it."""
+    from trading_system.research.data.store import StoreBusy
+
+    try:
+        with store.lock():
+            return _research_universe_select_locked(args, store, cfg)
+    except StoreBusy as exc:
+        print(json.dumps({"error": str(exc), "published": False}))
+        return 1
+
+
+def _research_universe_select_locked(args: argparse.Namespace, store: Any, cfg: Any) -> int:
+    from trading_system.research.universe import select as uni
+
+    now = _aware(args.now, "--now") or datetime.now(UTC)
+    current = uni.week_start(now)
+    as_of = args.as_of or current  # parsed as Monday 00:00 UTC by argparse
+    if as_of > now:
+        print(json.dumps({"error": "--as-of is in the future"}))
+        return 1
+    live = uni.week_start(as_of) == current
+    try:
+        existing = uni.load_selection(store, uni.week_start(as_of).date())
+        if existing is not None and live and _unpublished(store, existing):
+            return _publish_stored_week(args, store, existing, now)
+        if existing is not None:  # a stored week is never selected again
+            print(
+                json.dumps(
+                    {
+                        "week": existing.week.isoformat(),
+                        "sha256": existing.sha256,
+                        "status": "already selected",
+                    }
+                )
+            )
+            return 0
+        stragglers: list[str] = []
+        if live:
+            status = uni.archive_ready(store, as_of, now)
+            if not status.ready:
+                print(
+                    json.dumps(
+                        {
+                            "error": f"archive not ready: {len(status.missing)} of "
+                            f"{status.candidates} candidate pairs lack the complete 1h day "
+                            f"{status.day}; run research data sync and retry",
+                            "missing": status.missing,
+                            "published": False,
+                        }
+                    )
+                )
+                return 1
+            stragglers = status.missing
+    except uni.UniverseError as exc:
+        print(json.dumps({"error": str(exc), "published": False}))
+        return 1
+    if not live:  # a past week is research data only: no ledger, nothing published
+        return _select_week(args, store, cfg, as_of, now, live=False, ledger=None)
+    opened = _ledger_from_settings()  # a live selection is ledgered before it is published
+    if opened is None:
+        print(
+            json.dumps(
+                {"error": "ledger unavailable: a live selection needs it", "published": False}
+            )
+        )
+        return 1
+    ledger, engine = opened
+    try:
+        return _select_week(
+            args, store, cfg, as_of, now, live=True, ledger=ledger, stragglers=stragglers
+        )
+    finally:
+        engine.dispose()
+
+
+def _unpublished(store: Any, sel: Any) -> bool:
+    from trading_system.research.service import published
+
+    return bool(published(store) != (sel.week.isoformat(), sel.sha256))
+
+
+def _publish_stored_week(args: argparse.Namespace, store: Any, sel: Any, now: datetime) -> int:
+    """The current week is stored but ``current.json`` does not hold it (a run stopped between
+    saving and publishing): finish it (report, ledger, publish) without selecting again."""
+    from trading_system.research.service import finish_live_week
+    from trading_system.research.universe import select as uni
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        print(json.dumps({"error": "ledger unavailable: a live week needs it", "published": False}))
+        return 1
+    ledger, engine = opened
+    try:
+        finish_live_week(store, sel, ledger, args.out, now)
+    except uni.UniverseError as exc:
+        print(json.dumps({"error": str(exc), "published": False}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "week": sel.week.isoformat(),
+                "sha256": sel.sha256,
+                "status": "already selected",
+                "published": True,
+            }
+        )
+    )
+    return 0
+
+
+def _select_week(
+    args: argparse.Namespace,
+    store: Any,
+    cfg: Any,
+    as_of: datetime,
+    now: datetime,
+    *,
+    live: bool,
+    ledger: Ledger | None,
+    stragglers: list[str] | None = None,
+) -> int:
+    from trading_system.research.universe import select as uni
+    from trading_system.research.universe.report import render_markdown, report
+
+    inputs = None
+    try:
+        if live:
+            inputs = uni.fetch_live_inputs(
+                _archive_fetch(),
+                _announcements_fetch(),
+                uni.candidates(store, as_of),
+                now,
+                timedelta(days=cfg.notice_lookback_days),
+            )
+        sel = uni.select_universe(store, as_of, cfg, _universe_stops(), inputs)
+        uni.save_selection(store, sel)  # refuses an empty live selection
+    except uni.UniverseError as exc:
+        print(json.dumps({"error": str(exc), "published": False}))
+        return 1
+    previous = uni.load_selection(store, sel.week - timedelta(days=7))
+    r = report(sel, previous, stragglers or [])
+    args.out.mkdir(parents=True, exist_ok=True)
+    md, js = args.out / f"{sel.week}.md", args.out / f"{sel.week}.json"
+    js.write_text(json.dumps(r, indent=2))
+    md.write_text(render_markdown(r))
+    if ledger is not None:
+        uni.record_selection(ledger, sel, now)
+        uni.publish_current(store, sel)
+    print(
+        json.dumps(
+            {
+                "week": sel.week.isoformat(),
+                "live": live,
+                "selected": len(sel.selected),
+                "sha256": sel.sha256,
+                "published": live,
+                "report": [str(md), str(js)],
+                "archive_stragglers": r["archive_stragglers"],
+            }
+        )
+    )
+    return 0
+
+
+def _research_universe(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    from datetime import date
+
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.data.store import StoreBusy
+    from trading_system.research.universe import select as uni
+
+    cfg = load_research_data_config(config_dir / "research" / "data.yaml").universe
+    try:
+        if args.universe_command == "select":
+            return _research_universe_select(args, store, cfg)
+        now = _aware(args.now, "--now") or datetime.now(UTC)
+        start: date = args.since or cfg.history_from
+        last_past = (uni.week_start(now) - timedelta(days=7)).date()
+        end = min(args.to or last_past, last_past)  # the current week is selected live only
+        if args.verify:
+            bad = uni.verify(store, cfg, _universe_stops(), start, end)
+            out: dict[str, Any] = {
+                "verified": len(uni.stored_weeks(store, start, end)),
+                "mismatches": [
+                    {
+                        "week": m.week.isoformat(),
+                        "stored_sha256": m.stored_sha256,
+                        "recomputed_sha256": m.recomputed_sha256,
+                    }
+                    for m in bad
+                ],
+            }
+            if not uni.weeks_in_range(start, end):
+                out["warning"] = "no weeks in range"
+            print(json.dumps(out))
+            return 1 if bad else 0
+        with store.lock():  # writes weeks: never beside a sync or another backfill
+            sels = uni.backfill(store, cfg, _universe_stops(), start, end)
+    except (ValueError, uni.UniverseError, StoreBusy) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    result: dict[str, Any] = {
+        "weeks": len(sels),
+        "first": sels[0].week.isoformat() if sels else None,
+        "last": sels[-1].week.isoformat() if sels else None,
+        "sizes": {s.week.isoformat(): len(s.selected) for s in sels},
+    }
+    if not sels:
+        result["warning"] = "no weeks in range"
+    print(json.dumps(result))
+    return 0
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return number
+
+
+def _monday_utc(value: str) -> datetime:
+    """``--as-of``: an ISO time that is a Monday 00:00 UTC (weeks start then)."""
+    hint = "expected a Monday 00:00 UTC with a timezone, e.g. 2024-01-08T00:00:00+00:00"
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{hint}; got {value!r}") from exc
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise argparse.ArgumentTypeError(f"{hint}; got {value!r} (no timezone)")
+    utc = moment.astimezone(UTC)
+    if utc.weekday() != 0 or (utc.hour, utc.minute, utc.second, utc.microsecond) != (0, 0, 0, 0):
+        raise argparse.ArgumentTypeError(f"{hint}; got {value!r}")
+    return utc
+
+
+def _iso_date(value: str) -> Any:
+    try:
+        return datetime.fromisoformat(value).date()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected an ISO date, got {value!r}") from exc
+
+
+def _research(args: argparse.Namespace) -> int:
+    """Research data platform (Phase 9): public market data only, no keys, no orders."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops.config import load_ops_config
+    from trading_system.research.data.store import ResearchStore
+
+    config_dir = _config_dir()
+    if args.research_command == "run":
+        return _research_run(config_dir)
+    if args.root is None:  # the configured market-data root, as capture and ops health use
+        args.root = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.root
+    store = ResearchStore(args.root)
+    if args.research_command == "universe":
+        return _research_universe(args, store, config_dir)
+    symbols = (
+        [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+        if (getattr(args, "symbols", None))
+        else None
+    )
+    if args.data_command == "report":
+        return _research_report(args, store, symbols)
+    if args.data_command == "verify":
+        return _research_verify(args, store, symbols)
+    return _research_sync(args, store, symbols, config_dir)
+
+
+def _research_run(config_dir: Path) -> int:
+    """The research service: weekly universe and archive update jobs (Phase 9). Public market
+    data only; ledger as the app role; alerts to Telegram (send-only) or the log."""
+    import os
+
+    from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
+    from trading_system.ops.config import load_ops_config
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.data.store import ResearchStore
+    from trading_system.research.service import build_research_scheduler
+
+    cfg = load_research_data_config(config_dir / "research" / "data.yaml")
+    ops_cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, _engine = opened
+    alerter = Alerter(TelegramSink.from_env(os.environ) or LogSink(), ops_cfg.alert_repeat)
+    scheduler = build_research_scheduler(
+        cfg,
+        ops_cfg,
+        ResearchStore(ops_cfg.marketdata.root),
+        ledger,
+        _archive_fetch(),
+        _announcements_fetch(),
+        _universe_stops(),
+        Path("reports/universe"),
+        alerter.send,
+    )
+    _run_service(scheduler)
+    return 0
+
+
+def _run_service(scheduler: Any) -> None:  # pragma: no cover - the long-running service
+    configure_logging("INFO", stream=sys.stderr)
+    scheduler.run_forever()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -624,6 +1166,20 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--no-ping", action="store_true", help="skip the Freqtrade ping")
     rep = ops_sub.add_parser("report", help="write the daily report for one day")
     rep.add_argument("--date", required=True, help="YYYY-MM-DD (the owner's day)")
+    for name, text in (
+        ("capture", "run the book-capture sidecar (public market data, no keys, no database)"),
+        ("capture-health", "capture health check (exit 1 if critical)"),
+        ("capture-report", "capture uptime over the configured window"),
+    ):
+        cmd = ops_sub.add_parser(name, help=text)
+        cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+        if name == "capture-report":
+            cmd.add_argument(
+                "--days",
+                type=_positive_int,
+                default=None,
+                help="window in days (default: ops.yaml, 30)",
+            )
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
     calib = evid_sub.add_parser(
@@ -642,7 +1198,68 @@ def main(argv: list[str] | None = None) -> int:
         "import-legacy", help="register pre-Phase-8 reports and holdout-log.jsonl"
     )
     legacy.add_argument("--reports", type=Path, required=True, help="e.g. reports/validation")
+    research = sub.add_parser("research", help="research data platform (Phase 9)")
+    research_sub = research.add_subparsers(dest="research_command", required=True)
+    research_sub.add_parser(
+        "run", help="run the research service: weekly universe and archive update jobs"
+    )
+    data = research_sub.add_parser("data", help="archive sync, verification and gap report")
+    data_sub = data.add_subparsers(dest="data_command", required=True)
+    for name, text in (
+        ("sync", "download and store archive klines (checksum-verified)"),
+        ("verify", "re-download one file and compare it with the manifest"),
+        ("report", "gap and quality report per symbol"),
+    ):
+        cmd = data_sub.add_parser(name, help=text)
+        cmd.add_argument("--interval", required=True, choices=["1h", "1m"])
+        cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+        cmd.add_argument("--symbols", default=None, help="comma separated, e.g. BTCUSDT,ETHUSDT")
+        cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+        if name == "sync":
+            cmd.add_argument("--from", dest="since", type=_year_month, default=None, help="YYYY-MM")
+            cmd.add_argument(
+                "--universe-members",
+                action="store_true",
+                help="every symbol ever selected in the stored universe (for 1m)",
+            )
+        if name == "verify":
+            cmd.add_argument("--period", required=True, help="YYYY-MM or YYYY-MM-DD")
+        if name == "report":
+            cmd.add_argument("--out", type=Path, default=Path("reports/data"))
+    universe = research_sub.add_parser(
+        "universe", help="weekly point-in-time universe (research data; never the allowlist)"
+    )
+    universe_sub = universe.add_subparsers(dest="universe_command", required=True)
+    usel = universe_sub.add_parser(
+        "select", help="select a week; the current week is live and publishes current.json"
+    )
+    usel.add_argument(
+        "--as-of",
+        type=_monday_utc,
+        default=None,
+        help="a Monday 00:00 UTC, e.g. 2024-01-08T00:00:00+00:00",
+    )
+    usel.add_argument("--out", type=Path, default=Path("reports/universe"))
+    ubf = universe_sub.add_parser(
+        "backfill", help="past weekly selections (stops before the current week)"
+    )
+    ubf.add_argument("--from", dest="since", type=_iso_date, default=None, help="YYYY-MM-DD")
+    ubf.add_argument("--to", type=_iso_date, default=None, help="YYYY-MM-DD (inclusive)")
+    ubf.add_argument(
+        "--verify",
+        action="store_true",
+        help="recompute the stored weeks in range; exit 1 on any mismatch; rewrites nothing",
+    )
+    for cmd in (usel, ubf):
+        cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+        cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if getattr(args, "universe_members", False) and args.symbols:
+        parser.error("--universe-members and --symbols are mutually exclusive")
+    if args.command == "research":
+        return _research(args)
+    if args.command == "ops" and args.ops_command in CAPTURE_COMMANDS:
+        return _capture(args)
     if args.command == "ops":
         return _ops(args)
     if args.command == "db":

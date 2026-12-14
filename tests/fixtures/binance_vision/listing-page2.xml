@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>data.binance.vision</Name>
+  <Prefix>data/spot/monthly/klines/</Prefix>
+  <Delimiter>/</Delimiter>
+  <Marker>data/spot/monthly/klines/BTCUPUSDT/</Marker>
+  <MaxKeys>1000</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+  <CommonPrefixes><Prefix>data/spot/monthly/klines/USDCUSDT/</Prefix></CommonPrefixes>
+  <CommonPrefixes><Prefix>data/spot/monthly/klines/ETHBTC/</Prefix></CommonPrefixes>
+</ListBucketResult>

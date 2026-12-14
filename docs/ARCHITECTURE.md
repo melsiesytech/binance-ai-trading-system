@@ -55,6 +55,15 @@ Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry
 | 12 | Evaluation | Backtest orchestration, walk-forward, metrics, promotion gates. | `trading_system.backtesting` |
 | 13 | Operations (Phase 7) | Separate `ops` container: scheduler, health checks, send-only Telegram alerts, delisting refresh, Freqtrade DB backup, daily report, drift pause. A `backup` sidecar dumps the ledger; a one-shot `migrate` service applies migrations and the app role. Reads the ledger and writes only `ops.*` and drift-pause events. | `trading_system.ops`, `docker-compose.yml` |
 
+### Research data platform (Phase 9)
+
+| # | Component | Responsibility | Where |
+|---|---|---|---|
+| 14 | Research | Archive client, Parquet + DuckDB store (every row has `known_at`; reads through `ResearchStore.connect(as_of)`), point-in-time weekly universe, research service (jobs). Research data only: it never edits the trading allowlist, risk limits or `dry_run`. | `trading_system.research`, services `research`, volume `marketdata` |
+| 15 | Capture | Sidecar writing per-minute `bookTicker` summaries and depth-20 snapshots for the universe pairs from Binance's public stream; reads the universe from `universe/current.json`; imports nothing from `research`. | `trading_system.ops.capture`, service `capture` |
+
+**Import boundary (verified fact, AST test).** Only `trading_system.research` itself and `__main__.py` (lazily, inside the command branch) may import `trading_system.research`. `research` may import trading code (strategies, features, fundamentals) but never `freqtrade` or `ccxt`. The trading loop, risk engine, Freqtrade config and allowlist are unchanged. The `ops` service mounts `marketdata` read-only for health checks.
+
 ## Mandatory decision flow
 
 Market data → quality check → technical features + fundamental assessment → regime → eligible strategies → selection → opportunity ranking → portfolio sizing → **risk engine** → Freqtrade dry-run order → ledger.

@@ -37,6 +37,7 @@ class Layout:
     user_data: Path
     backups: Path
     reports: Path
+    marketdata: Path
 
     @property
     def paths(self) -> OpsPaths:
@@ -44,6 +45,7 @@ class Layout:
             fundamentals_dir=self.config_dir / "fundamentals",
             announcements_cache=self.user_data / "fundamentals" / CACHE_NAME,
             backups_dir=self.backups,
+            marketdata_dir=self.marketdata,
         )
 
 

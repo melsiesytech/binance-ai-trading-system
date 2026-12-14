@@ -108,10 +108,16 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Not verified here:** Docker Desktop autostart, Windows sleep behaviour and real Telegram delivery (owner's PC); the 8-week dry-run itself (starts after a promotion).
 - **Owner decisions:** PC now, server later (D-03); drift → pause entries and alert (D-39). Provisional ops values in D-38.
 
-## Phase 8 implementation status (2026-12-12, branch feat/phase-8-evidence-gate, awaiting owner approval to commit)
+## Phase 8 implementation status (2026-12-12, merged into main from feat/phase-8-evidence-gate, PR 12)
 - **Verified fact (tests):** bounds, effective trials, DSR, PBO, the gate, trial registry, holdout guard, report schema 2, promotion recomputation and refusal of old reports, calibration and signature rules.
 - **Verified fact:** calibration with the provisional values fails (power 23/100), so the gate is **unsigned** and promotion is closed until the owner decides D-42.
 - **Open questions:** D-42 (drawdown measure, pair share), D-43 (parallel validations), D-44 (system comparison, Phase 11), D-45 (gate hashes vs the image).
 
+## Phase 9 implementation status (2026-12-14, branch feat/phase-9-data-platform, awaiting owner approval to merge)
+- **Verified fact (tests):** archive parsing (ms and us timestamps), checksum refusal, store `known_at` views, universe rules (relisting, not padded, waits for archive), capture (no forward fill, silent pairs, uptime), disk budget, macro calendar from 2023, the import boundary and the runbook command lines.
+- **Not verified here:** real downloads from data.binance.vision and the live websocket (the sandbox has no access); capture throughput at 30 pairs and uptime on the owner's PC; Docker behaviour of the new services.
+- **Gate:** still unsigned (D-42 pending owner); promotion stays closed. Phase 9 does not change any strategy status, risk limit or `dry_run`.
+- **Open questions:** D-54 (cost rule may leave fewer than 30 pairs; keep 10% or loosen to 20%), D-55 (capture throughput).
+
 ## Next milestone
-Owner approves the Phase 7 setup fix, runs `scripts\init_env.ps1` (adds the app role password without touching existing values), optionally enables Telegram, checks `docker compose config --quiet`, re-downloads 1h data for 1100 days (runbook §2), starts the stack (runbook §8), decides D-42 (the gate must pass calibration and be signed before any promotion), validates and promotes a strategy; the 8-week dry-run then runs on the Phase 7 machinery. The live-readiness assessment, which this document used to call Phase 8, is now Phase 13 in the new roadmap (`docs/superpowers/specs/2026-12-12-autonomous-research-design.md`); it stays separate, blocked on D-09/D-10 and needs explicit owner authorisation. Phase 8 is now the evidence gate.
+Phase 9 follow-ups, then Phase 10. Follow-ups: owner decision D-54 (keep the 10% cost rule or loosen to 20%), the first full 1h download on the owner's PC (runbook §9), and measuring capture throughput at 30 pairs (D-55). Then Phase 10 of the autonomous-research roadmap (`docs/superpowers/specs/2026-12-12-autonomous-research-design.md`). Still open from earlier phases: D-42 (the gate must pass calibration and be signed before any promotion); the live-readiness assessment (Phase 13) stays separate, blocked on D-09/D-10 and needs explicit owner authorisation.

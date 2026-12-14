@@ -13,6 +13,7 @@
 | Database | PostgreSQL 17 for runtime (Freqtrade DB + ledger DB); SQLite in-memory for unit tests | Durable ledger for 24/7 operation; *open*: could start on SQLite. |
 | API (later) | FastAPI, read-only, localhost/VPN only | Already a Freqtrade dependency. |
 | Data/maths | pandas 3, numpy 2, TA-Lib via Freqtrade | No new indicator libraries. |
+| Research data (Phase 9) | `duckdb` (>=1.4,<2) over Parquet files (pyarrow); `websockets` (>=13,<18, sync client) for the public capture stream | Embedded, no server; point-in-time views by `known_at`. Recommendation (plan's call); public market data only, no keys. |
 | ML (Phase 6+) | scikit-learn first; LightGBM/XGBoost only if walk-forward results justify | Via the `freqai` extra if used through FreqAI. |
 | Tests | pytest, hypothesis (risk maths), pytest-cov | |
 | Lint/format/types | ruff, mypy (strict on `risk/`, `core/`, `portfolio/`) | |

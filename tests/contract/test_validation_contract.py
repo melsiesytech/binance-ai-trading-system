@@ -113,11 +113,12 @@ def test_validate_writes_a_complete_report(
     # holdout window
     assert not any("not exactly" in r or "outside the" in r for r in reasons), reasons
     assert not any("granted window" in r for r in reasons), reasons
-    # 2025 data: no fundamentals source covers it, and the report says so
+    # 2025 data: the macro calendar covers it since Phase 9 (from 2023); the other
+    # fundamentals sources do not, and the report says so
     assert first["fundamentals"] == {
         "exchange_events": "not covered",
         "token_unlocks": "not covered",
-        "macro": "not covered",
+        "macro": "covered",
     }
     md, js = Path(first["paths"][1]), Path(first["paths"][0])
     assert md.name == "trend-pullback-1.0.0-20250312T180000.md"

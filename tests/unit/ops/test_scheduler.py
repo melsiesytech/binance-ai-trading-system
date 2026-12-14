@@ -200,3 +200,48 @@ def test_failed_daily_job_is_retried_after_the_retry_interval(ledger: Ledger) ->
     )
     run(s, T0 + timedelta(minutes=30), T0 + timedelta(hours=2), step=5 * MIN)
     assert calls == [T0 + timedelta(minutes=30), T0 + timedelta(minutes=60)]
+
+
+def test_resume_detection_can_be_switched_off(ledger: Ledger) -> None:
+    """A long-running job advances the clock past three ticks: with detect_resume off (the
+    research service) that is not a resume; the default still reports it."""
+    alerts: list[Alert] = []
+    s = Scheduler([], ledger, notify=alerts.append, detect_resume=False)
+    s.tick(T0)
+    s.tick(T0 + timedelta(hours=2))
+    assert alerts == [] and ledger.latest_event(["ops.resumed"]) is None
+
+
+def test_busy_job_is_retried_next_tick_and_not_recorded(ledger: Ledger) -> None:
+    """A job that reports ``retry_next_tick`` (the research store lock is held) is neither
+    recorded as run nor remembered: both kinds of job run again on the next tick."""
+    busy = {"on": True}
+    runs: dict[str, list[datetime]] = {"daily": [], "every": []}
+
+    def job(name: str):  # type: ignore[no-untyped-def]
+        def run_(now: datetime) -> JobResult:
+            runs[name].append(now)
+            if busy["on"]:
+                return JobResult(False, "busy", retry_next_tick=True)
+            return JobResult(True, "done")
+
+        return run_
+
+    alerts: list[Alert] = []
+    s = Scheduler(
+        [
+            Job("daily", Daily("01:00", UTC), job("daily")),
+            Job("every", Every(timedelta(hours=6)), job("every")),
+        ],
+        ledger,
+        notify=alerts.append,
+    )
+    t = T0 + timedelta(hours=1)
+    s.tick(t)
+    s.tick(t + MIN)
+    assert runs == {"daily": [t, t + MIN], "every": [t, t + MIN]}
+    assert ledger.latest_event(["ops.job.daily"]) is None and alerts == []
+    busy["on"] = False
+    s.tick(t + 2 * MIN)
+    s.tick(t + 3 * MIN)
+    assert runs["daily"] == [t, t + MIN, t + 2 * MIN] and runs["every"] == runs["daily"]
