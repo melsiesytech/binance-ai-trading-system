@@ -28,7 +28,6 @@ last complete UTC day at or before ``as_of`` (the archive publishes complete day
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -39,6 +38,7 @@ import numpy as np
 import pandas as pd
 
 from trading_system.features.pipeline import build_features
+from trading_system.features.state.liquidity import corwin_schultz
 from trading_system.integrations.freqtrade.pipeline import resample_4h
 from trading_system.research.config import UniverseConfig
 from trading_system.research.data.quality import gap_report
@@ -54,8 +54,6 @@ VOLUME_MIN_CANDLES = 20
 VOLUME_MAX_MISSING_DAYS = 2
 """The volume median needs ``volume_window_days`` minus this many counted days (28 of 30)."""
 CRITERIA_ORDER = ("volume", "listing_age", "cost", "data_quality")
-
-_K = 3 - 2 * math.sqrt(2)
 
 
 def _ts(moment: datetime) -> pd.Timestamp:
@@ -99,24 +97,6 @@ def daily_from_hourly(k1h: pd.DataFrame) -> pd.DataFrame:
     daily.index = pd.DatetimeIndex(daily.index, name="day")
     daily["known_at"] = daily.index + pd.Timedelta(days=1)
     return daily
-
-
-def corwin_schultz(daily: pd.DataFrame) -> pd.Series:
-    """Corwin-Schultz (2012) spread from consecutive UTC days t, t+1, assigned to t+1.
-    Negative estimates are set to 0; non-consecutive days give no estimate."""
-    d = daily.sort_index()
-    h, lo = d["high"].to_numpy(float), d["low"].to_numpy(float)
-    idx = pd.DatetimeIndex(d.index)
-    if len(d) < 2:
-        return pd.Series([], index=idx[:0], dtype=float)
-    h0, h1, l0, l1 = h[:-1], h[1:], lo[:-1], lo[1:]
-    beta = np.log(h0 / l0) ** 2 + np.log(h1 / l1) ** 2
-    gamma = np.log(np.maximum(h0, h1) / np.minimum(l0, l1)) ** 2
-    alpha = (np.sqrt(2 * beta) - np.sqrt(beta)) / _K - np.sqrt(gamma / _K)
-    spread = 2 * (np.exp(alpha) - 1) / (1 + np.exp(alpha))
-    spread = np.where(spread > 0, spread, 0.0)
-    consecutive = (idx[1:] - idx[:-1]) == pd.Timedelta(days=1)
-    return pd.Series(spread[consecutive], index=idx[1:][consecutive], dtype=float)
 
 
 def daily_quote_volume(k1h: pd.DataFrame) -> pd.DataFrame:

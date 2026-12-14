@@ -4,7 +4,8 @@ The catalogue is the single source for the generated documentation
 (``docs/MARKET_STATE_FEATURES.md``), for the confirmable-scope rule and for the look-ahead
 tests, which are parametrised over ``FEATURES``. ``warmup`` is the number of leading 1h
 candles needed before the column can be valid (row index ``warmup - 1`` is the first valid
-one when the series starts on a 1d boundary).
+one when the series starts on a 1d boundary). ``data_dependent`` marks features that are also
+NaN until a swing or level exists: their ``warmup`` is only a lower bound.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ class FeatureDef:
     definition: str
     source: str
     warmup: int
+    data_dependent: bool = False
 
 
 FEATURES: dict[str, FeatureDef] = {}

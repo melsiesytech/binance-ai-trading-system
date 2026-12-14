@@ -12,8 +12,12 @@ from collections.abc import Collection
 
 import pandas as pd
 
+from trading_system.features.state import liquidity as _liquidity
+from trading_system.features.state import momentum as _momentum
+from trading_system.features.state import structure as _structure
 from trading_system.features.state import trend as _trend
 from trading_system.features.state import volatility as _volatility
+from trading_system.features.state import volume as _volume
 from trading_system.features.state.frames import Frames
 from trading_system.features.state.registry import CONFIRMABLE_SCOPES, FEATURES
 
@@ -41,7 +45,14 @@ def build_state(
             if feature.scope not in CONFIRMABLE_SCOPES:
                 raise ValueError(f"state feature {column} (scope {feature.scope}) is research-only")
     frames = Frames(df_1h)
-    parts = [_trend.compute_trend(frames, wanted), _volatility.compute_volatility(frames, wanted)]
+    parts = [
+        _structure.compute_structure(frames, wanted),
+        _trend.compute_trend(frames, wanted),
+        _momentum.compute_momentum(frames, wanted),
+        _volume.compute_volume(frames, wanted),
+        _volatility.compute_volatility(frames, wanted),
+        _liquidity.compute_liquidity(frames, wanted),
+    ]
     out = df_1h.copy()
     for part in parts:
         for column in part.columns:

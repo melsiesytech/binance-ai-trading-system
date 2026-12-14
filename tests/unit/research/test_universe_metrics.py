@@ -111,6 +111,15 @@ def test_cs_known_value() -> None:
     assert s.iloc[0] == pytest.approx(0.0100, abs=1e-9)
 
 
+def test_corwin_schultz_moved_unchanged() -> None:
+    from trading_system.features.state import liquidity
+    from trading_system.research.universe import metrics
+
+    assert metrics.corwin_schultz is liquidity.corwin_schultz
+    s = liquidity.corwin_schultz(_daily([(100.5, 99.5), (100.5, 99.5)]))
+    assert s.iloc[0] == pytest.approx(0.0100, abs=1e-9)
+
+
 def test_cs_negative_clipped_to_zero() -> None:
     s = corwin_schultz(_daily([(101.0, 99.0), (102.0, 100.0)]))
     assert s.tolist() == [0.0]
