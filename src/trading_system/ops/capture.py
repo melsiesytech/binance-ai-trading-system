@@ -168,13 +168,21 @@ class MinuteAggregator:
         self._open: dict[datetime, _Minute] = {}
         self.next_minute: datetime | None = _floor(start) if start is not None else None
         self.malformed = 0
-        self.origin: datetime | None = None  # first minute closed; "last seen" until a message
         self.last_seen: dict[str, datetime] = {}  # symbol -> last minute with a bookTicker
+        self.clock: dict[str, datetime] = {}  # symbol -> minute its silence clock started
 
     def inherit(self, old: MinuteAggregator) -> None:
         """Carry silence tracking across a universe change (pairs in both lists)."""
-        self.origin = old.origin
-        self.last_seen = {s: t for s, t in old.last_seen.items() if s in self._symbols.values()}
+        keep = set(self._symbols.values())
+        self.last_seen = {s: t for s, t in old.last_seen.items() if s in keep}
+        self.clock = {s: t for s, t in old.clock.items() if s in keep}  # new pairs start later
+
+    def reset_silence(self, now: datetime) -> None:
+        """A new connection: every pair's silence clock restarts at the reconnect minute, so a
+        pair is silent only after 10 minutes of continuous streaming since then."""
+        t = _floor(now)
+        for s in self._symbols.values():
+            self.clock[s] = max(self.clock.get(s, t), t)
 
     def on_message(self, msg: Mapping[str, Any], received: datetime) -> None:
         minute = _floor(received)
@@ -244,8 +252,6 @@ class MinuteAggregator:
         if self.next_minute is None:
             self.next_minute = _floor(now)
         out: list[CapturedMinute] = []
-        if self.origin is None:
-            self.origin = self.next_minute
         while self.next_minute + _MIN + CLOSE_GRACE <= now:
             m = self.next_minute
             acc = self._open.pop(m, _Minute())
@@ -267,6 +273,11 @@ class MinuteAggregator:
             ]
             depth = [acc.depth[s] for s in sorted(acc.depth)]
             want = set(self._symbols.values())
+            for s in want:
+                self.clock.setdefault(s, m)  # a pair added mid-run starts here
+            if not acc.book:  # nothing streamed (outage): no pair's silence clock runs
+                for s in want:
+                    self.clock[s] = max(self.clock[s], m)
             for s in acc.book:
                 self.last_seen[s] = m
             silent: set[str] = set()
@@ -274,7 +285,7 @@ class MinuteAggregator:
                 silent = {
                     s
                     for s in want - set(acc.book)
-                    if m - self.last_seen.get(s, self.origin) >= SILENT_AFTER
+                    if m - max(self.last_seen.get(s, self.clock[s]), self.clock[s]) >= SILENT_AFTER
                 }
             active = want - silent
             complete = (
@@ -564,6 +575,7 @@ def run_capture(
         try:
             stream = source(streams_for(current))
             last_data = clock()
+            agg.reset_silence(last_data)
             for msg in stream:
                 now = clock()
                 if msg is not None:

@@ -614,3 +614,36 @@ def test_unreadable_status_derives_started_at_from_files(tmp_path: Path) -> None
     status = json.loads((tmp_path / "capture/status.json").read_text())
     assert status["started_at"] == first.isoformat()
     assert cap.CaptureWriter(tmp_path / "empty", CFG, now=T0).started_at is None
+
+
+def test_reconnect_after_outage_needs_all_pairs_for_ten_minutes() -> None:
+    pairs = ["A/USDT", "B/USDT", "C/USDT"]
+    agg = cap.MinuteAggregator(pairs)
+    _stream(agg, ["AUSDT", "BUSDT"], 0, 15)  # C silent by minute 10
+    assert agg.close_until(T0 + 15 * MIN + timedelta(seconds=5))[-1].silent == ["CUSDT"]
+    back = 45  # 30-minute outage: minutes 15..44 have nothing
+    agg.reset_silence(T0 + back * MIN)  # a new connection
+    _stream(agg, ["AUSDT", "BUSDT"], back, back + 12)
+    got = agg.close_until(T0 + (back + 12) * MIN + timedelta(seconds=5))[30:]
+    assert all(not m.complete and m.silent == [] and m.expected == 3 for m in got[:10])
+    assert got[10].silent == ["CUSDT"] and got[10].complete
+
+
+def test_outage_without_reconnect_call_also_resets_silence() -> None:
+    agg = cap.MinuteAggregator(["A/USDT", "B/USDT"])
+    _stream(agg, ["AUSDT"], 0, 12)  # B silent
+    _stream(agg, ["AUSDT"], 40, 45)  # gap of 28 minutes, then only A again
+    got = agg.close_until(T0 + 45 * MIN + timedelta(seconds=5))
+    assert all(m.silent == [] and not m.complete for m in got[12:])
+
+
+def test_newly_added_pair_is_expected_for_its_first_ten_minutes() -> None:
+    old = cap.MinuteAggregator(["A/USDT", "B/USDT"])
+    _stream(old, ["AUSDT", "BUSDT"], 0, 20)
+    old.close_until(T0 + 20 * MIN + timedelta(seconds=5))
+    fresh = cap.MinuteAggregator(["A/USDT", "B/USDT", "C/USDT"], start=old.next_minute)
+    fresh.inherit(old)
+    _stream(fresh, ["AUSDT", "BUSDT"], 20, 32)
+    got = fresh.close_until(T0 + 32 * MIN + timedelta(seconds=5))
+    assert all(m.silent == [] and m.expected == 3 and not m.complete for m in got[:10])
+    assert got[10].silent == ["CUSDT"] and got[10].complete
