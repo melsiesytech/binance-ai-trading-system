@@ -550,8 +550,13 @@ def run_backtest(
 
     cfg["timerange"] = timerange
     TimeRange.parse_timerange(timerange)  # fail early on a bad range
+    from trading_system.integrations.freqtrade import fail_closed
+
+    errors_before = fail_closed.triggered()
     bt = Backtesting(cfg)
     bt.start()
+    errors = Counter(fail_closed.triggered())
+    errors.subtract(errors_before)
     strat = bt.strategylist[0]
     raw = bt.results["strategy"]["ConductorStrategy"]["trades"]
     ledger = require_ledger(strat.ledger)
@@ -594,7 +599,30 @@ def run_backtest(
     for d in ledger.recorded_since(RiskDecision, datetime(1970, 1, 1, tzinfo=UTC)):
         if d.outcome is not RiskOutcome.APPROVED:
             rejected.update(c.code for c in d.checks if not c.passed)
+    _refuse_broken_run(timerange, {k: n for k, n in errors.items() if n > 0}, rejected)
     return RunOutput(trades=trades, rejected=rejected, ledger_url=strat.ledger_url)
+
+
+class ResearchRunBroken(RuntimeError):
+    """A research backtest whose numbers cannot be trusted (see ``_refuse_broken_run``)."""
+
+
+def _refuse_broken_run(timerange: str, errors: dict[str, int], rejected: Counter[str]) -> None:
+    """In dry-run an error or a ledger/Freqtrade disagreement only blocks new entries
+    (fail closed). In a research backtest the same thing silently removes every later
+    trade from the evidence (owner's run, 2026-12-12: trading stopped after 3 of 30
+    months), so the backtest is refused instead of reported."""
+    problems = [f"{name} failed {n}x" for name, n in sorted(errors.items())]
+    if rejected.get("STATE_CONSISTENT"):
+        problems.append(
+            f"ledger and Freqtrade disagreed on {rejected['STATE_CONSISTENT']} decisions"
+        )
+    if problems:
+        raise ResearchRunBroken(
+            f"backtest {timerange} is not valid evidence: "
+            + "; ".join(problems)
+            + ". See the fail_closed_triggered log lines."
+        )
 
 
 def _range(lo: datetime, hi: datetime) -> str:

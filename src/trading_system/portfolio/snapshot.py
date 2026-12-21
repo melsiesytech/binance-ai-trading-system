@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from trading_system.domain.portfolio import PortfolioSnapshot
+from trading_system.domain.types import fit_scale
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,7 @@ def _period_start_equity(
         return carried if previous.as_of >= boundary else previous.equity
     realised = sum((t.realised_pnl for t in closed if boundary <= t.closed_at <= now), Decimal(0))
     unrealised = sum((p.unrealised for p in positions if p.opened_at >= boundary), Decimal(0))
-    return equity - realised - unrealised
+    return fit_scale(equity - realised - unrealised)
 
 
 def build_snapshot(
@@ -79,7 +80,10 @@ def build_snapshot(
 ) -> PortfolioSnapshot:
     if previous is not None and now <= previous.as_of:
         raise ValueError("a snapshot must be later than the previous one")
-    positions_value = sum((p.value for p in open_positions), Decimal(0))
+    # Wallet floats and their products (amount × mark) can carry more than the ledger's
+    # 18 decimal places; rounded here, a refused snapshot would stop every later entry.
+    cash = fit_scale(cash)
+    positions_value = fit_scale(sum((p.value for p in open_positions), Decimal(0)))
     equity = cash + positions_value
     if reset_baseline is not None:
         peak = max(equity, reset_baseline)
@@ -94,9 +98,9 @@ def build_snapshot(
         positions_value=positions_value,
         equity=equity,
         available_cash=cash,
-        realised_pnl=sum((t.realised_pnl for t in closed), Decimal(0)),
-        unrealised_pnl=sum((p.unrealised for p in open_positions), Decimal(0)),
-        fees_paid=fees_paid,
+        realised_pnl=fit_scale(sum((t.realised_pnl for t in closed), Decimal(0))),
+        unrealised_pnl=fit_scale(sum((p.unrealised for p in open_positions), Decimal(0))),
+        fees_paid=fit_scale(fees_paid),
         peak_equity=peak,
         day_start_equity=_period_start_equity(
             day_start(now),
