@@ -1022,6 +1022,8 @@ def _research(args: argparse.Namespace) -> int:
     store = ResearchStore(args.root)
     if args.research_command == "universe":
         return _research_universe(args, store, config_dir)
+    if args.research_command == "screen":
+        return _research_screen(args, store, config_dir)
     symbols = (
         [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
         if (getattr(args, "symbols", None))
@@ -1032,6 +1034,45 @@ def _research(args: argparse.Namespace) -> int:
     if args.data_command == "verify":
         return _research_verify(args, store, symbols)
     return _research_sync(args, store, symbols, config_dir)
+
+
+def _research_screen(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``screen bench``: screener throughput over the universe members' in-sample candles
+    (ending where the holdout window begins). Registers no trials: a benchmark selects
+    nothing."""
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research.screener.run import bench
+    from trading_system.research.screener.trials import ScreenRefused, in_sample_end
+    from trading_system.strategies.grammar.model import library, load_spec
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        end = in_sample_end(ledger, args.now or datetime.now(UTC))
+    except ScreenRefused as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    finally:
+        engine.dispose()
+    try:
+        doc = load_spec(args.spec) if args.spec else library()["trend-pullback"]
+        result = bench(
+            store,
+            doc,
+            end,
+            args.variants,
+            args.jobs,
+            regime_cfg=load_regime_config(config_dir / "intelligence" / "regime.yaml"),
+            settings=load_research_settings(config_dir / "intelligence" / "research.yaml"),
+        )
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps({**result, "in_sample_end": end.isoformat()}))
+    return 0
 
 
 def _research_run(config_dir: Path) -> int:
@@ -1253,6 +1294,20 @@ def main(argv: list[str] | None = None) -> int:
     for cmd in (usel, ubf):
         cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    screen = research_sub.add_parser(
+        "screen", help="vectorised screener (research data only; never an order)"
+    )
+    screen_sub = screen.add_subparsers(dest="screen_command", required=True)
+    sbench = screen_sub.add_parser(
+        "bench", help="screener throughput over the in-sample candles; registers no trials"
+    )
+    sbench.add_argument(
+        "--spec", type=Path, default=None, help="default: config/strategies/grammar/trend-pullback"
+    )
+    sbench.add_argument("--variants", type=int, default=200)
+    sbench.add_argument("--jobs", type=int, default=4)
+    sbench.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    sbench.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if getattr(args, "universe_members", False) and args.symbols:
         parser.error("--universe-members and --symbols are mutually exclusive")
