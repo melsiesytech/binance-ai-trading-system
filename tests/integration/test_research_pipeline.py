@@ -766,3 +766,68 @@ def test_float_noise_beyond_ledger_scale_is_rounded(ledger: Ledger) -> None:
     )
     closed = ledger.latest(Position, freqtrade_trade_id=1)
     assert closed is not None and closed.status is PositionStatus.CLOSED
+
+
+def test_exit_in_the_entry_candle_closes_the_position(ledger: Ledger) -> None:
+    """Owner's validation run, 2026-12-12: a trade that opened and closed at the same
+    timestamp left two position rows with equal recorded_at, and the newest was picked by
+    random id; when the OPEN row won, the ledger kept the trade open for good and every
+    later entry was refused. The CLOSED row must always be the newest."""
+    row = first_selected("BTC/USDT")
+    candle = row["date"].to_pydatetime()
+    src = source(ledger, frames=lone("BTC/USDT"))
+    d = src.decision_for("BTC/USDT", candle, candle + timedelta(hours=1))
+    assert d is not None and d.outcome is RiskOutcome.APPROVED
+    t1 = candle + timedelta(hours=1)
+    for trade_id in range(1, 41):  # random ids: 40 tries all but guarantee a bad order
+        src.record_entry(
+            trade_id=trade_id,
+            order_id=f"buy{trade_id}",
+            pair="BTC/USDT",
+            tag=row[pl.COL_SELECTED],
+            signal_candle=candle,
+            price=float(row["close"]),
+            amount=0.0002,
+            fee=0.01,
+            stop=float(row[pl.COL_STOP]),
+            at=t1,
+        )
+        src.record_exit(
+            trade_id=trade_id,
+            order_id=f"sell{trade_id}",
+            pair="BTC/USDT",
+            price=float(row["close"]) * 0.98,
+            amount=0.0002,
+            fee=0.01,
+            realised_pnl=-0.3,
+            at=t1,  # stop hit in the entry candle
+        )
+        current = ledger.latest(Position, freqtrade_trade_id=trade_id)
+        assert current is not None and current.status is PositionStatus.CLOSED, trade_id
+    assert ledger.open_trade_ids() == set()
+
+
+def test_wallet_float_noise_does_not_stop_snapshots(ledger: Ledger) -> None:
+    """Owner's validation run, 2026-12-12: Freqtrade's wallet, fee and mark values become
+    Decimals with more than the ledger's 18 decimal places (a float repr such as
+    1.2345678901234567e-05, or amount × price). The snapshot insert was refused, and
+    because fees are a running total, every later snapshot and entry with it."""
+    w = Wallet()
+    w.cash_value = Decimal(repr(99.79999999999998)) - Decimal("1.2345678901234567e-05")
+    w.positions = [
+        MarkedPosition(
+            pair="BTC/USDT",
+            amount=Decimal("0.00033123456789012345"),
+            avg_entry_price=Decimal("60000.123456789"),
+            mark_price=Decimal("60100.987654321"),
+            opened_at=datetime(2025, 2, 3, 8, tzinfo=UTC),
+        )
+    ]
+    w.fees_paid = lambda: Decimal("0.0070465200000000006")  # type: ignore[method-assign]
+    src = source(ledger, wallet=w)
+    s = src.record_snapshot(datetime(2025, 2, 3, 9, 0, 5, tzinfo=UTC))
+    for field in ("cash", "positions_value", "equity", "fees_paid", "unrealised_pnl"):
+        exponent = getattr(s, field).as_tuple().exponent
+        assert isinstance(exponent, int) and exponent >= -18, field
+    assert s.fees_paid == Decimal("0.007046520000000001")
+    assert abs(s.equity - (w.cash_value + w.positions[0].value)) < Decimal("1e-17")
