@@ -25,6 +25,7 @@ from trading_system.integrations.freqtrade import validation as v
 from trading_system.intelligence.selection import Candidate, load_evidence, rank
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
+from trading_system.strategies.grammar.model import family_key, library
 from trading_system.strategies.registry import load_registry, with_params
 
 T0 = datetime(2025, 1, 1, tzinfo=UTC)
@@ -470,7 +471,8 @@ def test_every_backtest_registers_a_trial(
     trials = _trials(ledger)
     assert len(calls) == 1 + 1 + 32 + 2
     assert len(trials) == len(calls)
-    assert all(t.engine == "freqtrade" and t.family == "trend-pullback" for t in trials)
+    family = family_key(library()["trend-pullback"])  # filed under the grammar family
+    assert all(t.engine == "freqtrade" and t.family == family for t in trials)
     (selecting,) = [t for t in trials if t.selecting]
     item = load_registry(ROOT / "config" / "strategies")["trend-pullback"]
     base_spec = spec_hash(

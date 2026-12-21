@@ -28,10 +28,10 @@ from trading_system.research.screener.data import PairBase
 from trading_system.research.screener.engine import (
     EntrySignals,
     SimTrade,
-    _check_half_spread,
-    _ns,
+    check_half_spread,
     entry_signals,
     simulate_trade,
+    to_ns,
 )
 from trading_system.research.universe.select import pair_name
 from trading_system.strategies.base import StrategySpec
@@ -53,8 +53,8 @@ def one_slot(
     fundamentals: FundamentalsView | None = None,
 ) -> list[SimTrade]:
     """The trades of one-trade-at-a-time over ``[start, end)`` (signal candles), in order."""
-    _check_half_spread(ref_half_spread)
-    t0, t1 = _ns(start), _ns(end)
+    check_half_spread(ref_half_spread)
+    t0, t1 = to_ns(start), to_ns(end)
     names = {symbol: pair_name(symbol) if "/" not in symbol else symbol for symbol in bases}
     signals: dict[str, EntrySignals] = {}
     times: dict[str, np.ndarray] = {}  # per pair: signal candle times in range, and their k
@@ -114,7 +114,7 @@ def one_slot(
             earliest = first + _HOUR_NS
             continue
         trades.append(trade)
-        free = _ns(trade.exit_at) + (_HOUR_NS if trade.exit_reason == "stop" else 0)
+        free = to_ns(trade.exit_at) + (_HOUR_NS if trade.exit_reason == "stop" else 0)
         earliest = max(first + _HOUR_NS, free - _HOUR_NS)
 
 

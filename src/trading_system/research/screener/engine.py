@@ -87,7 +87,7 @@ def _pair(symbol: str) -> str:
     return symbol if "/" in symbol else pair_name(symbol)
 
 
-def _ns(moment: datetime) -> int:
+def to_ns(moment: datetime) -> int:
     stamp = pd.Timestamp(moment)
     if stamp.tzinfo is None:
         raise ValueError(f"{moment} must be timezone-aware")
@@ -101,7 +101,7 @@ def _dt(ns: int) -> datetime:
     return _EPOCH + timedelta(microseconds=int(ns) // 1000)
 
 
-def _check_half_spread(value: float) -> None:
+def check_half_spread(value: float) -> None:
     if not (math.isfinite(value) and 0.0 <= value < 0.1):
         raise ValueError(f"ref_half_spread {value} must be finite and in [0, 0.1)")
 
@@ -296,11 +296,11 @@ def _simulate(
     end: datetime,
     evaluate: Evaluator | None,
 ) -> SimTrade | None:
-    _check_half_spread(ref_half_spread)
+    check_half_spread(ref_half_spread)
     cols = sig.columns
     dates = cols["date"]
     i = int(sig.index[k])
-    last = int(np.searchsorted(dates, _ns(end), side="left"))  # rows [0, last) are in range
+    last = int(np.searchsorted(dates, to_ns(end), side="left"))  # rows [0, last) are in range
     j = i + 1
     if j >= last or dates[j] != dates[i] + _HOUR:
         return None
@@ -368,8 +368,8 @@ def standalone(
     """Every signal with a candle in ``[start, end)``: one open trade per pair (a pair's
     signal while its trade is open is ignored), unlimited across pairs. Sorted by entry
     time, then pair."""
-    _check_half_spread(ref_half_spread)
-    t0, t1 = _ns(start), _ns(end)
+    check_half_spread(ref_half_spread)
+    t0, t1 = to_ns(start), to_ns(end)
     evaluate = _evaluator(strategy, params)
     trades: list[SimTrade] = []
     for symbol in sorted(bases):
@@ -385,5 +385,5 @@ def standalone(
             )
             if trade is not None:
                 trades.append(trade)
-                free_from = _ns(trade.exit_at)
+                free_from = to_ns(trade.exit_at)
     return sorted(trades, key=lambda t: (t.entry_at, t.pair))

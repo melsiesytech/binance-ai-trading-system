@@ -56,7 +56,7 @@ from trading_system.evidence.inputs import (
     window_bounds,
 )
 from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
-from trading_system.evidence.trials import register_trial, spec_hash
+from trading_system.evidence.trials import family_of, register_trial, spec_hash
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
 from trading_system.strategies.registry import with_params
@@ -946,6 +946,8 @@ def run_validation(
     report["daily_r_path"] = str(daily_path.resolve())  # read back by later promotions
     report["daily_r_sha256"] = hashlib.sha256(daily).hexdigest()
 
+    family = family_of(strategy_key)
+
     def trial(
         trial_spec: str,
         trial_config: str,
@@ -962,7 +964,7 @@ def run_validation(
                 strategy_key=strategy_key,
                 version=version,
                 config_hash=trial_config,
-                family=strategy_key,
+                family=family,
                 data_from=lo,
                 data_to=hi,
                 engine="freqtrade",

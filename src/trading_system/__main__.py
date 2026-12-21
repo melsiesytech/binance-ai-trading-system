@@ -1037,6 +1037,101 @@ def _research(args: argparse.Namespace) -> int:
 
 
 def _research_screen(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    if args.screen_command == "run":
+        return _research_screen_run(args, store, config_dir)
+    return _research_screen_bench(args, store, config_dir)
+
+
+def _best_variant(screened: list[Any]) -> dict[str, Any] | None:
+    """The variant with the highest standalone expectancy (None without a variant that traded)."""
+    rated = [v for v in screened if v.summary.get("expectancy_r") is not None]
+    if not rated:
+        return None
+    best = max(rated, key=lambda v: float(v.summary["expectancy_r"]))
+    return {
+        "trial_id": str(best.trial.id),
+        "params": best.trial.metrics["params"],
+        "standalone": best.summary,
+    }
+
+
+def _research_screen_run(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``screen run``: screen the parameter grid of one grammar spec over the in-sample range
+    and register every variant as a selecting trial, filed under the runner-assigned family.
+    The range is refused (exit 1) before any data is read when no holdout anchor is recorded
+    or it would reach the holdout window. Public market data only; no order, no key."""
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.screener.costs import research_costs
+    from trading_system.research.screener.data import load_bases
+    from trading_system.research.screener.run import param_grid
+    from trading_system.research.screener.trials import (
+        GRID_CAP,
+        ScreenRefused,
+        in_sample_end,
+        screen,
+    )
+    from trading_system.research.universe.select import universe_members
+    from trading_system.strategies.grammar.compile import compile_spec
+    from trading_system.strategies.grammar.model import family_key, load_spec
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        now = args.now or datetime.now(UTC)
+        end = in_sample_end(ledger, now)  # before any data is read
+        cfg = load_research_data_config(config_dir / "research" / "data.yaml").universe
+        first = args.start if args.start is not None else cfg.history_from
+        start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+        if start >= end:
+            raise ScreenRefused(f"start {start:%Y-%m-%d} is not before the in-sample end")
+        doc = load_spec(args.spec)
+        symbols = universe_members(store)
+        if not symbols:
+            raise ValueError("no universe members yet: run research universe first")
+        settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
+        regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+        state = sorted(c for c in compile_spec(doc).features if c.startswith("st_"))
+        bases = load_bases(store, symbols, start, end, end, regime_cfg, state)
+        screened = screen(
+            ledger,
+            bases,
+            doc,
+            param_grid(doc, args.points, GRID_CAP),
+            start=start,
+            end=end,
+            costs=research_costs(settings),
+            settings=settings,
+            regime_cfg=regime_cfg,
+            reports_dir=args.out,
+            now=now,
+            jobs=args.jobs,
+        )
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "strategy": doc.key,
+                "family": family_key(doc),
+                "variants": len(screened),
+                "reused": sum(1 for v in screened if v.reused),
+                "trial_ids": [str(v.trial.id) for v in screened],
+                "range": [start.isoformat(), end.isoformat()],
+                "best": _best_variant(screened),
+            }
+        )
+    )
+    return 0
+
+
+def _research_screen_bench(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
     """``screen bench``: screener throughput over the universe members' in-sample candles
     (ending where the holdout window begins). Registers no trials: a benchmark selects
     nothing."""
@@ -1308,6 +1403,18 @@ def main(argv: list[str] | None = None) -> int:
     sbench.add_argument("--jobs", type=int, default=4)
     sbench.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
     sbench.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    srun = screen_sub.add_parser(
+        "run", help="screen a spec's parameter grid; every variant is registered as a trial"
+    )
+    srun.add_argument("--spec", type=Path, required=True, help="grammar spec (JSON)")
+    srun.add_argument("--points", type=int, default=3, help="grid points per parameter (3)")
+    srun.add_argument(
+        "--from", dest="start", type=_iso_date, default=None, help="default: universe history_from"
+    )
+    srun.add_argument("--jobs", type=_positive_int, default=1)
+    srun.add_argument("--out", type=Path, default=Path("reports"), help="daily R files go below")
+    srun.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    srun.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if getattr(args, "universe_members", False) and args.symbols:
         parser.error("--universe-members and --symbols are mutually exclusive")

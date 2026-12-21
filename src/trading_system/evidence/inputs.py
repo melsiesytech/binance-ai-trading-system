@@ -30,7 +30,7 @@ from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.intelligence import StrategyDefinition
 from trading_system.evidence.gate import GateConfig, GateInputs, OneSlotResult
 from trading_system.evidence.stats import TradeR, daily_r
-from trading_system.evidence.trials import selecting_trials, spec_hash
+from trading_system.evidence.trials import family_of, selecting_trials, spec_hash
 from trading_system.persistence.ledger import Ledger
 
 SCHEMA = 2
@@ -224,6 +224,7 @@ def gate_inputs_from(
         require_no_validated(ledger)
     candidate = report_spec_hash(report)
     key = str(report["strategy"])
+    families = {key, family_of(key)}  # earlier trials are filed under the key itself
     raw = report["trades_r"]
     base = trades_r(raw["base"])
     stressed = trades_r(raw["stressed"])
@@ -245,7 +246,7 @@ def gate_inputs_from(
             extra += 1  # no verified series: counted as one independent trial
             continue
         every[str(trial.id)] = series
-        if trial.family == key:
+        if trial.family in families:
             family[str(trial.id)] = series
     drawdown = float(report["one_slot"]["max_drawdown"])
     if not (math.isfinite(drawdown) and drawdown >= 0.0):
