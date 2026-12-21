@@ -9,6 +9,7 @@ feature registry, so a document that loads can always be compiled.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
@@ -23,7 +24,19 @@ from trading_system.features.state.registry import FEATURES
 from trading_system.strategies.blocks import BLOCKS, ArgSpec
 
 GRAMMAR_VERSION = "1.0"
-LIBRARY_DIR = Path(__file__).resolve().parents[4] / "config" / "strategies" / "grammar"
+
+
+def _library_dir() -> Path:
+    """The shipped specs. In an image the package is installed in site-packages and config/
+    sits at /freqtrade/config (the rule of ``integrations.freqtrade.launch._config_dir``,
+    which this package must not import); a source checkout uses <repo>/config."""
+    config = Path(os.environ.get("TRADING_SYSTEM_CONFIG_DIR", "/freqtrade/config"))
+    if not config.is_dir():
+        config = Path(__file__).resolve().parents[4] / "config"
+    return config / "strategies" / "grammar"
+
+
+LIBRARY_DIR = _library_dir()
 
 # "owner decision" is absent on purpose: a research session cannot make one.
 EvidenceLabel = Literal["verified fact", "recommendation", "assumption", "open question"]

@@ -129,7 +129,9 @@ services:
   # API secrets); the ledger as the app role; Telegram alerts are send-only. No ports.
   # Research data only; never the trading allowlist.
   research:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile.research
     restart: unless-stopped
     environment:
       DATABASE_URL: *app_database_url

@@ -7,7 +7,11 @@ USER ftuser
 WORKDIR /freqtrade/trading_system_src
 COPY --chown=ftuser:ftuser pyproject.toml README.md ./
 COPY --chown=ftuser:ftuser src ./src
-RUN pip freeze --exclude-editable > /tmp/freqtrade-constraints.txt \
+# The research engine (Phase 10) ships only in Dockerfile.research: it is removed before the
+# install, so this image holds neither its code nor its dependencies (checked by
+# scripts/check_trading_image.py in CI).
+RUN rm -rf src/trading_system/research \
+    && pip freeze --exclude-editable > /tmp/freqtrade-constraints.txt \
     && pip install --no-cache-dir --user --constraint /tmp/freqtrade-constraints.txt . \
     && rm /tmp/freqtrade-constraints.txt
 

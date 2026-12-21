@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from datetime import UTC, datetime, timedelta
@@ -545,7 +546,14 @@ def _archive_fetch() -> Any:
     return http_fetch  # pragma: no cover - network
 
 
+def _research_installed() -> bool:
+    """False in the trading image, which is built without ``trading_system.research``."""
+    return importlib.util.find_spec("trading_system.research") is not None
+
+
 def _year_month(value: str) -> str:
+    if not _research_installed():
+        return value  # _research refuses the command before the value is used
     from trading_system.research.config import MONTH_PATTERN
 
     if not MONTH_PATTERN.match(value):
@@ -1012,6 +1020,16 @@ def _iso_date(value: str) -> Any:
 
 def _research(args: argparse.Namespace) -> int:
     """Research data platform (Phase 9): public market data only, no keys, no orders."""
+    if not _research_installed():
+        print(
+            json.dumps(
+                {
+                    "error": "research commands run in the research image: "
+                    "docker compose exec research python -m trading_system research ..."
+                }
+            )
+        )
+        return 2
     from trading_system.integrations.freqtrade.launch import _config_dir
     from trading_system.ops.config import load_ops_config
     from trading_system.research.data.store import ResearchStore

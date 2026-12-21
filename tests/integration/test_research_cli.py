@@ -189,3 +189,36 @@ def test_screen_bench_refuses_without_anchor(
     code = cli.main(["research", "screen", "bench", "--root", str(tmp_path / "md")])
     assert code == 1
     assert "no holdout anchor recorded yet" in json.loads(capsys.readouterr().out)["error"]
+
+
+# --- the trading image: no research package ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["run"],
+        ["data", "report", "--interval", "1h"],
+        ["data", "sync", "--interval", "1h", "--from", "2024-01"],  # argparse type callback
+        ["screen", "bench"],
+    ],
+)
+def test_research_cli_without_package_exits_2(
+    argv: list[str], capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import sys
+
+    real = importlib.util.find_spec
+
+    def missing(name: str, package: str | None = None) -> Any:
+        return None if name == "trading_system.research" else real(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", missing)
+    for name in [m for m in sys.modules if m.startswith("trading_system.research")]:
+        monkeypatch.setitem(sys.modules, name, None)  # importing it now raises
+    assert cli.main(["research", *argv]) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "research commands run in the research image: "
+        "docker compose exec research python -m trading_system research ..."
+    }

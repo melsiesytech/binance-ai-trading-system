@@ -3406,7 +3406,6 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
-    { name = "duckdb" },
     { name = "pandas" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pyarrow" },
@@ -3442,7 +3441,6 @@ freqtrade = [
 [package.metadata]
 requires-dist = [
     { name = "alembic", specifier = ">=1.13" },
-    { name = "duckdb", specifier = ">=1.4,<2" },
     { name = "duckdb", marker = "extra == 'research'", specifier = ">=1.4,<2" },
     { name = "pandas", specifier = ">=3,<4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },

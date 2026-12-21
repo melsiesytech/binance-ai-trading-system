@@ -16,13 +16,11 @@ dependencies = [
     "pandas>=3,<4",
     "pyarrow>=18",
     "scipy>=1.18.1",
-    "duckdb>=1.4,<2",
     "websockets>=13,<18",
 ]
 
 [project.optional-dependencies]
-# The research image's extra (Phase 10). duckdb is listed here already so CI can install the
-# extra; Task 14 removes it from the main dependencies.
+# The research image's extra (Phase 10); the trading image installs without it.
 research = [
     "duckdb>=1.4,<2",
 ]

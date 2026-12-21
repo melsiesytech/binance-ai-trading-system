@@ -394,3 +394,15 @@ def test_registry_item_accepts_fractional_int_override() -> None:
             trunc.spec.signals(frame, dict(trunc.params)),
             check_exact=True,
         )
+
+
+def test_library_dir_in_both_layouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installed in an image the package sits in site-packages, so the specs are found
+    through the config directory; a source checkout uses <repo>/config."""
+    from trading_system.strategies.grammar import model
+
+    monkeypatch.setenv("TRADING_SYSTEM_CONFIG_DIR", str(tmp_path))  # the image's config
+    assert model._library_dir() == tmp_path / "strategies" / "grammar"
+    monkeypatch.setenv("TRADING_SYSTEM_CONFIG_DIR", str(tmp_path / "absent"))
+    repo = Path(__file__).resolve().parents[3]
+    assert model._library_dir() == repo / "config" / "strategies" / "grammar"
