@@ -22,6 +22,7 @@ from trading_system.research.screener.data import (
     PairBase,
     bases_from_frames,
     load_bases,
+    load_frames,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -127,6 +128,8 @@ def test_reference_feeds_ref_ret_z(tmp_path: Path) -> None:
     b = _load(store, symbols=["ETHUSDT", "BTCUSDT"])
     assert set(b) == {"ETHUSDT", "BTCUSDT"}
     assert b["ETHUSDT"].frame["ref_ret_z"].notna().any()
+    # the reference itself is analysed without one, as ConductorStrategy analyses BTC/USDT
+    assert b["BTCUSDT"].frame["ref_ret_z"].isna().all()
     # without BTCUSDT in the store the reference is absent, not invented
     alone = _store(tmp_path / "alone", ("ETHUSDT",))
     assert _load(alone)["ETHUSDT"].frame["ref_ret_z"].isna().all()
@@ -250,6 +253,12 @@ def test_bases_from_frames_matches_the_pipeline() -> None:
         pd.testing.assert_series_equal(b.frame[column], want[column], check_names=False)
     state = build_state(df, reference_1h=ref, columns=["st_vol_state"])["st_vol_state"]
     np.testing.assert_array_equal(b.frame["st_vol_state"].to_numpy(), state.to_numpy())
+    # the reference pair has no reference of its own (pipeline: BTC/USDT gets none)
+    btc = pl.classify(pl.build_features(ref, pl.resample_4h(ref), None), REGIME)
+    for column in ("ref_ret_z", "regime_label"):
+        pd.testing.assert_series_equal(
+            bases["BTC/USDT"].frame[column], btc[column], check_names=False
+        )
 
 
 def test_bases_from_frames_refusals() -> None:
@@ -270,3 +279,33 @@ def test_pair_base_checks_lengths() -> None:
     df = synthetic_1h(10, 1, taker=False)
     with pytest.raises(ValueError, match="eligible"):
         PairBase("ETH/USDT", df, np.ones(9, dtype=bool))
+
+
+# --- parity frames ---------------------------------------------------------------------------
+
+
+def test_load_frames_reads_warmup_and_range_by_pair(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    frames = load_frames(store, ["ETH/USDT", "BTC/USDT", "XRP/USDT"], START, END)
+    assert list(frames) == ["ETH/USDT", "BTC/USDT"]  # no candles stored: left out
+    eth = frames["ETH/USDT"]
+    assert list(eth.columns) == ["date", "open", "high", "low", "close", "volume"]
+    assert eth["date"].iloc[0] == pd.Timestamp(START - WARMUP_CANDLES * H)
+    assert eth["date"].iloc[-1] == pd.Timestamp(END - H)
+    assert len(eth) == WARMUP_CANDLES + 14 * 24
+    assert str(eth["date"].dtype) == "datetime64[ns, UTC]"
+    assert eth["close"].iloc[0] == pytest.approx(100.0)
+
+
+def test_load_frames_hides_candles_known_after_end(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    frames = load_frames(store, ["ETH/USDT"], START, END)
+    assert frames["ETH/USDT"]["date"].max() < pd.Timestamp(END)
+
+
+def test_load_frames_refuses_bad_ranges(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    with pytest.raises(ValueError, match="before"):
+        load_frames(store, ["ETH/USDT"], END, START)
+    with pytest.raises(ValueError, match="timezone"):
+        load_frames(store, ["ETH/USDT"], datetime(2025, 1, 6), END)  # noqa: DTZ001

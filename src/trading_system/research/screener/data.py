@@ -10,7 +10,13 @@ universe cross-section) are joined only when requested: they cannot be confirmed
 so specs that read them never reach parity.
 
 ``bases_from_frames`` builds bases from in-memory frames with every row eligible (the parity
-job and tests); it accepts confirmable state columns only.
+job and tests); it accepts confirmable state columns only. ``load_frames`` reads those frames
+from the store (warm-up included) for the parity job, which hands the same candles to
+Freqtrade.
+
+The reference pair (BTC) is analysed without a reference, as ConductorStrategy analyses it
+(parity alignment, Task 11): BTC as its own reference would turn its large moves into
+``ref_ret_z`` stress that Freqtrade never sees.
 """
 
 from __future__ import annotations
@@ -128,7 +134,8 @@ def bases_from_frames(
     out: dict[str, PairBase] = {}
     for pair, df in frames.items():
         _check_dates(df, pair)
-        frame = _analysed(df.reset_index(drop=True), ref, regime_cfg, confirmable)
+        own_ref = None if pair == reference else ref
+        frame = _analysed(df.reset_index(drop=True), own_ref, regime_cfg, confirmable)
         out[pair] = PairBase(pair, frame, np.ones(len(frame), dtype=bool))
     return out
 
@@ -254,9 +261,31 @@ def load_bases(
 
     out: dict[str, PairBase] = {}
     for s in present:
-        frame = _analysed(raw[s], reference, regime_cfg, confirmable)
+        own_ref = None if s == REFERENCE_SYMBOL else reference
+        frame = _analysed(raw[s], own_ref, regime_cfg, confirmable)
         for column in research:
             frame[column] = extra[s][column]
         eligible = members[s] & (raw[s]["date"] >= t0).to_numpy()
         out[s] = PairBase(s, frame, eligible)
+    return out
+
+
+def load_frames(
+    store: ResearchStore, pairs: Sequence[str], start: datetime, end: datetime
+) -> dict[str, pd.DataFrame]:
+    """1h frames (``date``, OHLCV) of ``pairs`` (``BTC/USDT`` form) for
+    ``[start − WARMUP_CANDLES h, end)``, from candles known at ``end``; keyed by pair in the
+    given order. A pair without candles is left out. Nothing is filled in: a missing candle
+    stays missing."""
+    t0, t1 = _aware(start, "start"), _aware(end, "end")
+    if t0 >= t1:
+        raise ValueError(f"start {t0} must be before end {t1}")
+    first = t0 - WARMUP_CANDLES * _H
+    symbols = {pair.replace("/", ""): pair for pair in dict.fromkeys(pairs)}
+    klines = store.klines("1h", list(symbols), first.to_pydatetime(), t1.to_pydatetime(), end)
+    raw = {str(s): g for s, g in klines.groupby("symbol", sort=False)}
+    out: dict[str, pd.DataFrame] = {}
+    for symbol, pair in symbols.items():
+        if symbol in raw:
+            out[pair] = _ohlcv(raw[symbol])[["date", *_OHLCV]]
     return out

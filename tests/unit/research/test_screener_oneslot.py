@@ -74,12 +74,25 @@ def test_one_slot_ranks_like_conductor() -> None:
     assert [t.pair for t in tie] == ["A/USDT"]  # equal scores: by pair
 
 
-def test_one_slot_entry_on_exit_candle_allowed() -> None:
-    # signal at row 2 fills at row 3's open; time stop 5 h exits at row 8's open; the signal
-    # at row 7 fills at row 8's open, the candle the first trade exits at (row 5 is blocked)
-    trades = slot({"A/USDT": pair_base("A/USDT")}, {2: STOP, 5: STOP, 7: STOP}, max_hours=5)
-    assert [t.signal_at for t in trades] == [S + 2 * H, S + 7 * H]
-    assert trades[1].entry_at == trades[0].exit_at == S + 8 * H
+def test_one_slot_no_entry_on_the_exit_candle() -> None:
+    # signal at row 2 fills at row 3's open; time stop 5 h exits at row 8's open. The signal
+    # at row 7 would fill at row 8's open, the candle the first trade exits at: refused, as in
+    # Freqtrade (the risk engine's portfolio snapshot, taken at that candle's start, still
+    # holds the position). The signal at row 8 fills at row 9.
+    trades = slot({"A/USDT": pair_base("A/USDT")}, {2: STOP, 5: STOP, 7: STOP, 8: STOP}, 5)
+    assert [t.signal_at for t in trades] == [S + 2 * H, S + 8 * H]
+    assert trades[0].exit_at == S + 8 * H and trades[1].entry_at == S + 9 * H
+
+
+def test_one_slot_no_entry_on_the_exit_candle_for_another_pair() -> None:
+    a = pair_base("A/USDT", confidence=0.9)
+    b = pair_base("B/USDT", confidence=0.6)
+    entries = {2: STOP, 7: STOP, 8: STOP}
+    trades = slot({"A/USDT": a, "B/USDT": b}, entries, max_hours=5)
+    assert [(t.pair, t.signal_at) for t in trades] == [
+        ("A/USDT", S + 2 * H),  # more confident: wins row 2; exits at row 8's open
+        ("A/USDT", S + 8 * H),  # row 7 (fill at the exit candle) is refused for both pairs
+    ]
 
 
 def test_one_slot_no_entry_on_a_stop_candle() -> None:
@@ -98,10 +111,12 @@ def test_one_slot_no_entry_on_a_stop_candle() -> None:
 
 def test_one_slot_takes_signal_standalone_suppressed() -> None:
     # X signals at 2 and 4, Y (more confident) only at 2. Standalone: X's second signal is
-    # ignored (its first trade is open). One slot: Y takes candle 2, X's first signal loses,
-    # and X's signal at 4 is taken once Y's trade exits at row 5's open.
+    # ignored (its first trade, rows 3 to 5, is open). One slot: Y takes candle 2, X's first
+    # signal loses, Y is stopped inside row 4, and X's signal at 4 fills at row 5.
     x = pair_base("X/USDT", confidence=0.5, rows={2, 4})
-    y = pair_base("Y/USDT", confidence=0.9, rows={2})
+    y = sk.base([*sk.flat(4), (100.0, 100.5, 90.0, 100.0), *sk.flat(25)], symbol="Y/USDT")
+    y.frame["regime_confidence"] = 0.9
+    y.eligible = pd.Series(range(30)).isin({2}).to_numpy()
     bases = {"X/USDT": x, "Y/USDT": y}
     strat = sk.strategy({2: STOP, 4: STOP}, path="vector", exits=TIME_ONLY, max_hours=2)
     p = sk.params(strat.doc)
@@ -113,6 +128,7 @@ def test_one_slot_takes_signal_standalone_suppressed() -> None:
     ]
     one = one_slot(bases, strat, p, sk.COSTS, S, end, sk.REF_HALF_SPREAD, 1e6)
     assert [(t.pair, t.signal_at) for t in one] == [("Y/USDT", S + 2 * H), ("X/USDT", S + 4 * H)]
+    assert one[0].exit_reason == "stop" and one[0].exit_at == S + 4 * H
 
 
 def test_one_slot_nothing_ranked_when_score_zero() -> None:

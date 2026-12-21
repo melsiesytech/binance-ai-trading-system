@@ -1026,6 +1026,8 @@ def _research(args: argparse.Namespace) -> int:
         return _research_universe(args, store, config_dir)
     if args.research_command == "screen":
         return _research_screen(args, store, config_dir)
+    if args.research_command == "parity":
+        return _research_parity(args, store, config_dir)
     symbols = (
         [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
         if (getattr(args, "symbols", None))
@@ -1172,6 +1174,328 @@ def _research_screen_bench(args: argparse.Namespace, store: Any, config_dir: Pat
         return 1
     print(json.dumps({**result, "in_sample_end": end.isoformat()}))
     return 0
+
+
+def _yyyymmdd(value: str) -> datetime:
+    try:
+        return datetime.strptime(value, "%Y%m%d").replace(tzinfo=UTC)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected YYYYMMDD, got {value!r}") from exc
+
+
+class _ParityTarget:
+    """What ``research parity`` compares: the spec's identity and how each engine runs it."""
+
+    def __init__(
+        self,
+        key: str,
+        version: str,
+        spec_hash: str,
+        strategy: Any,
+        params: dict[str, float],
+        grammar: dict[str, Any] | None,
+    ) -> None:
+        self.key = key
+        self.version = version
+        self.spec_hash = spec_hash
+        self.strategy = strategy
+        self.params = params
+        self.grammar = grammar
+
+
+def _parity_target(args: argparse.Namespace, config_dir: Path) -> _ParityTarget:
+    """``--strategy``: the registry module, hashed as ``validate`` reports it. ``--spec``: the
+    grammar spec at its default parameters, hashed as the screener registers that variant."""
+    from trading_system.evidence.trials import spec_hash
+    from trading_system.research.screener.trials import variant_identity
+    from trading_system.strategies.grammar.compile import compile_spec
+    from trading_system.strategies.grammar.model import load_spec
+    from trading_system.strategies.registry import load_registry
+
+    if args.strategy is not None:
+        registry = load_registry(config_dir / "strategies")
+        if args.strategy not in registry:
+            raise ValueError(f"unknown strategy {args.strategy!r}")
+        item = registry[args.strategy]
+        version = item.definition.version
+        spec = spec_hash(
+            args.strategy, version, item.config_version.config_hash, item.definition.code_hash
+        )
+        return _ParityTarget(args.strategy, version, spec, item.spec, dict(item.params), None)
+    doc = load_spec(args.spec)
+    params = {k: float(p.default) for k, p in doc.params.items()}
+    grammar = json.loads(doc.model_dump_json())
+    strategy = compile_spec(doc)
+    spec = variant_identity(doc, params)[2]
+    return _ParityTarget(doc.key, doc.version, spec, strategy, params, grammar)
+
+
+def _parity_pairs(args: argparse.Namespace, store: Any, config_dir: Path) -> list[str]:
+    """Allowlist ∩ store (the guard accepts only allowlisted pairs), optionally narrowed by
+    ``--pairs``; a requested pair outside that set is an error."""
+    from trading_system.integrations.freqtrade.guard import load_allowlist
+
+    stored = set(store.symbols("1h"))
+    available = [
+        p
+        for p in load_allowlist(config_dir / "freqtrade" / "pairs.json")
+        if p.replace("/", "") in stored
+    ]
+    if args.pairs:
+        wanted = [p.strip().upper() for p in args.pairs.split(",") if p.strip()]
+        outside = [p for p in wanted if p not in available]
+        if outside:
+            raise ValueError(f"pairs {outside} are not both allowlisted and stored")
+        available = [p for p in available if p in wanted]
+    if not available:
+        raise ValueError("no allowlisted pair has 1h candles in the store")
+    return available
+
+
+def _parity_report(
+    out_dir: Path, target: _ParityTarget, now: datetime, content: dict[str, Any]
+) -> tuple[Path, str]:
+    """Write the report (never over an existing one) and return its path and sha256."""
+    import hashlib
+
+    path = out_dir / "parity" / f"{target.key}-{target.version}-{now:%Y%m%dT%H%M%SZ}.json"
+    path = path.resolve()
+    data = (json.dumps(content, indent=2, sort_keys=True) + "\n").encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as fh:
+        fh.write(data)
+    return path, hashlib.sha256(data).hexdigest()
+
+
+def _record_parity(
+    ledger: Ledger,
+    out_dir: Path,
+    target: _ParityTarget,
+    span: tuple[datetime, datetime],
+    passed: bool,
+    metrics: dict[str, Any],
+    content: dict[str, Any],
+    now: datetime,
+) -> Any:
+    """The report file first, then the ledger row; a failed record removes the file."""
+    from trading_system.domain.research import ParityCheck
+
+    path, digest = _parity_report(out_dir, target, now, content)
+    check = ParityCheck(
+        recorded_at=now,
+        spec_hash=target.spec_hash,
+        strategy_key=target.key,
+        version=target.version,
+        data_from=span[0],
+        data_to=span[1],
+        passed=passed,
+        metrics=metrics,
+        report_path=str(path),
+        report_sha256=digest,
+    )
+    try:
+        return ledger.record(check)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _missing_candles(frame: Any) -> int:
+    dates = frame["date"]
+    if len(dates) < 2:
+        return 0
+    span = int((dates.iloc[-1] - dates.iloc[0]) / timedelta(hours=1)) + 1
+    return span - len(dates)
+
+
+def _research_parity(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``research parity``: the screener's one-slot view and a Freqtrade research backtest on
+    the same 1h candles from the store; records a ``ParityCheck`` (gate item 6). Refused
+    (exit 1, nothing recorded) when no holdout anchor is recorded or the range ends after the
+    in-sample end. A spec that reads research-only features is refused and recorded as a
+    failed check. Exit 0 only when the check passed. No order, no key: the backtest is a
+    dry-run research run on public data."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from trading_system.research.screener.trials import ScreenRefused, in_sample_end
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        now = args.now or datetime.now(UTC)
+        start, end = args.start, args.to
+        if start >= end:
+            raise ValueError(f"--from {start:%Y%m%d} must be before --to {end:%Y%m%d}")
+        limit = in_sample_end(ledger, now)  # before any data is read
+        if end > limit:
+            raise ScreenRefused(
+                f"range ends {end:%Y-%m-%d}, after the in-sample end {limit:%Y-%m-%d}: "
+                "it would reach the holdout window"
+            )
+        target = _parity_target(args, config_dir)
+        if not getattr(target.strategy, "confirmable", True):
+            return _parity_refused(args, ledger, target, (start, end), now)
+        return _parity_run(args, store, config_dir, ledger, target, (start, end), now)
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    finally:
+        engine.dispose()
+
+
+def _parity_thresholds() -> dict[str, Any]:
+    from trading_system.evidence import parity as ev
+
+    return {
+        "min_trade_match": str(ev.MIN_TRADE_MATCH),
+        "max_expectancy_diff_r": str(ev.MAX_EXPECTANCY_DIFF_R),
+        "min_trades": ev.MIN_TRADES,
+    }
+
+
+def _parity_refused(
+    args: argparse.Namespace,
+    ledger: Ledger,
+    target: _ParityTarget,
+    span: tuple[datetime, datetime],
+    now: datetime,
+) -> int:
+    from trading_system.research.screener.trials import SCREENER_VERSION
+
+    reason = "spec reads research-only features: it cannot run in Freqtrade (not confirmable)"
+    metrics = {
+        "reason": reason,
+        "thresholds": _parity_thresholds(),
+        "screener_version": SCREENER_VERSION,
+    }
+    content = {
+        "strategy": target.key,
+        "version": target.version,
+        "spec_hash": target.spec_hash,
+        "passed": False,
+        "metrics": metrics,
+    }
+    check = _record_parity(ledger, args.out, target, span, False, metrics, content, now)
+    print(json.dumps({"error": reason, "check_id": str(check.id), "passed": False}))
+    return 1
+
+
+def _parity_run(
+    args: argparse.Namespace,
+    store: Any,
+    config_dir: Path,
+    ledger: Ledger,
+    target: _ParityTarget,
+    span: tuple[datetime, datetime],
+    now: datetime,
+) -> int:
+    import contextlib
+    import tempfile
+
+    from trading_system.evidence import parity as ev
+    from trading_system.integrations.freqtrade.parity import (
+        freqtrade_parity_trades,
+        freqtrade_version,
+        write_datadir,
+    )
+    from trading_system.integrations.freqtrade.validation import base_config
+    from trading_system.intelligence.fundamentals import FundamentalsView, file_loader, load_policy
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research.screener.costs import PARITY_COSTS
+    from trading_system.research.screener.data import (
+        WARMUP_CANDLES,
+        bases_from_frames,
+        load_frames,
+    )
+    from trading_system.research.screener.oneslot import one_slot
+    from trading_system.research.screener.trials import SCREENER_VERSION
+
+    start, end = span
+    pairs = _parity_pairs(args, store, config_dir)
+    frames = load_frames(store, pairs, start, end)
+    first = start - WARMUP_CANDLES * timedelta(hours=1)
+    short = [p for p in pairs if p not in frames or frames[p]["date"].iloc[0] > first]
+    if short:  # Freqtrade drops 1,000 warm-up candles by count: both must see the same ones
+        raise ValueError(f"pairs {short} have no candles from {first:%Y-%m-%d %H:%M} (warm-up)")
+    regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+    settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
+    fundamentals = FundamentalsView(
+        file_loader(config_dir / "fundamentals", args.user_data_dir / "fundamentals"),
+        load_policy(config_dir / "fundamentals" / "policy.yaml"),
+        research=True,
+    )
+    features = getattr(target.strategy, "features", None) or ()
+    state = sorted(str(c) for c in features if str(c).startswith("st_"))
+    reference = "BTC/USDT" if "BTC/USDT" in frames else None
+    bases = bases_from_frames(frames, regime_cfg, state, reference=reference)
+    sim = one_slot(
+        bases,
+        target.strategy,
+        target.params,
+        PARITY_COSTS,
+        start,
+        end,
+        settings.half_spread,
+        regime_cfg.min_quote_volume_24h,
+        fundamentals,
+    )
+    screener = [ev.ParityTrade(t.pair, t.entry_at, t.exit_at, t.r) for t in sim]
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(sys.stderr):
+        datadir = Path(tmp) / "binance"
+        write_datadir(frames, datadir)
+        cfg = base_config(datadir, args.user_data_dir, args.config)
+        cfg["exchange"]["pair_whitelist"] = list(frames)
+        freqtrade = freqtrade_parity_trades(
+            cfg,
+            target.key,
+            f"{start:%Y%m%d}-{end:%Y%m%d}",
+            grammar=target.grammar,
+            params=target.params if target.grammar is not None else None,
+        )
+    result = ev.compare(screener, freqtrade)
+    passed = ev.passes(
+        result,
+        min_trade_match=ev.MIN_TRADE_MATCH,
+        max_expectancy_diff_r=ev.MAX_EXPECTANCY_DIFF_R,
+        min_trades=ev.MIN_TRADES,
+    )
+    metrics = ev.result_metrics(result) | {
+        "thresholds": _parity_thresholds(),
+        "pairs": list(frames),
+        "missing_candles": {p: _missing_candles(f) for p, f in frames.items()},
+        "screener_version": SCREENER_VERSION,
+        "freqtrade_version": freqtrade_version(),
+    }
+    content = {
+        "strategy": target.key,
+        "version": target.version,
+        "spec_hash": target.spec_hash,
+        "range": [start.isoformat(), end.isoformat()],
+        "passed": passed,
+        "metrics": metrics,
+        "screener_trades": [ev.trade_row(t) for t in screener],
+        "freqtrade_trades": [ev.trade_row(t) for t in freqtrade],
+        "unmatched_screener": [ev.trade_row(t) for t in result.unmatched_screener],
+        "unmatched_freqtrade": [ev.trade_row(t) for t in result.unmatched_freqtrade],
+    }
+    check = _record_parity(ledger, args.out, target, span, passed, metrics, content, now)
+    print(
+        json.dumps(
+            {
+                "strategy": target.key,
+                "version": target.version,
+                "spec_hash": target.spec_hash,
+                "passed": passed,
+                "check_id": str(check.id),
+                "report": check.report_path,
+            }
+            | ev.result_metrics(result)
+        )
+    )
+    return 0 if passed else 1
 
 
 def _research_run(config_dir: Path) -> int:
@@ -1421,6 +1745,21 @@ def main(argv: list[str] | None = None) -> int:
     srun.add_argument("--out", type=Path, default=Path("reports"), help="daily R files go below")
     srun.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
     srun.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    par = research_sub.add_parser(
+        "parity",
+        help="screener vs Freqtrade on the same candles; records a parity check (gate item 6)",
+    )
+    target = par.add_mutually_exclusive_group(required=True)
+    target.add_argument("--strategy", default=None, help="registry strategy key")
+    target.add_argument("--spec", type=Path, default=None, help="grammar spec (JSON)")
+    par.add_argument("--from", dest="start", type=_yyyymmdd, required=True, help="YYYYMMDD")
+    par.add_argument("--to", dest="to", type=_yyyymmdd, required=True, help="YYYYMMDD (exclusive)")
+    par.add_argument("--pairs", default=None, help="comma separated, e.g. BTC/USDT,ETH/USDT")
+    par.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    par.add_argument("--config", type=Path, default=Path("config/freqtrade/config.json"))
+    par.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
+    par.add_argument("--out", type=Path, default=Path("reports"), help="parity/ reports go below")
+    par.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if getattr(args, "universe_members", False) and args.symbols:
         parser.error("--universe-members and --symbols are mutually exclusive")

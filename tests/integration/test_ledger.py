@@ -42,7 +42,7 @@ from trading_system.domain.intelligence import (
 )
 from trading_system.domain.market import MarketObservation
 from trading_system.domain.portfolio import PerformanceRecord, PortfolioSnapshot
-from trading_system.domain.research import HoldoutAccess, ResearchTrial
+from trading_system.domain.research import HoldoutAccess, ParityCheck, ResearchTrial
 from trading_system.domain.types import Record
 from trading_system.domain.versions import ConfigVersion, ModelVersion
 from trading_system.persistence.db import make_engine, run_migrations
@@ -75,6 +75,7 @@ class Chain:
     fundamentals: FundamentalAssessment
     trial: ResearchTrial
     holdout: HoldoutAccess
+    parity: ParityCheck
 
     def records(self) -> list[Record]:
         return list(vars(self).values())
@@ -268,6 +269,18 @@ def build_chain() -> Chain:
             window_end=T0,
             granted=True,
             reason="first access",
+        ),
+        ParityCheck(
+            recorded_at=T0,
+            spec_hash="a" * 64,
+            strategy_key="s1",
+            version="1.0.0",
+            data_from=T0,
+            data_to=T0,
+            passed=False,
+            metrics={"match_share": 0.5, "thresholds": {"min_trades": 30}},
+            report_path="reports/parity/s1-1.0.0-20260101T120000Z.json",
+            report_sha256="f" * 64,
         ),
     )
 

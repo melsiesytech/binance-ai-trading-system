@@ -40,7 +40,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.14"
-      - run: uv sync --locked --group freqtrade
+      - run: uv sync --locked --group freqtrade --extra research
       - run: |
           set -o pipefail
           uv run pytest -m contract -rs -q | tee contract.log

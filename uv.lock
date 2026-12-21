@@ -3420,6 +3420,11 @@ dependencies = [
     { name = "websockets" },
 ]
 
+[package.optional-dependencies]
+research = [
+    { name = "duckdb" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "hypothesis" },
@@ -3438,6 +3443,7 @@ freqtrade = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.13" },
     { name = "duckdb", specifier = ">=1.4,<2" },
+    { name = "duckdb", marker = "extra == 'research'", specifier = ">=1.4,<2" },
     { name = "pandas", specifier = ">=3,<4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pyarrow", specifier = ">=18" },
@@ -3450,6 +3456,7 @@ requires-dist = [
     { name = "structlog", specifier = ">=24" },
     { name = "websockets", specifier = ">=13,<18" },
 ]
+provides-extras = ["research"]
 
 [package.metadata.requires-dev]
 dev = [

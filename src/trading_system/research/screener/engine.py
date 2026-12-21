@@ -7,8 +7,10 @@ Rules (Phase 10 plan, Task 8; measured against Freqtrade by the parity job):
   ``eligible[i]`` and, when a fundamentals view is given, no blocking flag at the candle close
   (as ``select`` and the pipeline do). It fills at the open of candle i+1 via ``costs.buy``;
   when candle i+1 is missing (or opens at or after ``end``) there is no trade. 1R per unit is
-  ``close_i × (1 + ref_half_spread) − stop``, the ``SyntheticBook`` ask the risk engine's
-  proposal uses.
+  ``close_i − stop``: the risk engine's proposal enters at the signal candle's close, and
+  Freqtrade's research R divides by ``amount × (proposal entry − stop)`` (parity alignment,
+  Task 11; the half-spread reaches R only through ``costs``). ``ref_half_spread`` is still
+  validated: it is the research setting the run is recorded with.
 - On every candle k ≥ i+1 (the entry candle included), stop first: if ``low_k ≤ stop`` the
   trade exits at ``costs.sell(min(open_k, stop))``, reason ``stop``. Otherwise the exit blocks
   are evaluated on candle k's close with ``hours_open = (open_k + 1 h − entry time) / 1 h``
@@ -313,7 +315,7 @@ def _simulate(
         entry_price=costs.buy(float(open_[j])),
         target=target if math.isfinite(target) else None,
     )
-    risk = float(close[i]) * (1.0 + ref_half_spread) - stop0
+    risk = float(close[i]) - stop0  # the proposal's entry price is the signal close
     evaluate = evaluate or _evaluator(strategy, params)
 
     def done(exit_row: int, price: float, reason: str) -> SimTrade:

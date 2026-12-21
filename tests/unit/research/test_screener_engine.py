@@ -347,7 +347,7 @@ def test_fundamentals_block_suppresses_entry(path: str) -> None:
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_r_uses_signal_ask_minus_stop(path: str) -> None:
+def test_r_uses_signal_close_minus_stop(path: str) -> None:
     rows = [
         (100, 100.5, 99.5, 100),
         (101, 101.5, 100.5, 101),
@@ -357,10 +357,10 @@ def test_r_uses_signal_ask_minus_stop(path: str) -> None:
     t = only(run(sk.base(rows), sk.strategy({0: (98.0, 104.0)}, path=path)))
     entry = 101 * (1 + 0.0002 + 0.0005)
     exit_ = 104 * (1 - 0.0002 - 0.0005)
-    risk = 100 * (1 + 0.0002) - 98.0  # the SyntheticBook ask at the signal minus the stop
+    risk = 100 - 98.0  # the proposal's entry (the signal close) minus the stop, as Freqtrade
     assert t.risk_per_unit == pytest.approx(risk, abs=1e-12)
     assert t.r == pytest.approx((exit_ * (1 - 0.001) - entry * (1 + 0.001)) / risk, abs=1e-12)
-    assert t.r == pytest.approx(1.3126248, abs=1e-6)
+    assert t.r == pytest.approx(1.3257511, abs=1e-6)
 
 
 @pytest.mark.parametrize("path", PATHS)

@@ -6,11 +6,16 @@ them in research mode (``rank(..., Evidence(), research=True)`` and ``top``:
 ``regime_confidence × liquidity_factor``, ties by pair) and the winner is simulated with
 ``simulate_trade``. Signals that lose, or arrive while a trade is open, are dropped.
 
-The slot is free again at the exit. A new entry may fill on the candle the previous trade
-exits at (the exit and the entry are both decided at the close before it and fill at its
-open); after a stop exit, which happens inside that candle, the next fill is a candle later.
-A winner that cannot fill (no next candle before ``end``) takes nothing and the pass moves
-on to the next candle.
+The slot is free again from the candle after the exit candle, whatever the exit reason, for
+every pair (parity alignment with Freqtrade 2026.11, Task 11): Freqtrade does not re-enter
+the exiting pair within the candle, and for another pair the risk engine refuses the entry
+(``MAX_POSITIONS``) because the portfolio snapshot taken at that candle's start still holds
+the position. A winner that cannot fill (no next candle before ``end``) takes nothing and the
+pass moves on to the next candle.
+
+The one-slot view does not run the risk engine (D-60): its refusals in the Freqtrade run
+(for example the consecutive-loss cooldown) are not modelled and show up as parity
+mismatches.
 """
 
 from __future__ import annotations
@@ -87,7 +92,6 @@ def one_slot(
                         int(ks[s][due[s]]),
                         strategy,
                         names[s],
-                        ref_half_spread,
                         min_quote_volume_24h,
                     )
                     for s in group
@@ -114,8 +118,8 @@ def one_slot(
             earliest = first + _HOUR_NS
             continue
         trades.append(trade)
-        free = to_ns(trade.exit_at) + (_HOUR_NS if trade.exit_reason == "stop" else 0)
-        earliest = max(first + _HOUR_NS, free - _HOUR_NS)
+        # the next fill is a candle after the exit candle: its signal candle is the exit candle
+        earliest = max(first + _HOUR_NS, to_ns(trade.exit_at))
 
 
 def _candidate(
@@ -124,7 +128,6 @@ def _candidate(
     k: int,
     strategy: StrategySpec,
     pair: str,
-    ref_half_spread: float,
     min_quote_volume_24h: float,
 ) -> Candidate:
     i = int(sig.index[k])
@@ -136,7 +139,7 @@ def _candidate(
         regime=RegimeLabel(str(cols["regime_label"][i])),
         regime_confidence=float(cols["regime_confidence"][i]),
         quote_vol_24h=float(cols["quote_vol_24h"][i]),
-        entry_price=close * (1.0 + ref_half_spread),
+        entry_price=close,  # as the pipeline ranks: the signal close
         stop=float(sig.stop[k]),
         min_quote_volume_24h=min_quote_volume_24h,
     )

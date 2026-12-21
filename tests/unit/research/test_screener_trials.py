@@ -150,7 +150,7 @@ def test_engine_code_hash_and_identity() -> None:
     joined = "\n".join(
         (BLOCKS_CODE_HASH, SCREENER_VERSION, STATE_FEATURE_SET_VERSION, FEATURE_SET_VERSION)
     )
-    assert SCREENER_VERSION == "10.0"
+    assert SCREENER_VERSION == "10.1"  # 10.1: the Task 11 parity alignments
     assert engine_code_hash() == hashlib.sha256(joined.encode()).hexdigest()
     params = _defaults()
     config, code, spec = variant_identity(DOC, params)

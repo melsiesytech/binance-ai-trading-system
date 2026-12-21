@@ -46,7 +46,10 @@ from trading_system.strategies.blocks import BLOCKS_CODE_HASH
 from trading_system.strategies.grammar.compile import registry_item
 from trading_system.strategies.grammar.model import GrammarSpec, canonical_json, family_key
 
-SCREENER_VERSION = "10.0"
+SCREENER_VERSION = "10.1"
+"""10.1: the parity alignments with Freqtrade (Task 11): R over signal close − stop, the
+reference pair without its own reference, one-slot entries a candle after any exit. A new
+version changes the engine code hash, so trials of 10.0 are never reused."""
 PERTURBATION_SIZE = 0.2
 GRID_CAP = 81
 """Variants ``screen run`` takes from the parameter grid (3^4)."""
