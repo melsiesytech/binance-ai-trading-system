@@ -24,14 +24,13 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from trading_system.features.pipeline import build_features
+from trading_system.features.pipeline import build_features, resample_4h
 from trading_system.features.state import build_state
 from trading_system.features.state.context import calendar_features
 from trading_system.features.state.cross import cross_section
 from trading_system.features.state.liquidity import capture_features
 from trading_system.features.state.registry import CONFIRMABLE_SCOPES, FEATURES
 from trading_system.features.state.volume import taker_features
-from trading_system.integrations.freqtrade.pipeline import resample_4h
 from trading_system.intelligence.regime.rules import RegimeConfig, classify
 from trading_system.research.data.store import ResearchStore
 from trading_system.research.universe.select import load_selection

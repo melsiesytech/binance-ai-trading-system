@@ -21,12 +21,9 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Decimal, localcontext
-from pathlib import Path
 from typing import Any, Protocol
 
 import pandas as pd
-import yaml
-from pydantic import BaseModel, ConfigDict, Field
 
 from trading_system.data import quality
 from trading_system.domain.decisions import Opportunity, RiskDecision, TradeProposal
@@ -49,11 +46,20 @@ from trading_system.domain.market import MarketObservation, TradingPair
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.domain.risk_inputs import MarketSnapshot
 from trading_system.domain.versions import ConfigVersion, ModelVersion
-from trading_system.features.pipeline import FEATURE_COLUMNS, FEATURE_SET_VERSION, build_features
+from trading_system.features.pipeline import (
+    FEATURE_COLUMNS,
+    FEATURE_SET_VERSION,
+    build_features,
+    resample_4h,
+)
 from trading_system.features.state import build_state
 from trading_system.intelligence.fundamentals import FundamentalsView
 from trading_system.intelligence.regime.rules import RULESET, RegimeConfig, classify, evidence_for
 from trading_system.intelligence.selection import Candidate, Evidence, rank, select, top
+from trading_system.intelligence.settings import (  # noqa: F401
+    ResearchSettings,
+    load_research_settings,
+)
 from trading_system.persistence.ledger import Ledger
 from trading_system.persistence.types import DECIMAL_PRECISION, DECIMAL_SCALE
 from trading_system.portfolio.correlation import pair_correlations
@@ -93,35 +99,7 @@ def _d(value: float) -> Decimal:
     return exact
 
 
-# --- settings ---------------------------------------------------------------------------
-
-
-class ResearchSettings(BaseModel):
-    """Backtest market assumptions (config/intelligence/research.yaml)."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    half_spread: float = Field(gt=0, le=0.01)
-    est_slippage: float = Field(ge=0, le=0.01)
-    evidence_file: Path | None = None
-
-
-def load_research_settings(path: Path) -> ResearchSettings:
-    try:
-        return ResearchSettings.model_validate(yaml.safe_load(Path(path).read_text()))
-    except Exception as exc:
-        raise ValueError(f"invalid research settings {path}: {exc}") from exc
-
-
 # --- analysis (vectorised, causal) -----------------------------------------------------
-
-
-def resample_4h(df_1h: pd.DataFrame) -> pd.DataFrame:
-    """4h candles from 1h candles, aligned to 00:00 UTC; only complete (4-candle) buckets.
-    ``build_features`` makes each 4h candle visible only after it closes."""
-    g = df_1h.set_index("date").resample("4h", label="left", closed="left", origin="epoch")
-    agg = g.agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
-    complete = g["close"].count() == 4
-    return agg[complete].reset_index()
 
 
 def analyse(

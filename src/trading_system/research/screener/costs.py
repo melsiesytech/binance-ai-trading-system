@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from trading_system.integrations.freqtrade.pipeline import ResearchSettings
+from trading_system.intelligence.settings import ResearchSettings
 
 DEFAULT_FEE = 0.001
 """Binance Spot taker fee per side (0.1%), as in docs/STRATEGY_BASELINES.md."""

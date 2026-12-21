@@ -37,9 +37,8 @@ from typing import Any, Literal, cast
 import numpy as np
 import pandas as pd
 
-from trading_system.features.pipeline import build_features
+from trading_system.features.pipeline import build_features, resample_4h
 from trading_system.features.state.liquidity import corwin_schultz
-from trading_system.integrations.freqtrade.pipeline import resample_4h
 from trading_system.research.config import UniverseConfig
 from trading_system.research.data.quality import gap_report
 from trading_system.strategies.base import MAX_STOP_DISTANCE

@@ -14,6 +14,7 @@ import pytest
 from features.statekit import synthetic_1h
 
 from research import screenkit as sk
+from trading_system.domain.enums import RegimeLabel
 from trading_system.integrations.freqtrade import pipeline as pl
 from trading_system.intelligence.fundamentals import FundamentalsView
 from trading_system.intelligence.regime.rules import load_regime_config
@@ -416,6 +417,18 @@ def _realistic(n: int = 4000, seed: int = 11) -> PairBase:
     return bases_from_frames(
         {"ETH/USDT": synthetic_1h(n, seed, taker=False)}, REGIME, [], reference=None
     )["ETH/USDT"]
+
+
+def test_realistic_trade_carries_regime_label() -> None:
+    b = _realistic()
+    item = REGISTRY[sorted(REGISTRY)[0]]
+    start = b.frame["date"].iloc[0].to_pydatetime()
+    end = (b.frame["date"].iloc[-1] + H).to_pydatetime()
+    trades = standalone({"ETH/USDT": b}, item.spec, item.params, sk.COSTS, start, end, 0.0002)
+    assert trades
+    assert all(
+        isinstance(t.regime, str) and t.regime in {r.value for r in RegimeLabel} for t in trades
+    )
 
 
 @pytest.mark.parametrize("key", sorted(REGISTRY))

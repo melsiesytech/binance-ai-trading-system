@@ -17,6 +17,16 @@ from trading_system.features import indicators as ind
 
 FEATURE_SET_VERSION = "1.0.0"
 
+
+def resample_4h(df_1h: pd.DataFrame) -> pd.DataFrame:
+    """4h candles from 1h candles, aligned to 00:00 UTC; only complete (4-candle) buckets.
+    ``build_features`` makes each 4h candle visible only after it closes."""
+    g = df_1h.set_index("date").resample("4h", label="left", closed="left", origin="epoch")
+    agg = g.agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+    complete = g["close"].count() == 4
+    return agg[complete].reset_index()
+
+
 ATR_PERCENTILE_WINDOW = 90 * 24  # 90 days of 1h candles
 RETURN_Z_WINDOW = 30 * 24  # 30 days of 1h returns
 

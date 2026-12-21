@@ -49,7 +49,7 @@ from trading_system.research.screener.data import PairBase
 from trading_system.research.universe.select import pair_name
 from trading_system.strategies.base import MAX_STOP_DISTANCE, StrategySpec, TradeView
 from trading_system.strategies.blocks import BLOCKS, ExitContext, run_trail
-from trading_system.strategies.grammar.compile import GrammarStrategy, _args
+from trading_system.strategies.grammar.compile import GrammarStrategy, resolve_args
 
 _HOUR = 3_600_000_000_000  # ns
 _FIRST_WINDOW = 64  # candles in the first exit window; doubled while the trade stays open
@@ -191,7 +191,7 @@ def _vector_evaluator(strategy: GrammarStrategy, params: Mapping[str, float]) ->
     trail: tuple[str, dict[str, float]] | None = None
     for ref in strategy.doc.exits:
         block = BLOCKS[ref.block]
-        args = _args(ref, params)
+        args = resolve_args(ref, params)
         if block.hit is not None:
             hits.append((block.hit, str(block.reason), args))
         if block.trail is not None and trail is None:
@@ -279,11 +279,23 @@ def simulate_trade(
     costs: CostModel,
     ref_half_spread: float,
     end: datetime,
-    *,
-    _evaluate: Evaluator | None = None,
 ) -> SimTrade | None:
     """The trade of signal ``k`` (a position in ``sig.index``), or None when it cannot fill
     (no next candle before ``end``)."""
+    return _simulate(base, sig, k, strategy, params, costs, ref_half_spread, end, None)
+
+
+def _simulate(
+    base: PairBase,
+    sig: EntrySignals,
+    k: int,
+    strategy: StrategySpec,
+    params: Mapping[str, float],
+    costs: CostModel,
+    ref_half_spread: float,
+    end: datetime,
+    evaluate: Evaluator | None,
+) -> SimTrade | None:
     _check_half_spread(ref_half_spread)
     cols = sig.columns
     dates = cols["date"]
@@ -302,7 +314,7 @@ def simulate_trade(
         target=target if math.isfinite(target) else None,
     )
     risk = float(close[i]) * (1.0 + ref_half_spread) - stop0
-    evaluate = _evaluate or _evaluator(strategy, params)
+    evaluate = evaluate or _evaluator(strategy, params)
 
     def done(exit_row: int, price: float, reason: str) -> SimTrade:
         r = (price * (1 - costs.fee_per_side) - trade.entry_price * (1 + costs.fee_per_side)) / risk
@@ -368,16 +380,8 @@ def standalone(
         for k in np.flatnonzero((at >= t0) & (at < t1)):
             if at[k] < free_from:
                 continue
-            trade = simulate_trade(
-                base,
-                sig,
-                int(k),
-                strategy,
-                params,
-                costs,
-                ref_half_spread,
-                end,
-                _evaluate=evaluate,
+            trade = _simulate(
+                base, sig, int(k), strategy, params, costs, ref_half_spread, end, evaluate
             )
             if trade is not None:
                 trades.append(trade)

@@ -69,6 +69,9 @@ def _args(ref: BlockRef, params: Params) -> dict[str, float]:
     return out
 
 
+resolve_args = _args  # public alias for the research screener
+
+
 class GrammarStrategy:
     """A ``StrategySpec`` built from a validated grammar document."""
 
