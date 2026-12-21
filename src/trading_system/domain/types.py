@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Annotated, Any
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
@@ -47,6 +47,22 @@ def _pair(value: str) -> str:
 def _timeframe(value: str) -> str:
     timeframe_delta(value)
     return value
+
+
+MONEY_DECIMALS = 18  # the ledger's scale (persistence.types.DECIMAL_SCALE)
+_MONEY_STEP = Decimal(1).scaleb(-MONEY_DECIMALS)
+
+
+def fit_scale(value: Decimal) -> Decimal:
+    """``value`` rounded half-even to 18 decimal places when it has more; unchanged
+    otherwise. For computed values (float reprs, products such as amount × price) whose
+    digits beyond 18 places are noise the ledger would refuse."""
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int) or exponent >= -MONEY_DECIMALS:
+        return value
+    with localcontext() as ctx:
+        ctx.prec = 80  # quantize must not hit the context limit
+        return value.quantize(_MONEY_STEP, rounding=ROUND_HALF_EVEN)
 
 
 UtcDatetime = Annotated[datetime, AfterValidator(_utc)]

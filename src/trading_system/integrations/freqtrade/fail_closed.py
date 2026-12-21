@@ -11,11 +11,20 @@ which also means no order is placed. See ADR-0001.
 from __future__ import annotations
 
 import functools
+from collections import Counter
 from collections.abc import Callable
 
 import structlog
 
 _log = structlog.get_logger(__name__)
+_triggered: Counter[str] = Counter()  # per process: function name -> errors caught
+
+
+def triggered() -> dict[str, int]:
+    """How often each wrapped function has failed closed in this process. Research
+    backtests compare it before and after a run: there, a caught error means the evidence
+    is incomplete, not that trading was kept safe."""
+    return dict(_triggered)
 
 
 def fail_closed[**P, T](default: T) -> Callable[[Callable[P, T]], Callable[P, T]]:
@@ -25,6 +34,7 @@ def fail_closed[**P, T](default: T) -> Callable[[Callable[P, T]], Callable[P, T]
             try:
                 return func(*args, **kwargs)
             except Exception as exc:
+                _triggered[func.__qualname__] += 1
                 _log.error(
                     "fail_closed_triggered",
                     function=func.__qualname__,

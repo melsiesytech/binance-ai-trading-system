@@ -760,3 +760,29 @@ def test_report_is_written_even_when_the_gate_evaluation_fails(
     assert "ERROR" in json_path.with_suffix(".md").read_text()
     # the trials it registered point at the report that is on disk
     assert {t.metrics["report"] for t in _trials(ledger)} == {json_path.name}
+
+
+def test_broken_research_backtest_is_refused() -> None:
+    """Owner's run, 2026-12-12: trading silently stopped after 3 of 30 months. An error
+    caught by fail_closed, or any ledger/Freqtrade disagreement, now refuses the run."""
+    from collections import Counter
+
+    from trading_system.integrations.freqtrade import validation as val
+
+    val._refuse_broken_run("20240101-20240201", {}, Counter({"MAX_OPEN_TRADES": 3}))
+    with pytest.raises(val.ResearchRunBroken, match="disagreed on 339 decisions"):
+        val._refuse_broken_run("r", {}, Counter({"STATE_CONSISTENT": 339}))
+    with pytest.raises(val.ResearchRunBroken, match=r"record_snapshot failed 2x"):
+        val._refuse_broken_run("r", {"record_snapshot": 2}, Counter())
+
+
+def test_money_scale_matches_the_ledger() -> None:
+    from decimal import Decimal
+
+    from trading_system.domain.types import MONEY_DECIMALS, fit_scale
+    from trading_system.persistence.types import DECIMAL_SCALE
+
+    assert MONEY_DECIMALS == DECIMAL_SCALE
+    assert fit_scale(Decimal("0.0070465200000000006")) == Decimal("0.007046520000000001")
+    assert fit_scale(Decimal("1.5")) == Decimal("1.5")
+    assert fit_scale(Decimal("1E+3")) == Decimal("1E+3")

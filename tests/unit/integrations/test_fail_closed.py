@@ -46,3 +46,15 @@ def test_logs_event_without_secret_values() -> None:
     assert "RuntimeError" in out
     assert "abc123" not in out
     structlog.reset_defaults()
+
+
+def test_counts_each_caught_error() -> None:
+    from trading_system.integrations.freqtrade import fail_closed as fc
+
+    name = _raises.__qualname__
+    before = fc.triggered().get(name, 0)
+    _raises(ValueError("x"))
+    _raises(ValueError("y"))
+    _ok(1.0)
+    assert fc.triggered()[name] == before + 2
+    assert _ok.__qualname__ not in fc.triggered()
