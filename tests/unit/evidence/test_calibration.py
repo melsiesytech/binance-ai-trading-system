@@ -445,3 +445,16 @@ def test_synthetic_daily_frame_has_no_gaps() -> None:
     idx = inputs.family_daily.index
     assert isinstance(idx, pd.DatetimeIndex)
     assert (idx[1:] - idx[:-1] == pd.Timedelta(days=1)).all()
+
+
+def test_calibration_inputs_carry_passing_parity() -> None:
+    from trading_system.evidence.parity import ParityResult
+
+    for build in (
+        lambda: synthetic_inputs(0.2, 400, np.random.default_rng(1), window_months=WM),
+        lambda: best_of_null_inputs(400, np.random.default_rng(7), variants=4, window_months=WM),
+        lambda: clustered_null_inputs(400, np.random.default_rng(3), window_months=WM),
+    ):
+        inputs = build()
+        n = len(inputs.in_sample)
+        assert inputs.parity == ParityResult(n, n, n, 1.0, 0.0, 0.0, 0.0, [], [])

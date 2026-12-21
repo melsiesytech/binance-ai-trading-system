@@ -1194,6 +1194,7 @@ class _ParityTarget:
         strategy: Any,
         params: dict[str, float],
         grammar: dict[str, Any] | None,
+        confirmable: bool | None = None,
     ) -> None:
         self.key = key
         self.version = version
@@ -1201,6 +1202,12 @@ class _ParityTarget:
         self.strategy = strategy
         self.params = params
         self.grammar = grammar
+        # Fail closed: a strategy that does not say it is confirmable is not. Registry
+        # modules are confirmable by construction and say so explicitly (they read no
+        # research-only features).
+        if confirmable is None:
+            confirmable = getattr(strategy, "confirmable", False) is True
+        self.confirmable = confirmable
 
 
 def _parity_target(args: argparse.Namespace, config_dir: Path) -> _ParityTarget:
@@ -1221,7 +1228,9 @@ def _parity_target(args: argparse.Namespace, config_dir: Path) -> _ParityTarget:
         spec = spec_hash(
             args.strategy, version, item.config_version.config_hash, item.definition.code_hash
         )
-        return _ParityTarget(args.strategy, version, spec, item.spec, dict(item.params), None)
+        return _ParityTarget(
+            args.strategy, version, spec, item.spec, dict(item.params), None, confirmable=True
+        )
     doc = load_spec(args.spec)
     params = {k: float(p.default) for k, p in doc.params.items()}
     grammar = json.loads(doc.model_dump_json())
@@ -1334,10 +1343,13 @@ def _research_parity(args: argparse.Namespace, store: Any, config_dir: Path) -> 
                 f"range ends {end:%Y-%m-%d}, after the in-sample end {limit:%Y-%m-%d}: "
                 "it would reach the holdout window"
             )
+        from trading_system.evidence.gate import load_gate
+
+        thresholds = load_gate(config_dir / "intelligence" / "gate.yaml").parity
         target = _parity_target(args, config_dir)
-        if not getattr(target.strategy, "confirmable", True):
-            return _parity_refused(args, ledger, target, (start, end), now)
-        return _parity_run(args, store, config_dir, ledger, target, (start, end), now)
+        if not target.confirmable:
+            return _parity_refused(args, ledger, target, (start, end), now, thresholds)
+        return _parity_run(args, store, config_dir, ledger, target, (start, end), now, thresholds)
     except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
         print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
         return 1
@@ -1345,13 +1357,12 @@ def _research_parity(args: argparse.Namespace, store: Any, config_dir: Path) -> 
         engine.dispose()
 
 
-def _parity_thresholds() -> dict[str, Any]:
-    from trading_system.evidence import parity as ev
-
+def _parity_thresholds(gate: Any) -> dict[str, Any]:
+    """The gate's ``parity`` section (config/intelligence/gate.yaml), as recorded."""
     return {
-        "min_trade_match": str(ev.MIN_TRADE_MATCH),
-        "max_expectancy_diff_r": str(ev.MAX_EXPECTANCY_DIFF_R),
-        "min_trades": ev.MIN_TRADES,
+        "min_trade_match": str(gate.min_trade_match),
+        "max_expectancy_diff_r": str(gate.max_expectancy_diff_r),
+        "min_trades": gate.min_trades,
     }
 
 
@@ -1361,13 +1372,14 @@ def _parity_refused(
     target: _ParityTarget,
     span: tuple[datetime, datetime],
     now: datetime,
+    gate: Any,
 ) -> int:
     from trading_system.research.screener.trials import SCREENER_VERSION
 
     reason = "spec reads research-only features: it cannot run in Freqtrade (not confirmable)"
     metrics = {
         "reason": reason,
-        "thresholds": _parity_thresholds(),
+        "thresholds": _parity_thresholds(gate),
         "screener_version": SCREENER_VERSION,
     }
     content = {
@@ -1390,6 +1402,7 @@ def _parity_run(
     target: _ParityTarget,
     span: tuple[datetime, datetime],
     now: datetime,
+    gate: Any,
 ) -> int:
     import contextlib
     import tempfile
@@ -1458,12 +1471,12 @@ def _parity_run(
     result = ev.compare(screener, freqtrade)
     passed = ev.passes(
         result,
-        min_trade_match=ev.MIN_TRADE_MATCH,
-        max_expectancy_diff_r=ev.MAX_EXPECTANCY_DIFF_R,
-        min_trades=ev.MIN_TRADES,
+        min_trade_match=gate.min_trade_match,
+        max_expectancy_diff_r=gate.max_expectancy_diff_r,
+        min_trades=gate.min_trades,
     )
     metrics = ev.result_metrics(result) | {
-        "thresholds": _parity_thresholds(),
+        "thresholds": _parity_thresholds(gate),
         "pairs": list(frames),
         "missing_candles": {p: _missing_candles(f) for p, f in frames.items()},
         "screener_version": SCREENER_VERSION,

@@ -9,8 +9,8 @@ none, and then the difference is unknown and the check fails (fail closed).
 
 Pass rule (spec, verbatim): at least 95% of trades match on entry candle and exit candle and
 the expectancy differs by less than 0.05 R, with enough Freqtrade trades to mean anything.
-The thresholds are parameters; until gate.yaml has its ``parity`` section (Task 12) the
-spec's values below are used.
+The thresholds are parameters: config/intelligence/gate.yaml ``parity`` holds the values the
+gate and ``research parity`` use; the constants below are the spec's, kept for reference.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ MIN_TRADE_MATCH = Decimal("0.95")
 MAX_EXPECTANCY_DIFF_R = Decimal("0.05")
 MIN_TRADES = 30
 """Spec 6.4 item 6 (verbatim: ≥ 95% of trades match, expectancy differs by < 0.05 R) and the
-minimum Freqtrade trade count; gate.yaml ``parity`` replaces them (Task 12)."""
+minimum Freqtrade trade count; the gate and the CLI read gate.yaml ``parity`` instead."""
 
 _Key = tuple[str, datetime, datetime]
 

@@ -38,7 +38,7 @@ import yaml
 
 from trading_system.domain.enums import RegimeLabel
 from trading_system.domain.research import ResearchTrial
-from trading_system.evidence.gate import evaluate_gate
+from trading_system.evidence.gate import PARITY_NOT_RUN, evaluate_gate
 from trading_system.evidence.holdout import (
     anchor_end,
     current_window,
@@ -367,6 +367,18 @@ def _fundamentals_coverage(
     return coverage(load_sources(paths), start, end)
 
 
+def _parity_hint(report: dict[str, Any], checks: Sequence[dict[str, Any]]) -> list[str]:
+    """When the parity check has not run for this spec, the command that records it."""
+    if not any(c["check"] == "parity" and c["measured"] == PARITY_NOT_RUN for c in checks):
+        return []
+    return [
+        "Parity (gate item 6) has not been run for this exact spec. Record it on in-sample "
+        "candles with `python -m trading_system research parity "
+        f"--strategy {report['strategy']} --from <YYYYMMDD> --to <YYYYMMDD>`.",
+        "",
+    ]
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     base, stressed = report["base"], report["stressed"]
     costs = report.get("costs") or {}
@@ -398,6 +410,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 for c in gate_v2["checks"]
             ],
             "",
+            *_parity_hint(report, gate_v2["checks"]),
         ]
     summary = report.get("in_sample_checks")
     if summary is not None:

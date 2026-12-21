@@ -64,3 +64,7 @@ calibration:
   power_edge_r: "0.2"
   power_trades: 400
   min_power_passes: 80
+parity:                            # spec 6.3 / 6.4 item 6; provisional like every value here
+  min_trade_match: "0.95"          # share of trades matching on entry and exit candle
+  max_expectancy_diff_r: "0.05"    # |screener - Freqtrade| expectancy must be below this
+  min_trades: 30                   # plan's call (D-62): fewer Freqtrade trades = not shown

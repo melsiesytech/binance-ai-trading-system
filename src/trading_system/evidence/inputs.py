@@ -28,7 +28,9 @@ import pandas as pd
 
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.research import ParityCheck
 from trading_system.evidence.gate import GateConfig, GateInputs, OneSlotResult
+from trading_system.evidence.parity import ParityResult
 from trading_system.evidence.stats import TradeR, daily_r
 from trading_system.evidence.trials import family_of, selecting_trials, spec_hash
 from trading_system.persistence.ledger import Ledger
@@ -200,6 +202,40 @@ def require_no_validated(ledger: Ledger) -> None:
         raise NotImplementedError(PHASE_11)
 
 
+_PARITY_COUNTS = ("screener_trades", "freqtrade_trades", "matched")
+_PARITY_REALS = ("expectancy_screener_r", "expectancy_freqtrade_r", "expectancy_diff_r")
+
+
+def _real(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError(f"not a finite number: {value!r}")
+    return float(value)
+
+
+def latest_parity(ledger: Ledger, spec_hash: str) -> ParityResult | None:
+    """The newest ``ParityCheck`` with exactly this spec hash, rebuilt from its metrics (the
+    unmatched trade lists live in the report file, so they come back empty). The stored
+    ``passed`` flag is not used: the gate recomputes the verdict from the measured values.
+    None when there is no check, or the newest one was refused before it measured anything
+    (no counts in its metrics): the gate then reports "not run" and fails."""
+    check = ledger.latest(ParityCheck, spec_hash=spec_hash)
+    if check is None:
+        return None
+    m = check.metrics
+    if any(name not in m for name in (*_PARITY_COUNTS, "match_share")):
+        return None
+    counts = [m[name] for name in _PARITY_COUNTS]
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in counts):
+        raise ValueError(f"parity check {check.id} has malformed counts: {counts}")
+    share = _real(m["match_share"])
+    if share is None:
+        raise ValueError(f"parity check {check.id} has no match share")
+    e_s, e_f, diff = (_real(m.get(name)) for name in _PARITY_REALS)
+    return ParityResult(counts[0], counts[1], counts[2], share, e_s, e_f, diff, [], [])
+
+
 def gate_inputs_from(
     report: Mapping[str, Any],
     ledger: Ledger,
@@ -267,4 +303,5 @@ def gate_inputs_from(
         baseline=None,
         missing_r_share=float(report["missing_r_share"]),
         extra_independent_trials=extra,
+        parity=latest_parity(ledger, candidate),
     )

@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 
 from trading_system.domain.enums import StrategyStatus
-from trading_system.domain.research import ResearchTrial
+from trading_system.domain.research import ParityCheck, ResearchTrial
 from trading_system.evidence.gate import load_gate
 from trading_system.evidence.inputs import (
     LEGACY_REPORT,
@@ -24,6 +24,7 @@ from trading_system.evidence.inputs import (
     daily_csv,
     gate_inputs_from,
     has_validated,
+    latest_parity,
     perturbations,
     read_daily,
     report_spec_hash,
@@ -331,3 +332,86 @@ def test_reordered_perturbations_are_accepted(ledger: Ledger) -> None:
 def test_a_strategy_without_parameters_is_refused(ledger: Ledger) -> None:
     with pytest.raises(ReportRefused, match="no parameters"):
         gate_inputs_from(_report(perturbations=[]), ledger, CFG, RISK_DD, params={})
+
+
+def _parity_check(ledger: Ledger, spec: str, *, at: datetime = T0, **metrics: Any) -> ParityCheck:
+    base: dict[str, Any] = {
+        "screener_trades": 40,
+        "freqtrade_trades": 41,
+        "matched": 39,
+        "match_share": 39 / 41,
+        "expectancy_screener_r": 0.30,
+        "expectancy_freqtrade_r": 0.28,
+        "expectancy_diff_r": 0.02,
+        "thresholds": {
+            "min_trade_match": "0.95",
+            "max_expectancy_diff_r": "0.05",
+            "min_trades": 30,
+        },
+        "pairs": ["BTC/USDT"],
+        "screener_version": "x",
+        "freqtrade_version": "2026.11",
+    }
+    return ledger.record(
+        ParityCheck(
+            recorded_at=at,
+            spec_hash=spec,
+            strategy_key="trend-pullback",
+            version="1.0.0",
+            data_from=T0 - timedelta(days=100),
+            data_to=T0 - timedelta(days=1),
+            passed=True,  # the stored flag is never trusted
+            metrics=base | metrics,
+            report_path="/nowhere/p.json",
+            report_sha256="e" * 64,
+        )
+    )
+
+
+def test_latest_parity_matches_exact_spec_hash(ledger: Ledger) -> None:
+    spec = report_spec_hash(_report())
+    assert latest_parity(ledger, spec) is None
+    _parity_check(ledger, spec_hash("other", "1.0.0", H, "d" * 64))  # another code hash
+    assert latest_parity(ledger, spec) is None
+    _parity_check(ledger, spec)
+    got = latest_parity(ledger, spec)
+    assert got is not None
+    assert (got.screener_trades, got.freqtrade_trades, got.matched) == (40, 41, 39)
+    assert got.match_share == 39 / 41 and got.expectancy_diff_r == 0.02
+    assert got.expectancy_screener_r == 0.30 and got.expectancy_freqtrade_r == 0.28
+    assert got.unmatched_screener == [] and got.unmatched_freqtrade == []
+
+
+def test_latest_parity_takes_the_newest_check(ledger: Ledger) -> None:
+    spec = report_spec_hash(_report())
+    _parity_check(ledger, spec, at=T0, matched=10)
+    _parity_check(ledger, spec, at=T0 + timedelta(hours=1), matched=20)
+    got = latest_parity(ledger, spec)
+    assert got is not None and got.matched == 20
+
+
+def test_latest_parity_of_a_refused_check_is_none(ledger: Ledger) -> None:
+    spec = report_spec_hash(_report())
+    ledger.record(
+        ParityCheck(
+            recorded_at=T0,
+            spec_hash=spec,
+            strategy_key="trend-pullback",
+            version="1.0.0",
+            data_from=T0 - timedelta(days=100),
+            data_to=T0 - timedelta(days=1),
+            passed=False,
+            metrics={"reason": "not confirmable"},
+            report_path="/nowhere/p.json",
+            report_sha256="e" * 64,
+        )
+    )
+    assert latest_parity(ledger, spec) is None
+
+
+def test_gate_inputs_carry_the_latest_parity(ledger: Ledger) -> None:
+    report = _report()
+    assert gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS).parity is None
+    _parity_check(ledger, report_spec_hash(report))
+    parity = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS).parity
+    assert parity is not None and parity.matched == 39

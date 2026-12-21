@@ -788,3 +788,43 @@ def test_money_scale_matches_the_ledger() -> None:
     assert fit_scale(Decimal("0.0070465200000000006")) == Decimal("0.007046520000000001")
     assert fit_scale(Decimal("1.5")) == Decimal("1.5")
     assert fit_scale(Decimal("1E+3")) == Decimal("1E+3")
+
+
+def _md_with_parity(measured: object, passed: bool) -> str:
+    m = v.compute_metrics(TRADES, 100.0, T0, END, btc=None, rejected=Counter())
+    return v.render_markdown(
+        {
+            "strategy": "trend-pullback",
+            "version": "1.0.0",
+            "base": m,
+            "stressed": m,
+            "gate": v.gate(m, m, []),
+            "windows": [],
+            "sensitivity": [],
+            "holdout": None,
+            "generated_at": "x",
+            "gate_v2": {
+                "verdict": "FAIL",
+                "checks": [
+                    {
+                        "check": "parity",
+                        "threshold": "≥ 0.95 trade match, |Δ expectancy| < 0.05 R, ≥ 30 trades",
+                        "measured": measured,
+                        "passed": passed,
+                    }
+                ],
+            },
+        }
+    )
+
+
+def test_markdown_shows_the_parity_command_when_not_run() -> None:
+    md = _md_with_parity("not run", False)
+    assert "| parity |" in md and "not run" in md
+    assert "python -m trading_system research parity --strategy trend-pullback" in md
+
+
+def test_markdown_shows_parity_row_without_command_when_measured() -> None:
+    md = _md_with_parity({"match_share": 1.0, "expectancy_diff_r": 0.0}, True)
+    assert "| parity |" in md
+    assert "research parity" not in md
