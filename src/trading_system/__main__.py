@@ -329,7 +329,7 @@ def _evidence(args: argparse.Namespace) -> int:
         print(json.dumps({"approved_sha256": signed}))
         return 0
     from trading_system.evidence.holdout import import_holdout_log
-    from trading_system.evidence.trials import import_legacy_reports, selecting_trials
+    from trading_system.evidence.trials import family_of, import_legacy_reports, selecting_trials
 
     opened = _ledger_from_settings()
     if opened is None:
@@ -337,7 +337,9 @@ def _evidence(args: argparse.Namespace) -> int:
     ledger, engine = opened
     try:
         if args.evidence_command == "trials":
-            rows = selecting_trials(ledger, args.family)
+            # a strategy key maps to its family, a family key maps to itself
+            family = None if args.family is None else family_of(args.family)
+            rows = selecting_trials(ledger, family)
             print(json.dumps([t.model_dump(mode="json") for t in rows]))
             return 0
         try:
@@ -1060,6 +1062,8 @@ def _research_screen_run(args: argparse.Namespace, store: Any, config_dir: Path)
     and register every variant as a selecting trial, filed under the runner-assigned family.
     The range is refused (exit 1) before any data is read when no holdout anchor is recorded
     or it would reach the holdout window. Public market data only; no order, no key."""
+    from sqlalchemy.exc import SQLAlchemyError
+
     from trading_system.intelligence.regime.rules import load_regime_config
     from trading_system.intelligence.settings import load_research_settings
     from trading_system.research.config import load_research_data_config
@@ -1110,7 +1114,7 @@ def _research_screen_run(args: argparse.Namespace, store: Any, config_dir: Path)
             now=now,
             jobs=args.jobs,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, SQLAlchemyError) as exc:
         print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
         return 1
     finally:
@@ -1407,7 +1411,9 @@ def main(argv: list[str] | None = None) -> int:
         "run", help="screen a spec's parameter grid; every variant is registered as a trial"
     )
     srun.add_argument("--spec", type=Path, required=True, help="grammar spec (JSON)")
-    srun.add_argument("--points", type=int, default=3, help="grid points per parameter (3)")
+    srun.add_argument(
+        "--points", type=_positive_int, default=3, help="grid points per parameter (3)"
+    )
     srun.add_argument(
         "--from", dest="start", type=_iso_date, default=None, help="default: universe history_from"
     )

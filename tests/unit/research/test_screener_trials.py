@@ -15,6 +15,7 @@ from features.statekit import synthetic_1h
 from research import screenkit as sk
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.research import ResearchTrial
+from trading_system.evidence.gate import load_gate
 from trading_system.evidence.holdout import SPAN, anchor_end, recorded_anchor
 from trading_system.evidence.inputs import perturbations, read_daily
 from trading_system.evidence.stats import daily_r
@@ -82,6 +83,7 @@ NOW = datetime(2026, 7, 1, tzinfo=UTC)
 START = datetime(2024, 1, 1, tzinfo=UTC)
 END = datetime(2024, 4, 1, tzinfo=UTC)
 DOC = library()["vol-breakout"]
+GATE = load_gate(ROOT / "config" / "intelligence" / "gate.yaml")
 
 
 @pytest.fixture(scope="module")
@@ -222,6 +224,38 @@ def test_trial_recorded_before_results_returned(
     with pytest.raises(RuntimeError, match="ledger down"):
         _screen(anchored, bases, tmp=tmp_path)
     assert _trials(anchored) == []
+    assert not list(tmp_path.rglob("*.csv"))
+
+
+def test_range_ending_at_in_sample_end_is_accepted(
+    anchored: Ledger, bases: dict[str, PairBase], tmp_path: Path
+) -> None:
+    limit = in_sample_end(anchored, NOW)
+    [got] = _screen(anchored, bases, tmp=tmp_path, start=limit - timedelta(days=30), end=limit)
+    assert got.trial.data_to == limit
+
+
+def test_pair_set_change_is_a_new_trial(
+    anchored: Ledger, bases: dict[str, PairBase], tmp_path: Path
+) -> None:
+    [a] = _screen(anchored, bases, tmp=tmp_path)
+    [b] = _screen(anchored, bases, tmp=tmp_path)
+    assert b.reused is True and b.trial.id == a.trial.id
+    other = {**bases, "BTC/USDT": next(iter(bases.values()))}
+    [c] = _screen(anchored, other, tmp=tmp_path)
+    assert c.reused is False and c.trial.id != a.trial.id
+    assert c.trial.metrics["pairs"] == ["BTC/USDT", "ETH/USDT"]
+    assert len(_trials(anchored)) == 2
+
+
+def test_duplicate_variants_in_one_call_share_one_fresh_trial(
+    anchored: Ledger, bases: dict[str, PairBase], tmp_path: Path
+) -> None:
+    d = _defaults()
+    got = _screen(anchored, bases, [d, dict(d)], tmp=tmp_path)
+    assert [g.reused for g in got] == [False, False]
+    assert got[0].trial.id == got[1].trial.id
+    assert len(_trials(anchored)) == 1
 
 
 def test_same_variant_same_range_reused(
@@ -274,18 +308,30 @@ def test_unknown_or_out_of_bounds_param_refused_before_any_trial(
 
 
 def test_missing_feature_error_surfaces_before_any_trial(
-    anchored: Ledger, bases: dict[str, PairBase], tmp_path: Path
+    anchored: Ledger,
+    bases: dict[str, PairBase],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from trading_system.research.screener import run as run_mod
     from trading_system.strategies.grammar.compile import MissingFeatureError
 
-    data = DOC.model_dump(mode="json")
-    data["market_state"]["conditions"] = [{"feature": "st_ret_168", "op": ">", "value": 0.0}]
-    needs_state = GrammarSpec.model_validate(data)  # the bases carry no st_ret_168 column
-    assert "st_ret_168" not in next(iter(bases.values())).frame.columns
-    good, bad = _defaults(), _defaults()
+    real = run_mod._evaluate
+    bad_value = 31.0
+
+    def evaluate(job: Any, params: Any) -> Any:
+        if params["donchian"] == bad_value:  # only the second variant cannot be evaluated
+            raise MissingFeatureError("st_ret_168")
+        return real(job, params)
+
+    monkeypatch.setattr(run_mod, "_evaluate", evaluate)
+    good, bad = _defaults(), {**_defaults(), "donchian": bad_value}
+    assert good["donchian"] != bad_value
     with pytest.raises(MissingFeatureError):
-        _screen(anchored, bases, [good, bad], tmp=tmp_path, doc=needs_state)
-    assert _trials(anchored) == [] and not list(tmp_path.rglob("*.csv"))
+        _screen(anchored, bases, [good, bad], tmp=tmp_path)
+    assert _trials(anchored) == [] and not list(tmp_path.rglob("*.csv"))  # the good one too
+    [ok] = _screen(anchored, bases, [good], tmp=tmp_path)  # and it runs once the error is gone
+    assert ok.reused is False
 
 
 def test_robustness_runs_non_selecting(
@@ -300,6 +346,7 @@ def test_robustness_runs_non_selecting(
         start=START,
         end=END,
         costs=sk.COSTS,
+        gate=GATE,
         settings=SETTINGS,
         regime_cfg=REGIME,
         reports_dir=tmp_path,
@@ -312,8 +359,16 @@ def test_robustness_runs_non_selecting(
     assert any(g.trial.metrics["params"]["donchian"] == pytest.approx(48.0) for g in got)
     stress = got[-1]
     assert stress.trial.metrics["params"] == params
-    assert stress.trial.metrics["costs"]["fee_per_side"] == pytest.approx(0.002)
-    assert stress.trial.metrics["costs"]["slippage_per_side"] == pytest.approx(0.0015)
+    # every run (perturbations and the cost-stress run) is at the gate's stressed costs
+    fee_x = float(GATE.in_sample.stress_fee_multiplier)
+    slip_x = float(GATE.in_sample.stress_slippage_multiplier)
+    for g in got:
+        assert g.trial.metrics["costs"]["fee_per_side"] == pytest.approx(
+            sk.COSTS.fee_per_side * fee_x
+        )
+        assert g.trial.metrics["costs"]["slippage_per_side"] == pytest.approx(
+            sk.COSTS.slippage_per_side * slip_x
+        )
     # every row carries the full parameter set, not just the perturbed name
     assert all(set(g.trial.metrics["params"]) == set(params) for g in got)
 
@@ -324,7 +379,7 @@ def test_robustness_stress_run_not_mistaken_for_a_reused_base_trial(
     [base] = _screen(anchored, bases, tmp=tmp_path)  # same params, normal costs, selecting
     got = robustness(
         anchored, bases, DOC, _defaults(), start=START, end=END, costs=sk.COSTS,
-        settings=SETTINGS, regime_cfg=REGIME, reports_dir=tmp_path, now=NOW,
+        gate=GATE, settings=SETTINGS, regime_cfg=REGIME, reports_dir=tmp_path, now=NOW,
     )  # fmt: skip
     stress = got[-1]
     assert stress.reused is False and stress.trial.id != base.trial.id

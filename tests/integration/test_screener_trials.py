@@ -243,3 +243,42 @@ def test_screen_run_cli_refuses_without_anchor(
     code = cli.main(["research", "screen", "run", "--spec", str(spec), "--root", str(tmp_path)])
     assert code == 1
     assert "no holdout anchor recorded yet" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_evidence_trials_family_option_accepts_a_strategy_key(
+    ledger_url: str, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fam = family_key(library()["vol-breakout"])
+    engine = make_engine(ledger_url)
+    try:
+        trial = _screener_trial(Ledger(engine), tmp_path, "t1", fam, 3)
+    finally:
+        engine.dispose()
+    monkeypatch.setenv("DATABASE_URL", ledger_url)
+    monkeypatch.chdir(tmp_path)
+    for name in ("vol-breakout", fam):  # the strategy key maps to its family; a family to itself
+        assert cli.main(["evidence", "trials", "--family", name]) == 0
+        assert [r["id"] for r in json.loads(capsys.readouterr().out)] == [str(trial.id)]
+
+
+def test_screen_run_cli_rejects_non_positive_points(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["research", "screen", "run", "--spec", str(tmp_path / "s.json"), "--points", "0"])
+
+
+def test_screen_run_cli_reports_ledger_errors(
+    ledger_url: str, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    def down(*_a: Any, **_k: Any) -> None:
+        raise OperationalError("select", {}, Exception("ledger down"))
+
+    monkeypatch.setenv("DATABASE_URL", ledger_url)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("trading_system.research.screener.trials.in_sample_end", down)
+    spec = tmp_path / "spec.json"
+    spec.write_text(library()["vol-breakout"].model_dump_json())
+    code = cli.main(["research", "screen", "run", "--spec", str(spec), "--root", str(tmp_path)])
+    assert code == 1
+    assert "OperationalError" in json.loads(capsys.readouterr().out)["error"]

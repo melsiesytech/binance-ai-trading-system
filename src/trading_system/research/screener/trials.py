@@ -11,7 +11,8 @@ before any trial is recorded: a misconfigured run is never stored as a zero-trad
 
 The trial writer is the single calling process: worker processes (``jobs > 1``) only compute.
 ``robustness`` is the screener's version of the validation robustness runs: the single and
-pairwise parameter perturbations and one cost-stress run, all non-selecting.
+pairwise parameter perturbations and one cost-stress run, all non-selecting and all at the
+stressed costs of the gate config (spec 6.4 item 5, as Phase 8 validate runs them).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from trading_system.domain.research import ResearchTrial
+from trading_system.evidence.gate import GateConfig
 from trading_system.evidence.holdout import current_window, recorded_anchor
 from trading_system.evidence.inputs import daily_csv, perturbations
 from trading_system.evidence.stats import daily_r
@@ -45,8 +47,6 @@ from trading_system.strategies.grammar.compile import registry_item
 from trading_system.strategies.grammar.model import GrammarSpec, canonical_json, family_key
 
 SCREENER_VERSION = "10.0"
-STRESS_FEE = 2.0
-STRESS_SLIPPAGE = 3.0
 PERTURBATION_SIZE = 0.2
 GRID_CAP = 81
 """Variants ``screen run`` takes from the parameter grid (3^4)."""
@@ -155,12 +155,15 @@ def screen(
     full = [_full_params(doc, v, now) for v in variants]
     ids = [variant_identity(doc, p) for p in full]
     cost_row = asdict(costs)
+    pair_set = sorted(bases)
     known = {
         (t.spec_hash, t.data_from, t.data_to): t
         for t in reversed(
             ledger.recorded_since(ResearchTrial, _EPOCH, engine="screener", strategy_key=doc.key)
         )
-        if t.metrics.get("costs") == cost_row and (t.selecting or not selecting)
+        if t.metrics.get("costs") == cost_row
+        and t.metrics.get("pairs") == pair_set
+        and (t.selecting or not selecting)
     }
     pending: dict[str, int] = {}  # spec hash -> index into ``todo``
     todo: list[int] = []
@@ -179,10 +182,10 @@ def screen(
     out: list[ScreenedVariant] = []
     for k, p in enumerate(full):
         spec = ids[k][2]
-        if spec in fresh and todo[pending[spec]] == k:
+        if spec in fresh:  # a duplicate inside this call: the first copy's fresh result
             out.append(fresh[spec])
             continue
-        trial = fresh[spec].trial if spec in fresh else known[(spec, start, end)]
+        trial = known[(spec, start, end)]
         out.append(
             ScreenedVariant(
                 trial=trial,
@@ -255,14 +258,21 @@ def robustness(
     start: datetime,
     end: datetime,
     costs: CostModel,
+    gate: GateConfig,
     settings: ResearchSettings,
     regime_cfg: RegimeConfig,
     reports_dir: Path,
     now: datetime,
     jobs: int = 1,
 ) -> list[ScreenedVariant]:
-    """The single and pairwise ±20% perturbations of ``params`` (at ``costs``), then the
-    cost-stress run of ``params`` at 2× fees and 3× slippage. None of them selects."""
+    """The single and pairwise ±20% perturbations of ``params`` and the cost-stress run of
+    ``params``, all at ``costs`` stressed by the gate's multipliers
+    (``gate.in_sample.stress_fee_multiplier`` / ``stress_slippage_multiplier``). None of them
+    selects."""
+    stressed = costs.stressed(
+        float(gate.in_sample.stress_fee_multiplier),
+        float(gate.in_sample.stress_slippage_multiplier),
+    )
     base = {k: float(p.default) for k, p in doc.params.items()} | {
         k: float(v) for k, v in params.items()
     }
@@ -277,8 +287,6 @@ def robustness(
         "jobs": jobs,
     }
     runs = [base | p for p in perturbations(base, PERTURBATION_SIZE)]
-    out = screen(ledger, bases, doc, runs, costs=costs, **kw)
-    out += screen(
-        ledger, bases, doc, [base], costs=costs.stressed(STRESS_FEE, STRESS_SLIPPAGE), **kw
-    )
+    out = screen(ledger, bases, doc, runs, costs=stressed, **kw)
+    out += screen(ledger, bases, doc, [base], costs=stressed, **kw)
     return out
