@@ -456,6 +456,39 @@ def test_cli_research_run_wires_the_configured_root(
     assert cli.main(["research", "run"]) == 1
 
 
+@pytest.mark.parametrize(
+    ("content", "ok", "summary"),
+    [
+        (None, True, "inbox not configured"),
+        ("version: [", False, "inbox config invalid"),
+        ("version: 1.0.0\nurl: null\n", False, "inbox config invalid"),
+    ],
+)
+def test_cli_research_run_survives_a_missing_or_invalid_inbox_config(
+    wired: FakeFetch,
+    ledger: Ledger,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    content: str | None,
+    ok: bool,
+    summary: str,
+) -> None:
+    _custom_root_config(tmp_path, monkeypatch)
+    path = tmp_path / "config" / "research" / "inbox.yaml"
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content)
+    got: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "_run_service", lambda scheduler: got.setdefault("s", scheduler))
+    assert cli.main(["research", "run"]) == 0
+    jobs = {j.name: j for j in got["s"]._jobs}  # noqa: SLF001
+    assert set(jobs) == {"archive_update", "universe", "inbox"}
+    result = jobs["inbox"].run(NOW)
+    assert result.ok is ok and result.summary.startswith(summary)
+    assert [a.level for a in result.alerts] == ([] if ok else ["warning"])
+
+
 def test_cli_research_root_defaults_to_ops_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any
 ) -> None:

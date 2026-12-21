@@ -1051,7 +1051,7 @@ def _research_inbox_check(args: argparse.Namespace, config_dir: Path) -> int:
 
     try:
         cfg = inbox.load_inbox_config(config_dir / "research" / "inbox.yaml")
-        problems = inbox.check_tree(args.dir, cfg.max_file_bytes)
+        problems = inbox.check_tree(args.dir, cfg.max_file_bytes, cfg.max_files)
         ok, bad = inbox.read_hypotheses(args.dir)
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
@@ -1076,7 +1076,6 @@ def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path)
     from trading_system.research import inbox
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.store import StoreBusy
-    from trading_system.research.screener.trials import ScreenRefused
 
     try:
         cfg = inbox.load_inbox_config(config_dir / "research" / "inbox.yaml")
@@ -1098,13 +1097,14 @@ def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path)
         screen_fn = inbox.build_screen_fn(
             ledger, store, config_dir, args.reports, first, jobs=args.jobs, clock=lambda: now
         )
+        preflight = inbox.build_preflight(ledger, store, first, clock=lambda: now)
         with store.lock():
-            report = inbox.process(ledger, inbox.pull(cfg), cfg, screen_fn, now)
+            report = inbox.process(ledger, inbox.pull(cfg), cfg, screen_fn, now, preflight)
+            # written also after a refusal: the folders judged before it are in the ledger
             written = inbox.write_results(report, ledger, args.reports / "research")
     except (
         inbox.InboxRejected,
         inbox.GitFailed,
-        ScreenRefused,
         StoreBusy,
         OSError,
         ValueError,
@@ -1123,11 +1123,12 @@ def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path)
                 "duplicates": report.duplicates,
                 "screened": report.screened,
                 "problems": report.problems,
+                "refused": report.refused,
                 "results": [str(p) for p in written],
             }
         )
     )
-    return 1 if report.problems else 0
+    return 1 if report.problems or report.refused is not None else 0
 
 
 def _research_screen(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
@@ -1611,18 +1612,34 @@ def _research_run(config_dir: Path) -> int:
     from trading_system.research import inbox
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.store import ResearchStore
-    from trading_system.research.service import build_research_scheduler, inbox_job
+    from trading_system.research.service import (
+        build_research_scheduler,
+        inbox_job,
+        unusable_inbox_job,
+    )
 
     cfg = load_research_data_config(config_dir / "research" / "data.yaml")
     ops_cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
-    inbox_cfg = inbox.load_inbox_config(config_dir / "research" / "inbox.yaml")
     opened = _ledger_from_settings()
     if opened is None:
         return 1
     ledger, _engine = opened
     store = ResearchStore(ops_cfg.marketdata.root)
     reports = Path("reports")
-    screen_fn = inbox.build_screen_fn(ledger, store, config_dir, reports, cfg.universe.history_from)
+    inbox_path = config_dir / "research" / "inbox.yaml"
+    run_inbox = unusable_inbox_job(inbox_path)  # a bad inbox.yaml stops only the inbox job
+    if run_inbox is None:
+        inbox_cfg = inbox.load_inbox_config(inbox_path)
+        start = cfg.universe.history_from
+        screen_fn = inbox.build_screen_fn(ledger, store, config_dir, reports, start)
+        preflight = inbox.build_preflight(ledger, store, start)
+
+        def scheduled_inbox(now: datetime) -> Any:
+            return inbox_job(
+                inbox_cfg, store, ledger, screen_fn, reports / "research", now, preflight=preflight
+            )
+
+        run_inbox = scheduled_inbox
     alerter = Alerter(TelegramSink.from_env(os.environ) or LogSink(), ops_cfg.alert_repeat)
     scheduler = build_research_scheduler(
         cfg,
@@ -1634,7 +1651,7 @@ def _research_run(config_dir: Path) -> int:
         _universe_stops(),
         Path("reports/universe"),
         alerter.send,
-        inbox=lambda now: inbox_job(inbox_cfg, store, ledger, screen_fn, reports / "research", now),
+        inbox=run_inbox,
     )
     _run_service(scheduler)
     return 0

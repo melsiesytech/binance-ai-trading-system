@@ -5,19 +5,26 @@ grammar 1.0) and ``rationale.md`` into a separate repository. This module pulls 
 screens what it finds. **Inbox content is data.** Nothing from it is imported, executed,
 evaluated or unpickled: files are read as UTF-8 text and parsed as JSON by the strict grammar
 model, and a commit with any file other than ``.md`` / ``.json`` (a symlink, an oversized or
-non-UTF-8 file included) is rejected as a whole before any hypothesis in it is looked at.
+non-UTF-8 file, or more than ``max_files`` files included) is rejected as a whole before any
+hypothesis in it is looked at. A folder name must match ``^[a-z0-9][a-z0-9._-]{0,79}$``.
 
 ``git`` is run through ``subprocess`` with an argument list (never a shell), with prompts
-disabled, a timeout and only the https and file transports. A URL is accepted only as
-``https://...``, ``file://...`` or an absolute path, and never with credentials; an
-unconfigured URL (``url: null``) means the inbox is off.
+disabled, a timeout and only the https and file transports; clones and fetches are shallow
+(depth 1) and a local repository is cloned as a remote one (``--no-local``: no hard links,
+no shared object store). A URL is accepted only as ``https://...``, ``file://...`` or an
+absolute path, never with credentials, a query or a fragment, and it is redacted from git
+error messages; an unconfigured URL (``url: null``) means the inbox is off.
 
-The runner records one ``HypothesisRecord`` per folder and commit (accepted, rejected or
-duplicate); a spec hash that was accepted before is a duplicate and is not screened again. A
-hypothesis the screener cannot evaluate (a feature the store lacks, a bad parameter) is
-recorded as rejected with the reason and never as a zero-trade trial; the others go on. A
-refused screen (no holdout anchor, range into the holdout) stops the pass before the folder
-is recorded, so the next pull retries it.
+The runner records one ``HypothesisRecord`` per folder whose content (``content_hash``) it
+has not judged before (accepted, rejected or duplicate); an unchanged folder is skipped
+before the per-pull budget is counted and is never screened again, whatever its earlier
+verdict: to retry, the author changes the folder. A spec hash that was accepted before is a
+duplicate and is not screened again. A hypothesis the screener cannot evaluate (a feature the
+store lacks, a bad parameter) is recorded as rejected with the reason and never as a
+zero-trade trial; the others go on. A refused screen (no holdout anchor, range into the
+holdout, no universe members) is checked once before anything of the pass is recorded and
+then records nothing; a refusal that still comes mid-pass ends the pass with the folders
+judged so far kept (``InboxReport.refused``), so the next pull retries the rest.
 """
 
 from __future__ import annotations
@@ -65,10 +72,14 @@ REASON_MAX = 800
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
+FOLDER_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+REDACTED = "<inbox url>"
 
 Git = Callable[[Sequence[str], Path | None], str]
 ScreenFn = Callable[[GrammarSpec, list[dict[str, float]]], list[str]]
 """Screens the variants of a spec and returns the ids of their trials."""
+Preflight = Callable[[], None]
+"""Raises ``ScreenRefused`` when nothing could be screened now (checked once per pass)."""
 
 
 class InboxConfig(BaseModel):
@@ -80,6 +91,8 @@ class InboxConfig(BaseModel):
     branch: str
     checkout: Path
     max_file_bytes: int = Field(gt=0)
+    max_files: int = Field(default=500, gt=0)
+    """More files than this (outside ``.git``) reject the whole commit."""
     max_hypotheses_per_pull: int = Field(gt=0)
     grid_points: int
     max_variants: int = Field(gt=0)
@@ -100,7 +113,12 @@ class InboxConfig(BaseModel):
 
 
 def load_inbox_config(path: Path) -> InboxConfig:
-    return InboxConfig.model_validate(yaml.safe_load(path.read_text()))
+    """Raises ``OSError`` (missing file) or ``ValueError`` (not YAML, not a valid config)."""
+    try:
+        raw = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path.name} is not valid YAML: {type(exc).__name__}") from exc
+    return InboxConfig.model_validate(raw)
 
 
 class InboxRejected(ValueError):
@@ -154,6 +172,8 @@ def _validated_url(url: str | None) -> str:
     parts = urlsplit(url)
     if parts.scheme not in {"https", "file"}:
         raise InboxRejected("inbox url must be https://..., file://... or an absolute path")
+    if "?" in url or "#" in url:
+        raise InboxRejected("inbox url must not carry a query or a fragment")
     if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         raise InboxRejected("inbox url must not carry credentials")
     if parts.scheme == "https" and not parts.hostname:
@@ -163,10 +183,33 @@ def _validated_url(url: str | None) -> str:
     return url
 
 
+def _redacting(git: Git, url: str) -> Git:
+    """``git`` whose failures never name the inbox URL (or its host)."""
+    secrets = {url, url.rstrip("/"), url.removesuffix(".git")}
+    parts = urlsplit(url)
+    if parts.scheme == "https" and parts.hostname:
+        secrets.add(parts.hostname)
+    elif parts.scheme == "file":
+        secrets.add(parts.path)
+    secrets -= {"", "/"}
+
+    def run(args: Sequence[str], cwd: Path | None) -> str:
+        try:
+            return git(args, cwd)
+        except GitFailed as exc:
+            text = str(exc)
+            for secret in sorted(secrets, key=len, reverse=True):
+                text = text.replace(secret, REDACTED)
+            raise GitFailed("".join(c if c.isprintable() else " " for c in text)) from None
+
+    return run
+
+
 def pull(cfg: InboxConfig, git: Git = run_git) -> Pulled:
-    """Clone the inbox when the checkout is missing, else fetch and hard-reset it to the
-    remote branch (the checkout is never edited by hand; untracked files are removed)."""
+    """Clone the inbox (shallow) when the checkout is missing, else fetch the branch tip and
+    hard-reset to it (the checkout is never edited by hand; untracked files are removed)."""
     url = _validated_url(cfg.url)
+    git = _redacting(git, url)
     root, branch = Path(cfg.checkout), cfg.branch
     if (root / ".git").exists():
         git(["remote", "set-url", "origin", url], root)
@@ -175,6 +218,8 @@ def pull(cfg: InboxConfig, git: Git = run_git) -> Pulled:
                 "fetch",
                 "--prune",
                 "--no-tags",
+                "--depth",
+                "1",
                 "origin",
                 f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
             ],
@@ -184,10 +229,14 @@ def pull(cfg: InboxConfig, git: Git = run_git) -> Pulled:
         git(["clean", "-ffdxq"], root)
     else:
         root.parent.mkdir(parents=True, exist_ok=True)
+        local = ["--no-local"] if not url.startswith("https://") else []
         git(
             [
                 "clone",
                 "--quiet",
+                *local,
+                "--depth",
+                "1",
                 "--branch",
                 branch,
                 "--single-branch",
@@ -204,18 +253,23 @@ def pull(cfg: InboxConfig, git: Git = run_git) -> Pulled:
     return Pulled(commit=commit, root=root)
 
 
-def check_tree(root: Path, max_file_bytes: int) -> list[str]:
+def check_tree(root: Path, max_file_bytes: int, max_files: int = 500) -> list[str]:
     """Problems in the tree (outside ``.git``): anything but a regular ``.md`` or ``.json``
     file (suffix compared case-sensitively), a symlink, a file over ``max_file_bytes`` or one
-    that is not UTF-8. Empty: the tree is acceptable."""
+    that is not UTF-8. More than ``max_files`` files stop the walk with that one problem.
+    Empty: the tree is acceptable."""
     if not root.is_dir():
         raise NotADirectoryError(f"{root} is not a folder")
     problems: list[str] = []
+    files = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         if here == root and ".git" in dirnames:
             dirnames.remove(".git")
         dirnames.sort()
+        files += len(filenames)
+        if files > max_files:
+            return [f"more than {max_files} files: the inbox holds at most {max_files}"]
         for name in sorted([*dirnames, *filenames]):
             path = here / name
             rel = path.relative_to(root).as_posix()
@@ -270,6 +324,9 @@ def read_hypotheses(root: Path) -> tuple[list[Hypothesis], list[tuple[str, str]]
         return ok, bad
     for entry in sorted(base.iterdir(), key=lambda p: p.name):
         rel = f"hypotheses/{entry.name}"
+        if not FOLDER_NAME.match(entry.name):
+            bad.append((rel, f"folder name must match {FOLDER_NAME.pattern}"))
+            continue
         if entry.is_symlink() or not entry.is_dir():
             bad.append(
                 (rel, "not a hypothesis folder (hypotheses/<name>/spec.json + rationale.md)")
@@ -297,6 +354,36 @@ def read_hypotheses(root: Path) -> tuple[list[Hypothesis], list[tuple[str, str]]
     return ok, bad
 
 
+def content_hash(path: Path) -> str:
+    """sha256 over the relative names and bytes of the files below ``path`` (or of ``path``
+    itself when it is a file); symlinks are hashed by their target text, never followed."""
+    digest = hashlib.sha256()
+
+    def add(rel: str, item: Path) -> None:
+        if item.is_symlink():
+            data = b"symlink:" + os.readlink(item).encode("utf-8", "surrogateescape")
+        else:
+            try:
+                data = item.read_bytes()
+            except OSError as exc:
+                data = f"unreadable:{type(exc).__name__}".encode()
+        name = rel.encode("utf-8", "surrogateescape")
+        digest.update(b"%d:" % len(name) + name + b"%d:" % len(data) + data)
+
+    if path.is_symlink() or not path.is_dir():
+        add(path.name, path)
+        return digest.hexdigest()
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        here = Path(dirpath)
+        dirnames.sort()
+        for name in sorted(filenames):
+            add((here / name).relative_to(path).as_posix(), here / name)
+        for name in dirnames:
+            if (here / name).is_symlink():
+                add((here / name).relative_to(path).as_posix(), here / name)
+    return digest.hexdigest()
+
+
 @dataclass
 class InboxReport:
     commit: str
@@ -311,6 +398,9 @@ class InboxReport:
     records: list[HypothesisRecord] = field(default_factory=list)
     trials: dict[str, list[str]] = field(default_factory=dict)
     """Trial ids by hypothesis path."""
+    refused: str | None = None
+    """Set when a screen was refused: the pass stopped there (records made so far are kept;
+    the next pull retries the rest)."""
 
 
 def _spec_fields(doc: GrammarSpec) -> dict[str, Any]:
@@ -326,37 +416,41 @@ def _spec_fields(doc: GrammarSpec) -> dict[str, Any]:
     }
 
 
+def _needs_screen(
+    item: Hypothesis | str, shipped: set[str], accepted: dict[str, HypothesisRecord]
+) -> bool:
+    if isinstance(item, str) or item.spec.key in shipped:
+        return False
+    return str(_spec_fields(item.spec)["spec_hash"]) not in accepted
+
+
 def process(
     ledger: Ledger,
     pulled: Pulled,
     cfg: InboxConfig,
     screen_fn: ScreenFn,
     now: datetime,
+    preflight: Preflight | None = None,
 ) -> InboxReport:
-    """Judge the folders of ``pulled`` not yet recorded for its commit, at most
-    ``max_hypotheses_per_pull`` of them (the rest wait for the next pull of the same commit).
-    A commit with any file problem is rejected whole, recorded once as path ``*``. A folder
-    unchanged since an earlier commit (same path, same verdict) is not recorded again."""
+    """Judge the folders of ``pulled`` whose content was not judged before, at most
+    ``max_hypotheses_per_pull`` of them (the rest wait for the next pull). An unchanged
+    folder is skipped before the budget is counted, so it never holds back a new one. A
+    commit with any file problem is rejected whole, recorded once as path ``*``.
+
+    ``preflight`` runs once, before anything of the pass is recorded, when a folder of it
+    would be screened; its ``ScreenRefused`` ends the pass with nothing recorded. A refusal
+    from ``screen_fn`` itself ends the pass where it is; either way ``report.refused`` says
+    why and the folders not judged are retried by the next pull."""
     report = InboxReport(commit=pulled.commit, at=now)
     prior = ledger.recorded_since(HypothesisRecord, _EPOCH)  # newest first
     done = {r.path for r in prior if r.commit == pulled.commit}
-    latest: dict[str, HypothesisRecord] = {}
+    judged = {(r.path, r.content_hash) for r in prior if r.content_hash is not None}
     first_accepted: dict[str, HypothesisRecord] = {}
-    for rec in prior:
-        latest.setdefault(rec.path, rec)
     for rec in reversed(prior):
         if rec.status == "accepted" and rec.spec_hash is not None:
             first_accepted.setdefault(rec.spec_hash, rec)
 
     def record(path: str, status: str, reasons: list[str], extra: dict[str, Any]) -> None:
-        before = latest.get(path)
-        if (
-            before is not None
-            and (before.status, before.spec_hash, before.reasons)
-            == (status, extra.get("spec_hash"), reasons)
-            and path != "*"
-        ):
-            return  # unchanged since an earlier commit: nothing new to record
         stored = ledger.record(
             HypothesisRecord.model_validate(
                 {
@@ -369,7 +463,6 @@ def process(
                 }
             )
         )
-        latest[path] = stored
         if status == "accepted" and stored.spec_hash is not None:
             first_accepted.setdefault(stored.spec_hash, stored)
         report.records.append(stored)
@@ -380,7 +473,7 @@ def process(
         else:
             report.duplicates += 1
 
-    report.problems = check_tree(pulled.root, cfg.max_file_bytes)
+    report.problems = check_tree(pulled.root, cfg.max_file_bytes, cfg.max_files)
     if report.problems:
         if "*" not in done:
             shown = report.problems[:PROBLEMS_RECORDED]
@@ -391,38 +484,47 @@ def process(
 
     ok, bad = read_hypotheses(pulled.root)
     items: list[tuple[str, Hypothesis | str]] = [*((h.path, h) for h in ok), *bad]
-    shipped = set(library())
-    budget = cfg.max_hypotheses_per_pull
+    pending: list[tuple[str, Hypothesis | str, str]] = []
     for path, item in sorted(items, key=lambda x: x[0]):
         if path in done:
             continue
-        if budget == 0:
-            break
-        budget -= 1
+        digest = content_hash(pulled.root / path)
+        if (path, digest) in judged:
+            continue  # unchanged since it was judged: never again, whatever the verdict
+        if len(pending) == cfg.max_hypotheses_per_pull:
+            break  # the budget counts only folders that get a record
+        pending.append((path, item, digest))
+
+    shipped = set(library())
+    if preflight is not None and any(
+        _needs_screen(i, shipped, first_accepted) for _, i, _ in pending
+    ):
+        try:
+            preflight()
+        except ScreenRefused as exc:
+            report.refused = str(exc)
+            return report
+
+    for path, item, digest in pending:
         if isinstance(item, str):
-            record(path, "rejected", [item], {})
+            record(path, "rejected", [item], {"content_hash": digest})
             continue
-        extra = _spec_fields(item.spec)
+        extra = {**_spec_fields(item.spec), "content_hash": digest}
         if item.spec.key in shipped:
             reason = f"key {item.spec.key!r} belongs to a shipped strategy; use another key"
             record(path, "rejected", [reason], extra)
             continue
         original = first_accepted.get(str(extra["spec_hash"]))
         if original is not None:
-            before = latest.get(path)
-            if (
-                before is None
-                or before.status not in {"accepted", "duplicate"}
-                or (before.spec_hash != original.spec_hash)
-            ):
-                note = f"same spec as {original.path} (commit {original.commit[:12]})"
-                record(path, "duplicate", [note], extra)
+            note = f"same spec as {original.path} (commit {original.commit[:12]})"
+            record(path, "duplicate", [note], extra)
             continue
         try:
             variants = param_grid(item.spec, cfg.grid_points, cfg.max_variants)
             ids = screen_fn(item.spec, variants)
-        except ScreenRefused:
-            raise
+        except ScreenRefused as exc:
+            report.refused = str(exc)
+            break
         except ValueError as exc:  # MissingFeatureError, a parameter out of bounds, ...
             record(path, "rejected", [f"not screenable: {exc}"[:REASON_MAX]], extra)
             continue
@@ -462,22 +564,42 @@ def _entry(report: InboxReport, ledger: Ledger, rec: HypothesisRecord) -> dict[s
     }
 
 
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>#|!~])")
+
+
+def _flat(value: object) -> str:
+    """One line: control characters (newlines included) become spaces."""
+    return "".join(c if c.isprintable() else " " for c in str(value))
+
+
+def _md(value: object) -> str:
+    """Inbox-derived text as inert markdown: one line, markdown punctuation escaped."""
+    return _MD_SPECIAL.sub(r"\\\1", _flat(value))
+
+
+def _code(value: object) -> str:
+    """Inbox-derived text inside a code span: one line, no backtick to close the span."""
+    return _flat(value).replace("`", "'")
+
+
 def _markdown(body: dict[str, Any]) -> str:
     lines = [
         f"# Research inbox {body['date']}",
         "",
-        f"Commit `{body['commit']}`: {body['counts']['accepted']} accepted, "
+        f"Commit `{_code(body['commit'])}`: {body['counts']['accepted']} accepted, "
         f"{body['counts']['rejected']} rejected, {body['counts']['duplicates']} duplicate.",
         "",
     ]
     if body["problems"]:
-        lines += ["## Commit rejected", *(f"- {p}" for p in body["problems"]), ""]
+        lines += ["## Commit rejected", *(f"- {_md(p)}" for p in body["problems"]), ""]
     for h in body["hypotheses"]:
-        lines += [f"## {h['path']}: {h['status']}", ""]
-        lines += [f"- reason: {r}" for r in h["reasons"]]
+        lines += [f"## {_md(h['path'])}: {h['status']}", ""]
+        lines += [f"- reason: {_md(r)}" for r in h["reasons"]]
         if h["family"]:
-            lines.append(f"- family: `{h['family']}`; evidence label: {h['evidence_label']}")
-        lines += [f"- source: {s.get('title')}" for s in h["sources"]]
+            lines.append(
+                f"- family: `{_code(h['family'])}`; evidence label: {_md(h['evidence_label'])}"
+            )
+        lines += [f"- source: {_md(s.get('title'))}" for s in h["sources"]]
         rated = [
             v
             for v in h["variants"]
@@ -489,7 +611,8 @@ def _markdown(body: dict[str, Any]) -> str:
             best = max(rated, key=lambda v: float(v["standalone"]["expectancy_r"]))
             lines.append(
                 f"- best standalone expectancy: {float(best['standalone']['expectancy_r']):.3f} R "
-                f"over {best['standalone']['trades']} trades (trial `{best['trial_id']}`)"
+                f"over {_md(best['standalone']['trades'])} trades "
+                f"(trial `{_code(best['trial_id'])}`)"
             )
         lines.append("")
     return "\n".join(lines)
@@ -524,6 +647,36 @@ def write_results(report: InboxReport, ledger: Ledger, out: Path) -> list[Path]:
     return [md, js]
 
 
+def _screen_range(
+    ledger: Ledger, store: ResearchStore, start: date, now: datetime
+) -> tuple[datetime, datetime, list[str]]:
+    """``(first, end, symbols)`` of a screen at ``now``, or ``ScreenRefused``: no holdout
+    anchor, ``start`` not before the in-sample end, no universe members."""
+    end = in_sample_end(ledger, now)  # before any data is read
+    first = datetime(start.year, start.month, start.day, tzinfo=UTC)
+    if first >= end:
+        raise ScreenRefused(f"start {first:%Y-%m-%d} is not before the in-sample end")
+    symbols = uni.universe_members(store)
+    if not symbols:
+        raise ScreenRefused("no universe members yet: run research universe first")
+    return first, end, symbols
+
+
+def build_preflight(
+    ledger: Ledger,
+    store: ResearchStore,
+    start: date,
+    *,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> Preflight:
+    """The screener's refusals checked once, before ``process`` records anything."""
+
+    def check() -> None:
+        _screen_range(ledger, store, start, clock())
+
+    return check
+
+
 def build_screen_fn(
     ledger: Ledger,
     store: ResearchStore,
@@ -541,13 +694,7 @@ def build_screen_fn(
 
     def screen_spec(doc: GrammarSpec, variants: list[dict[str, float]]) -> list[str]:
         now = clock()
-        end = in_sample_end(ledger, now)  # before any data is read
-        first = datetime(start.year, start.month, start.day, tzinfo=UTC)
-        if first >= end:
-            raise ScreenRefused(f"start {first:%Y-%m-%d} is not before the in-sample end")
-        symbols = uni.universe_members(store)
-        if not symbols:
-            raise ScreenRefused("no universe members yet: run research universe first")
+        first, end, symbols = _screen_range(ledger, store, start, now)
         settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
         regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
         state = sorted(c for c in compile_spec(doc).features if c.startswith("st_"))

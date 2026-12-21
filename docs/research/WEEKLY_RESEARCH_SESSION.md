@@ -7,12 +7,15 @@ question**.
 ## What the session does
 
 1. (owner decision) Read the results the research runner wrote to `reports/research/`
-   (`inbox-<date>.md` and `.json`: each hypothesis with its status, family, sources, evidence
-   label and the standalone summary of its screened variants) and the hypothesis log export
-   (the `hypotheses` ledger table: accepted, rejected and duplicate verdicts with reasons).
-   Learn from rejections and from what was already tried; do not resubmit a duplicate.
+   (`inbox-<date>.md` and `inbox-<date>.json`, numbered `inbox-<date>-2.*` and so on when
+   there are several on one day): each hypothesis with its status (accepted, rejected or
+   duplicate), its reasons, family, sources, evidence label and the standalone summary of its
+   screened variants. These files are the session's only view of the hypothesis log. Learn
+   from rejections and from what was already tried; do not resubmit a duplicate.
 2. (owner decision) Write each new hypothesis **only** as two files in the inbox repository,
-   under `hypotheses/<date>-<short-name>/`:
+   under `hypotheses/<date>-<short-name>/` (the folder name must match
+   `^[a-z0-9][a-z0-9._-]{0,79}$`: lower case, digits, `.`, `_`, `-`; other folders are
+   rejected):
    - `spec.json`: grammar 1.0, validated against `src/trading_system/strategies/grammar/schema.json`
      (attach that file when working). Mandatory: `mechanism`, `market_state`, `sources` (at
      least one, each with a title, an accessed date and a URL or citation) and
@@ -22,14 +25,17 @@ question**.
      what would falsify it, with an evidence label on every statement.
 3. (owner decision) Check the folder before committing:
    `uv run python -m trading_system research inbox check <inbox checkout>`; fix every problem.
-4. (owner decision) Commit to the inbox repository only. At most 20 hypotheses per pull are
-   screened (`max_hypotheses_per_pull`); the rest wait for the next pull.
+4. (owner decision) Commit to the inbox repository only. At most 20 new or changed folders
+   are judged per pull (`max_hypotheses_per_pull`); the rest wait for the next pull.
+   Folders judged before and left unchanged do not count and are not judged again, whatever
+   their verdict: to retry a rejected hypothesis, change its folder.
 
 ## What the session never does
 
 - (owner decision) Write code, notebooks, scripts, shell, config, risk limits or strategy
   statuses. The inbox holds only `.md` and `.json` files; any other file, a symlink, an
-  oversized file or a non-UTF-8 file rejects the whole commit.
+  oversized file, a non-UTF-8 file or more than 500 files (`max_files`) rejects the whole
+  commit.
 - (owner decision) Touch the trading repository, the research data, the ledger, `gate.yaml`
   or the holdout window; promote a strategy; call an exchange; use an API key.
 - (owner decision) Claim a hypothesis is profitable. A screened result is a trial in the
@@ -47,5 +53,10 @@ question**.
   set of filter blocks). Screening never reaches the holdout window.
 - (verified fact) A spec that needs a feature the store lacks, or a parameter outside its
   block bounds, is recorded as rejected with the reason.
+- (verified fact) The runner clones the inbox shallow (depth 1) and never as a local clone;
+  a URL with credentials, a query or a fragment is refused, and git errors never show it.
+- (verified fact) When screening is refused (no holdout anchor yet, no universe members), the
+  pass records nothing and the next pull retries; alerts carry counts and folder names only,
+  the reasons are in the results files.
 - (open question) The owner step that remains: set `url` in `config/research/inbox.yaml` to the
   inbox repository (an https URL or an absolute local path, without credentials).

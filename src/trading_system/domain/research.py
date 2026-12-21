@@ -63,7 +63,9 @@ class HypothesisRecord(Record):
     """One inbox folder (``path``; ``"*"`` for a whole commit rejected by the file checks) as
     judged by the runner at ``commit``. ``spec_hash`` is the sha256 of the canonical spec JSON;
     the descriptive fields are filled whenever the spec parsed, even when it was then rejected
-    (for example because it needs a feature the store lacks)."""
+    (for example because it needs a feature the store lacks). ``content_hash`` is the sha256
+    of the folder's files (names and bytes): a folder whose content was judged before is not
+    judged again."""
 
     commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
     path: str
@@ -76,3 +78,4 @@ class HypothesisRecord(Record):
     mechanism: str | None = None
     market_state: dict[str, Any] | None = None
     sources: list[dict[str, Any]] = Field(default_factory=list)
+    content_hash: Sha256Hex | None = None

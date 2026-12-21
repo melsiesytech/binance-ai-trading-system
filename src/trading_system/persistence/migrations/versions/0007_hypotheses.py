@@ -35,6 +35,7 @@ def upgrade() -> None:
         sa.Column("mechanism", sa.Text(), nullable=True),
         sa.Column("market_state", sa.JSON(), nullable=True),
         sa.Column("sources", sa.JSON(), nullable=False),
+        sa.Column("content_hash", sa.Text(), nullable=True),
         sa.PrimaryKeyConstraint("id"),
         sa.CheckConstraint(
             "status IN ('accepted', 'rejected', 'duplicate')", name="ck_hypotheses_status"

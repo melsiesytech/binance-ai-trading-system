@@ -8,7 +8,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,7 @@ from trading_system.research.inbox import (
     write_results,
 )
 from trading_system.research.screener.run import param_grid
+from trading_system.research.screener.trials import ScreenRefused
 from trading_system.strategies.grammar.compile import MissingFeatureError
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -43,10 +44,12 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @pytest.fixture
-def ledger(tmp_path: Path) -> Ledger:
+def ledger(tmp_path: Path) -> Iterator[Ledger]:
     url = f"sqlite:///{tmp_path / 'l.db'}"
     run_migrations(url)
-    return Ledger(make_engine(url))
+    engine = make_engine(url)
+    yield Ledger(engine)
+    engine.dispose()
 
 
 def records(ledger: Ledger) -> list[HypothesisRecord]:
@@ -58,7 +61,7 @@ def records(ledger: Ledger) -> list[HypothesisRecord]:
 
 def test_shipped_config_loads_unconfigured() -> None:
     cfg = load_inbox_config(ROOT / "config" / "research" / "inbox.yaml")
-    assert cfg.url is None and cfg.branch == "main"
+    assert cfg.url is None and cfg.branch == "main" and cfg.max_files == 500
     assert (cfg.max_file_bytes, cfg.max_hypotheses_per_pull) == (262144, 20)
     assert (cfg.grid_points, cfg.max_variants) == (3, 81)
 
@@ -127,6 +130,10 @@ def test_pull_accepts_file_url(tmp_path: Path) -> None:
         "https:///nohost",
         "file://host/tmp/x",
         "",
+        "https://example.com/x.git?token=abc",
+        "https://example.com/x.git#frag",
+        "https://example.com/x.git?",
+        "file:///tmp/x?y",
     ],
 )
 def test_url_scheme_and_credentials_refused(tmp_path: Path, url: str) -> None:
@@ -159,6 +166,70 @@ def test_pull_https_url_reaches_git_without_a_shell(tmp_path: Path) -> None:
     first = calls[0][0]
     assert first[0] == "clone" and "--" in first and "https://example.com/inbox.git" in first
     assert all(isinstance(a, str) for args, _ in calls for a in args)
+
+
+def test_pull_is_shallow_and_never_a_local_clone(tmp_path: Path) -> None:
+    origin = make_repo(tmp_path / "origin")
+    hypothesis(origin, "a")
+    commit(origin)
+    hypothesis(origin, "b")
+    commit(origin)
+    for i, url in enumerate((str(origin), origin.as_uri())):
+        cfg = config(tmp_path / str(i), url)
+        pulled = pull(cfg)
+        assert git(pulled.root, "rev-parse", "--is-shallow-repository") == "true"
+        assert git(pulled.root, "rev-list", "--count", "HEAD") == "1"
+        objects = pulled.root / ".git" / "objects" / "info" / "alternates"
+        assert not objects.exists()
+        hypothesis(origin, f"c{i}")
+        commit(origin)
+        assert pull(cfg).commit == git(origin, "rev-parse", "HEAD")
+        assert git(pulled.root, "rev-list", "--count", "HEAD") == "1"
+
+
+@pytest.mark.parametrize(
+    ("url", "local"),
+    [("/srv/inbox", True), ("file:///srv/inbox", True), ("https://example.com/x.git", False)],
+)
+def test_pull_arguments(tmp_path: Path, url: str, local: bool) -> None:
+    calls: list[Sequence[str]] = []
+
+    def fake(args: Sequence[str], cwd: Path | None) -> str:
+        calls.append(args)
+        return "a" * 40
+
+    cfg = config(tmp_path, url)
+    pull(cfg, fake)
+    clone = calls[0]
+    assert clone[0] == "clone" and "--depth" in clone
+    assert clone[clone.index("--depth") + 1] == "1"
+    assert ("--no-local" in clone) is local
+    assert clone.index("--") < clone.index(url)
+    (Path(cfg.checkout) / ".git").mkdir(parents=True)
+    calls.clear()
+    pull(cfg, fake)
+    fetch = next(c for c in calls if c[0] == "fetch")
+    assert fetch[fetch.index("--depth") + 1] == "1"
+
+
+def test_git_failure_messages_do_not_carry_the_url(tmp_path: Path) -> None:
+    url = "https://inbox.example.com/team/secret-inbox.git"
+
+    def fake(args: Sequence[str], cwd: Path | None) -> str:
+        raise inbox.GitFailed(
+            f"git {args[0]} failed (exit 128): fatal: repository '{url}/' not found; "
+            "fatal: unable to access 'https://inbox.example.com/team/secret-inbox/'"
+        )
+
+    with pytest.raises(inbox.GitFailed) as err:
+        pull(config(tmp_path, url), fake)
+    text = str(err.value)
+    assert "inbox.example.com" not in text and "secret-inbox" not in text
+    assert "<inbox url>" in text and text.startswith("git clone failed")
+    missing = tmp_path / "private-place" / "repo"
+    with pytest.raises(inbox.GitFailed) as err:
+        pull(config(tmp_path, str(missing)))
+    assert "private-place" not in str(err.value)
 
 
 def test_pull_bad_commit_output_refused(tmp_path: Path) -> None:
@@ -239,6 +310,29 @@ def test_non_utf8_file_rejects_commit(tmp_path: Path) -> None:
     assert len(problems) == 1 and "UTF-8" in problems[0]
 
 
+def test_too_many_files_reject_the_commit(tmp_path: Path) -> None:
+    for i in range(6):
+        write(tmp_path, f"notes/n{i}.md", "x")
+    assert check_tree(tmp_path, 262144, max_files=6) == []
+    problems = check_tree(tmp_path, 262144, max_files=5)
+    assert problems == ["more than 5 files: the inbox holds at most 5"]
+
+
+def test_too_many_files_reject_the_commit_in_process(tmp_path: Path, ledger: Ledger) -> None:
+    repo = make_repo(tmp_path / "origin")
+    hypothesis(repo, "a")
+    hypothesis(repo, "b")
+    commit(repo)
+    cfg, pulled = pulled_from(tmp_path, repo, max_files=3)
+    screen = Screen()
+    report = process(ledger, pulled, cfg, screen, NOW)
+    assert screen.calls == [] and report.problems == [
+        "more than 3 files: the inbox holds at most 3"
+    ]
+    (rec,) = records(ledger)
+    assert rec.path == "*" and rec.status == "rejected"
+
+
 def test_git_directory_is_not_checked(tmp_path: Path) -> None:
     write(tmp_path, ".git/objects/ab/cdef", b"\x00\xff")
     write(tmp_path, ".git/HEAD", "ref")
@@ -275,6 +369,49 @@ def test_read_hypotheses_valid_and_rejected(tmp_path: Path) -> None:
     assert "spec.json" in reasons["hypotheses/no-spec"]
     assert "rationale.md" in reasons["hypotheses/empty-rationale"]
     assert "folder" in reasons["hypotheses/loose.json"]
+
+
+@pytest.mark.parametrize(
+    "name", ["Upper", "a b", "-dash", ".dot", "_under", "x" * 81, "bad\nname", "tick`s", "é"]
+)
+def test_folder_names_outside_the_pattern_are_rejected(tmp_path: Path, name: str) -> None:
+    hypothesis(tmp_path, name, spec_dict("named"))
+    hypothesis(tmp_path, "fine-name_1.2", spec_dict("fine"))
+    hypothesis(tmp_path, "x" * 80, spec_dict("long"))
+    ok, bad = read_hypotheses(tmp_path)
+    assert sorted(h.path for h in ok) == ["hypotheses/fine-name_1.2", f"hypotheses/{'x' * 80}"]
+    ((path, reason),) = bad
+    assert path == f"hypotheses/{name}" and "folder name" in reason
+
+
+def test_content_hash_covers_names_and_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hypothesis(tmp_path / "one", "a")
+    hypothesis(tmp_path / "two", "a")
+    first = inbox.content_hash(tmp_path / "one" / "hypotheses" / "a")
+    assert first == inbox.content_hash(tmp_path / "two" / "hypotheses" / "a")  # path-free
+    folder = tmp_path / "two" / "hypotheses" / "a"
+    write(folder, "deeper/notes.md", "x")
+    second = inbox.content_hash(folder)
+    assert second != first
+    (folder / "deeper" / "notes.md").rename(folder / "deeper" / "other.md")
+    assert inbox.content_hash(folder) not in {first, second}  # a name is content too
+    loose = tmp_path / "loose.json"
+    loose.write_text("{}")
+    assert inbox.content_hash(loose) != inbox.content_hash(folder)
+    (folder / "link.json").symlink_to("spec.json")  # hashed by its target text, not followed
+    (folder / "dirlink").symlink_to(tmp_path / "one", target_is_directory=True)
+    linked = inbox.content_hash(folder)
+    real = Path.read_bytes
+
+    def read_bytes(self: Path) -> bytes:
+        if self.name == "rationale.md":
+            raise PermissionError("denied")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert inbox.content_hash(folder) != linked
 
 
 def test_read_hypotheses_without_a_hypotheses_folder(tmp_path: Path) -> None:
@@ -500,18 +637,101 @@ def test_value_error_from_screen_is_rejected(tmp_path: Path, ledger: Ledger) -> 
     assert report.rejected == 1 and "out of bounds" in records(ledger)[0].reasons[0]
 
 
-def test_screen_refused_propagates_and_records_nothing(tmp_path: Path, ledger: Ledger) -> None:
-    from trading_system.research.screener.trials import ScreenRefused
-
+def test_screen_refused_stops_the_pass_and_records_nothing(tmp_path: Path, ledger: Ledger) -> None:
     repo = make_repo(tmp_path / "origin")
     hypothesis(repo, "a")
     commit(repo)
     cfg, pulled = pulled_from(tmp_path, repo)
-    with pytest.raises(ScreenRefused):
-        process(ledger, pulled, cfg, Screen({"a": ScreenRefused("no holdout anchor")}), NOW)
+    report = process(ledger, pulled, cfg, Screen({"a": ScreenRefused("no holdout anchor")}), NOW)
+    assert report.refused == "no holdout anchor" and report.records == []
     assert records(ledger) == []
     # retried on the next pull once the refusal is gone
     assert process(ledger, pulled, cfg, Screen(), NOW).accepted == 1
+
+
+def multi(tmp_path: Path) -> tuple[InboxConfig, Pulled]:
+    repo = make_repo(tmp_path / "origin")
+    for name in ("a", "b", "c"):
+        hypothesis(repo, name)
+    write(repo, "hypotheses/bad/spec.json", "{}")
+    write(repo, "hypotheses/bad/rationale.md", "x")
+    commit(repo)
+    return pulled_from(tmp_path, repo)
+
+
+def test_preflight_refusal_records_nothing_in_a_multi_folder_commit(
+    tmp_path: Path, ledger: Ledger
+) -> None:
+    cfg, pulled = multi(tmp_path)
+    calls: list[int] = []
+
+    def refuse() -> None:
+        calls.append(1)
+        raise ScreenRefused("no universe members yet")
+
+    screen = Screen()
+    report = process(ledger, pulled, cfg, screen, NOW, preflight=refuse)
+    assert report.refused == "no universe members yet" and calls == [1]
+    assert report.records == [] and records(ledger) == [] and screen.calls == []
+    again = process(ledger, pulled, cfg, screen, NOW, preflight=lambda: None)
+    assert (again.accepted, again.rejected, again.refused) == (3, 1, None)
+
+
+def test_preflight_runs_once_and_only_when_something_is_screened(
+    tmp_path: Path, ledger: Ledger
+) -> None:
+    cfg, pulled = multi(tmp_path)
+    calls: list[int] = []
+    process(ledger, pulled, cfg, Screen(), NOW, preflight=lambda: calls.append(1))
+    assert calls == [1]
+    repo = tmp_path / "origin"
+    write(repo, "hypotheses/bad/spec.json", '{"grammar": "1.0"}')  # a rejection, no screen
+    commit(repo)
+
+    def refuse() -> None:
+        raise ScreenRefused("must not be asked")
+
+    report = process(ledger, pull(cfg), cfg, Screen(), NOW, preflight=refuse)
+    assert report.rejected == 1 and report.refused is None
+
+
+def test_screen_refused_mid_pass_keeps_the_records_made(tmp_path: Path, ledger: Ledger) -> None:
+    cfg, pulled = multi(tmp_path)
+    screen = Screen({"b": ScreenRefused("range ends after the in-sample end")})
+    report = process(ledger, pulled, cfg, screen, NOW, preflight=lambda: None)
+    assert report.refused == "range ends after the in-sample end"
+    assert [r.path for r in report.records] == ["hypotheses/a"] == [r.path for r in records(ledger)]
+    assert report.trials == {"hypotheses/a": [f"a-{i}" for i in range(81)]}
+    files = write_results(report, ledger, tmp_path / "out")
+    assert len(files) == 2 and "hypotheses/a" in files[0].read_text()
+    later = process(ledger, pulled, cfg, Screen(), NOW)
+    assert [r.path for r in later.records] == ["hypotheses/b", "hypotheses/bad", "hypotheses/c"]
+
+
+def test_budget_is_not_spent_on_unchanged_folders(tmp_path: Path, ledger: Ledger) -> None:
+    repo = make_repo(tmp_path / "origin")
+    for name in ("a", "b"):
+        hypothesis(repo, name)
+    commit(repo)
+    cfg, pulled = pulled_from(tmp_path, repo, max_hypotheses_per_pull=2)
+    screen = Screen()
+    assert process(ledger, pulled, cfg, screen, NOW).accepted == 2  # the budget is full
+    hypothesis(repo, "c")
+    second = commit(repo)
+    report = process(ledger, pull(cfg), cfg, screen, NOW)
+    assert report.commit == second and [r.path for r in report.records] == ["hypotheses/c"]
+    third = process(ledger, pull(cfg), cfg, screen, NOW)  # the same commit again
+    assert third.records == [] and len(screen.calls) == 3
+    for name in ("d", "e", "f"):
+        hypothesis(repo, name)
+    commit(repo)
+    pulled = pull(cfg)
+    assert [r.path for r in process(ledger, pulled, cfg, screen, NOW).records] == [
+        "hypotheses/d",
+        "hypotheses/e",
+    ]
+    assert [r.path for r in process(ledger, pulled, cfg, screen, NOW).records] == ["hypotheses/f"]
+    assert process(ledger, pulled, cfg, screen, NOW).records == []
 
 
 def test_key_of_a_shipped_strategy_is_refused(tmp_path: Path, ledger: Ledger) -> None:
@@ -553,6 +773,28 @@ def test_write_results(tmp_path: Path, ledger: Ledger) -> None:
     # a second report on the same day does not overwrite the first
     again = write_results(report, ledger, out)
     assert {f.name for f in again}.isdisjoint({f.name for f in files})
+
+
+def test_write_results_escapes_inbox_text(tmp_path: Path, ledger: Ledger) -> None:
+    evil = "T`x`\n# injected heading\n<script>alert(1)</script> [link](https://e.x)"
+    rec = HypothesisRecord(
+        recorded_at=NOW, commit="c" * 40, path="hypotheses/we`ird\n## name", status="rejected",
+        reasons=["spec.json: bad `thing`\n## also injected"], key="k", family="fam`ily\nx",
+        evidence_label="assumption", sources=[{"title": evil}],
+    )  # fmt: skip
+    report = inbox.InboxReport(
+        commit="c" * 40, rejected=1, at=NOW, records=[rec],
+        problems=["notes/a`b\n# c.txt: only .md and .json files are allowed"],
+    )  # fmt: skip
+    md, js = write_results(report, ledger, tmp_path)
+    text = md.read_text()
+    lines = text.splitlines()
+    assert not any(
+        line.startswith(("# injected", "## also", "## name", "# c.txt")) for line in lines
+    )
+    assert "<script>" not in text and "\\`x\\`" in text
+    assert "`fam'ily x`" in text  # a code span cannot be closed from inside
+    assert json.loads(js.read_text())["hypotheses"][0]["sources"][0]["title"] == evil
 
 
 def test_write_results_nothing_to_report(tmp_path: Path, ledger: Ledger) -> None:
@@ -695,8 +937,16 @@ def test_unchanged_not_screenable_is_not_recorded_again(tmp_path: Path, ledger: 
     assert process(ledger, pulled, cfg, Screen(fail), NOW).rejected == 1
     write(repo, "README.md", "unrelated change")
     commit(repo)
-    assert process(ledger, pull(cfg), cfg, Screen(fail), NOW).rejected == 0
+    again = Screen(fail)
+    assert process(ledger, pull(cfg), cfg, again, NOW).rejected == 0
+    assert again.calls == []  # an unchanged folder is not screened again
     assert len(records(ledger)) == 1
+    # to retry, the author changes the folder (here the rationale only)
+    write(repo, "hypotheses/a/rationale.md", "# why\nthe store has st_x now.\n")
+    commit(repo)
+    retry = Screen()
+    assert process(ledger, pull(cfg), cfg, retry, NOW).accepted == 1
+    assert len(retry.calls) == 1 and len(records(ledger)) == 2
 
 
 def test_write_results_best_variant(tmp_path: Path, ledger: Ledger) -> None:

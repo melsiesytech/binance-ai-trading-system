@@ -22,8 +22,11 @@ ok with a critical alert naming them.
 
 ``inbox`` (Phase 10) pulls the hypothesis inbox once a day, records what it finds and screens
 the new hypotheses (``trading_system.research.inbox``); with no URL configured it does nothing
-("inbox not configured", no alert). A rejected commit or hypothesis raises a warning; a failed
-pull or a refused screen is not ok with a warning and is retried by the next run.
+("inbox not configured", no alert). A rejected commit or hypothesis raises a warning naming
+counts and folder names only (the reasons, which are inbox text, go to the results files); a
+failed pull or a refused screen is not ok with a warning and is retried by the next run (the
+results of the folders judged before a refusal are still written). A missing or invalid
+``inbox.yaml`` does not stop the service: only the inbox job reports it.
 
 All jobs hold the store lock (``ResearchStore.lock``) while they run; a job that finds it
 held by a manual command returns "busy" (not ok, no alert): the scheduler logs it and runs the
@@ -52,17 +55,20 @@ from trading_system.research.data.fetch import Fetch, FetchError
 from trading_system.research.data.store import ResearchStore, StoreBusy
 from trading_system.research.data.sync import Manifest, sync_symbol
 from trading_system.research.inbox import (
+    FOLDER_NAME,
     Git,
     GitFailed,
     InboxConfig,
     InboxRejected,
+    InboxReport,
+    Preflight,
     ScreenFn,
+    load_inbox_config,
     process,
     pull,
     run_git,
     write_results,
 )
-from trading_system.research.screener.trials import ScreenRefused
 from trading_system.research.universe import select as uni
 from trading_system.research.universe.metrics import StopFn
 from trading_system.research.universe.report import render_markdown, report
@@ -348,6 +354,7 @@ def inbox_job(
     results_dir: Path,
     now: datetime,
     git: Git = run_git,
+    preflight: Preflight | None = None,
 ) -> JobResult:
     """Pull the inbox, record and screen what is new, write the results. Not configured
     (``url: null``): ok, nothing done. Holds the store lock (the screener reads the store)."""
@@ -355,9 +362,28 @@ def inbox_job(
         return JobResult(True, "inbox not configured")
     try:
         with store.lock():
-            return _inbox_job(cfg, ledger, screen_fn, results_dir, now, git)
+            return _inbox_job(cfg, ledger, screen_fn, results_dir, now, git, preflight)
     except StoreBusy as exc:
         return _busy(exc)
+
+
+def _rejected_names(report: InboxReport) -> str:
+    """Counts and folder names only: no reason and no other inbox text reaches an alert."""
+    names: list[str] = []
+    invalid = 0
+    for rec in report.records:
+        if rec.status != "rejected":
+            continue
+        if rec.path == "*":
+            n = len(report.problems)
+            names.append(f"commit rejected: {n} file problem{'' if n == 1 else 's'}")
+        elif FOLDER_NAME.match(rec.path.removeprefix("hypotheses/")):
+            names.append(rec.path)
+        else:
+            invalid += 1
+    if invalid:
+        names.append(f"{invalid} folder{'' if invalid == 1 else 's'} with an invalid name")
+    return _names(names[:INBOX_ALERT_ITEMS])
 
 
 def _inbox_job(
@@ -367,28 +393,42 @@ def _inbox_job(
     results_dir: Path,
     now: datetime,
     git: Git,
+    preflight: Preflight | None,
 ) -> JobResult:
     try:
         pulled = pull(cfg, git)
     except (InboxRejected, GitFailed) as exc:
         text = f"Research inbox not pulled: {exc}"
         return JobResult(False, text, [Alert("warning", INBOX_KEY, text)])
-    try:
-        report = process(ledger, pulled, cfg, screen_fn, now)
-    except ScreenRefused as exc:
-        text = f"Research inbox commit {pulled.commit[:12]} waits: {exc}"
-        return JobResult(False, text, [Alert("warning", INBOX_KEY, text)])
-    write_results(report, ledger, results_dir)
+    report = process(ledger, pulled, cfg, screen_fn, now, preflight)
+    write_results(report, ledger, results_dir)  # also the folders judged before a refusal
     summary = (
         f"commit {pulled.commit[:12]}: {report.accepted} accepted, {report.rejected} rejected, "
         f"{report.duplicates} duplicate, {len(report.screened)} trials"
     )
+    if report.refused is not None:
+        text = f"Research inbox commit {pulled.commit[:12]} waits: {report.refused} ({summary})"
+        return JobResult(False, text, [Alert("warning", INBOX_KEY, text)])
     alerts: list[Alert] = []
     if report.rejected:
-        rejected = [f"{r.path}: {r.reasons[0]}" for r in report.records if r.status == "rejected"]
-        text = f"Research inbox {summary}; rejected: {_names(rejected[:INBOX_ALERT_ITEMS])}"
+        text = f"Research inbox {summary}; rejected: {_rejected_names(report)}"
         alerts.append(Alert("warning", INBOX_KEY, text))
     return JobResult(True, summary, alerts)
+
+
+def unusable_inbox_job(path: Path) -> Callable[[datetime], JobResult] | None:
+    """``None`` when ``path`` loads; else the inbox job that reports why it cannot run (a
+    missing file: not configured, ok; an invalid one: not ok with a warning), so the other
+    research jobs still run."""
+    try:
+        load_inbox_config(path)
+    except FileNotFoundError:
+        return lambda _now: JobResult(True, f"inbox not configured (no {path.name})")
+    except (OSError, ValueError) as exc:
+        detail = " ".join(f"{type(exc).__name__}: {exc}".split())
+        text = f"inbox config invalid ({path.name}): {detail}"[:400]
+        return lambda _now: JobResult(False, text, [Alert("warning", INBOX_KEY, text)])
+    return None
 
 
 # ---- wiring -----------------------------------------------------------------------------
