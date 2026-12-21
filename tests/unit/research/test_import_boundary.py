@@ -39,7 +39,7 @@ def test_research_does_not_import_freqtrade() -> None:
     found: dict[str, list[str]] = {}
     for f in files:
         parts = list(f.relative_to(root.parent).with_suffix("").parts)
-        package = parts if f.name == "__init__.py" else parts[:-1]
+        package = parts[:-1]  # drop the module name, or "__init__" for a package
         if bad := _violations(f, ".".join(["trading_system", *package])):
             found[str(f)] = bad
     assert not found
