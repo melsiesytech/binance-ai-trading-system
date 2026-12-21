@@ -121,3 +121,44 @@ def test_parity_checks_table_is_append_only(tmp_path: Path) -> None:
     assert "parity_checks" not in _tables(url)
     run_migrations(url)  # up again after down
     assert "parity_checks" in _tables(url)
+
+
+def _hypothesis_row(engine: Engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                'INSERT INTO hypotheses (id, recorded_at, "commit", path, status, reasons, '
+                "sources) VALUES (:id, :at, :c, 'hypotheses/x', 'accepted', '[]', '[]')"
+            ),
+            {"id": uuid.uuid4().hex, "at": "2026-01-01 00:00:00.000000", "c": "c" * 40},
+        )
+
+
+def test_hypotheses_table_is_append_only(tmp_path: Path) -> None:
+    url = _url(tmp_path)
+    run_migrations(url)
+    engine = make_engine(url)
+    try:
+        assert "hypotheses" in inspect(engine).get_table_names()
+        indexes = {i["name"] for i in inspect(engine).get_indexes("hypotheses")}
+        assert {"ix_hypotheses_commit", "ix_hypotheses_spec_hash"} <= indexes
+        _hypothesis_row(engine)
+        for stmt in ("UPDATE hypotheses SET status = 'rejected'", "DELETE FROM hypotheses"):
+            with pytest.raises(DBAPIError, match="append-only"), engine.begin() as conn:
+                conn.execute(text(stmt))
+        with pytest.raises(DBAPIError), engine.begin() as conn:  # the status check constraint
+            conn.execute(
+                text(
+                    'INSERT INTO hypotheses (id, recorded_at, "commit", path, status, reasons, '
+                    "sources) VALUES (:id, :at, 'c', 'p', 'maybe', '[]', '[]')"
+                ),
+                {"id": uuid.uuid4().hex, "at": "2026-01-01 00:00:00.000000"},
+            )
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM hypotheses")).scalar() == 1
+    finally:
+        engine.dispose()
+    downgrade_base(url)
+    assert "hypotheses" not in _tables(url)
+    run_migrations(url)
+    assert "hypotheses" in _tables(url)

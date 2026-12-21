@@ -1019,6 +1019,8 @@ def _research(args: argparse.Namespace) -> int:
     config_dir = _config_dir()
     if args.research_command == "run":
         return _research_run(config_dir)
+    if args.research_command == "inbox" and args.inbox_command == "check":
+        return _research_inbox_check(args, config_dir)
     if args.root is None:  # the configured market-data root, as capture and ops health use
         args.root = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.root
     store = ResearchStore(args.root)
@@ -1028,6 +1030,8 @@ def _research(args: argparse.Namespace) -> int:
         return _research_screen(args, store, config_dir)
     if args.research_command == "parity":
         return _research_parity(args, store, config_dir)
+    if args.research_command == "inbox":
+        return _research_inbox_pull(args, store, config_dir)
     symbols = (
         [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
         if (getattr(args, "symbols", None))
@@ -1038,6 +1042,92 @@ def _research(args: argparse.Namespace) -> int:
     if args.data_command == "verify":
         return _research_verify(args, store, symbols)
     return _research_sync(args, store, symbols, config_dir)
+
+
+def _research_inbox_check(args: argparse.Namespace, config_dir: Path) -> int:
+    """``inbox check DIR``: the file checks and the hypothesis parser on a local folder, as the
+    runner applies them. Exits 1 on any problem. Reads files as data; imports nothing."""
+    from trading_system.research import inbox
+
+    try:
+        cfg = inbox.load_inbox_config(config_dir / "research" / "inbox.yaml")
+        problems = inbox.check_tree(args.dir, cfg.max_file_bytes)
+        ok, bad = inbox.read_hypotheses(args.dir)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    print(
+        json.dumps(
+            {
+                "problems": problems,
+                "hypotheses": [h.path for h in ok],
+                "rejected": [{"path": p, "reason": r} for p, r in bad],
+            }
+        )
+    )
+    return 1 if problems or bad else 0
+
+
+def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``inbox pull``: one pass of the inbox runner (pull, record, screen, write results).
+    Public data and a git repository only; nothing from the inbox is executed."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from trading_system.research import inbox
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.data.store import StoreBusy
+    from trading_system.research.screener.trials import ScreenRefused
+
+    try:
+        cfg = inbox.load_inbox_config(config_dir / "research" / "inbox.yaml")
+        if cfg.url is None:
+            print(json.dumps({"status": "inbox not configured"}))
+            return 0
+        first = args.start or (
+            load_research_data_config(config_dir / "research" / "data.yaml").universe.history_from
+        )
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        now = args.now or datetime.now(UTC)
+        screen_fn = inbox.build_screen_fn(
+            ledger, store, config_dir, args.reports, first, jobs=args.jobs, clock=lambda: now
+        )
+        with store.lock():
+            report = inbox.process(ledger, inbox.pull(cfg), cfg, screen_fn, now)
+            written = inbox.write_results(report, ledger, args.reports / "research")
+    except (
+        inbox.InboxRejected,
+        inbox.GitFailed,
+        ScreenRefused,
+        StoreBusy,
+        OSError,
+        ValueError,
+        SQLAlchemyError,
+    ) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "commit": report.commit,
+                "accepted": report.accepted,
+                "rejected": report.rejected,
+                "duplicates": report.duplicates,
+                "screened": report.screened,
+                "problems": report.problems,
+                "results": [str(p) for p in written],
+            }
+        )
+    )
+    return 1 if report.problems else 0
 
 
 def _research_screen(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
@@ -1518,27 +1608,33 @@ def _research_run(config_dir: Path) -> int:
 
     from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
     from trading_system.ops.config import load_ops_config
+    from trading_system.research import inbox
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.store import ResearchStore
-    from trading_system.research.service import build_research_scheduler
+    from trading_system.research.service import build_research_scheduler, inbox_job
 
     cfg = load_research_data_config(config_dir / "research" / "data.yaml")
     ops_cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
+    inbox_cfg = inbox.load_inbox_config(config_dir / "research" / "inbox.yaml")
     opened = _ledger_from_settings()
     if opened is None:
         return 1
     ledger, _engine = opened
+    store = ResearchStore(ops_cfg.marketdata.root)
+    reports = Path("reports")
+    screen_fn = inbox.build_screen_fn(ledger, store, config_dir, reports, cfg.universe.history_from)
     alerter = Alerter(TelegramSink.from_env(os.environ) or LogSink(), ops_cfg.alert_repeat)
     scheduler = build_research_scheduler(
         cfg,
         ops_cfg,
-        ResearchStore(ops_cfg.marketdata.root),
+        store,
         ledger,
         _archive_fetch(),
         _announcements_fetch(),
         _universe_stops(),
         Path("reports/universe"),
         alerter.send,
+        inbox=lambda now: inbox_job(inbox_cfg, store, ledger, screen_fn, reports / "research", now),
     )
     _run_service(scheduler)
     return 0
@@ -1758,6 +1854,26 @@ def main(argv: list[str] | None = None) -> int:
     srun.add_argument("--out", type=Path, default=Path("reports"), help="daily R files go below")
     srun.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
     srun.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    inbox_p = research_sub.add_parser(
+        "inbox", help="data-only hypothesis inbox: pull, record and screen; or check a folder"
+    )
+    inbox_sub = inbox_p.add_subparsers(dest="inbox_command", required=True)
+    ipull = inbox_sub.add_parser(
+        "pull", help="one pass: pull the inbox repository, record and screen new hypotheses"
+    )
+    ipull.add_argument(
+        "--from", dest="start", type=_iso_date, default=None, help="default: universe history_from"
+    )
+    ipull.add_argument("--jobs", type=_positive_int, default=1)
+    ipull.add_argument(
+        "--reports", type=Path, default=Path("reports"), help="results go to <reports>/research"
+    )
+    ipull.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    ipull.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    icheck = inbox_sub.add_parser(
+        "check", help="check a local folder as the runner would; exit 1 on any problem"
+    )
+    icheck.add_argument("dir", type=Path)
     par = research_sub.add_parser(
         "parity",
         help="screener vs Freqtrade on the same candles; records a parity check (gate item 6)",

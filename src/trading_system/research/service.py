@@ -1,4 +1,4 @@
-"""The research service (``python -m trading_system research run``): two scheduled jobs.
+"""The research service (``python -m trading_system research run``): three scheduled jobs.
 
 ``archive_update`` syncs the checksum-verified archive every few hours: 1h klines for every
 USDT symbol and 1m klines for every pair ever selected (``config/research/data.yaml``
@@ -20,7 +20,12 @@ ok with a critical alert naming them.
   published (``current.json`` last, so a published week is always a recorded one), with an
   info alert listing the pairs in and out. A failure publishes nothing (fail closed).
 
-Both jobs hold the store lock (``ResearchStore.lock``) while they run; a job that finds it
+``inbox`` (Phase 10) pulls the hypothesis inbox once a day, records what it finds and screens
+the new hypotheses (``trading_system.research.inbox``); with no URL configured it does nothing
+("inbox not configured", no alert). A rejected commit or hypothesis raises a warning; a failed
+pull or a refused screen is not ok with a warning and is retried by the next run.
+
+All jobs hold the store lock (``ResearchStore.lock``) while they run; a job that finds it
 held by a manual command returns "busy" (not ok, no alert): the scheduler logs it and runs the
 job again on the next tick.
 
@@ -46,6 +51,18 @@ from trading_system.research.data.archive import usdt_symbols
 from trading_system.research.data.fetch import Fetch, FetchError
 from trading_system.research.data.store import ResearchStore, StoreBusy
 from trading_system.research.data.sync import Manifest, sync_symbol
+from trading_system.research.inbox import (
+    Git,
+    GitFailed,
+    InboxConfig,
+    InboxRejected,
+    ScreenFn,
+    process,
+    pull,
+    run_git,
+    write_results,
+)
+from trading_system.research.screener.trials import ScreenRefused
 from trading_system.research.universe import select as uni
 from trading_system.research.universe.metrics import StopFn
 from trading_system.research.universe.report import render_markdown, report
@@ -55,6 +72,8 @@ UNIVERSE_KEY = "research.universe"
 LIST_MAX = 20
 LATE_AFTER = timedelta(hours=24)
 WAITING_KEY = "research.universe.waiting"
+INBOX_KEY = "research.inbox"
+INBOX_ALERT_ITEMS = 5
 
 
 def _names(items: Sequence[str]) -> str:
@@ -318,6 +337,60 @@ def _universe_job(
     return JobResult(True, f"week {week}: {len(sel.selected)} pairs published", [alert])
 
 
+# ---- inbox ------------------------------------------------------------------------------
+
+
+def inbox_job(
+    cfg: InboxConfig,
+    store: ResearchStore,
+    ledger: Ledger,
+    screen_fn: ScreenFn,
+    results_dir: Path,
+    now: datetime,
+    git: Git = run_git,
+) -> JobResult:
+    """Pull the inbox, record and screen what is new, write the results. Not configured
+    (``url: null``): ok, nothing done. Holds the store lock (the screener reads the store)."""
+    if cfg.url is None:
+        return JobResult(True, "inbox not configured")
+    try:
+        with store.lock():
+            return _inbox_job(cfg, ledger, screen_fn, results_dir, now, git)
+    except StoreBusy as exc:
+        return _busy(exc)
+
+
+def _inbox_job(
+    cfg: InboxConfig,
+    ledger: Ledger,
+    screen_fn: ScreenFn,
+    results_dir: Path,
+    now: datetime,
+    git: Git,
+) -> JobResult:
+    try:
+        pulled = pull(cfg, git)
+    except (InboxRejected, GitFailed) as exc:
+        text = f"Research inbox not pulled: {exc}"
+        return JobResult(False, text, [Alert("warning", INBOX_KEY, text)])
+    try:
+        report = process(ledger, pulled, cfg, screen_fn, now)
+    except ScreenRefused as exc:
+        text = f"Research inbox commit {pulled.commit[:12]} waits: {exc}"
+        return JobResult(False, text, [Alert("warning", INBOX_KEY, text)])
+    write_results(report, ledger, results_dir)
+    summary = (
+        f"commit {pulled.commit[:12]}: {report.accepted} accepted, {report.rejected} rejected, "
+        f"{report.duplicates} duplicate, {len(report.screened)} trials"
+    )
+    alerts: list[Alert] = []
+    if report.rejected:
+        rejected = [f"{r.path}: {r.reasons[0]}" for r in report.records if r.status == "rejected"]
+        text = f"Research inbox {summary}; rejected: {_names(rejected[:INBOX_ALERT_ITEMS])}"
+        alerts.append(Alert("warning", INBOX_KEY, text))
+    return JobResult(True, summary, alerts)
+
+
 # ---- wiring -----------------------------------------------------------------------------
 
 
@@ -330,12 +403,14 @@ def research_jobs(
     announcements_fetch: Callable[[], Mapping[str, Any]],
     stops: StopFn,
     reports_dir: Path,
+    inbox: Callable[[datetime], JobResult] | None = None,
 ) -> list[Job]:
-    """The archive job first: on a start both are due, and the selection needs fresh data."""
+    """The archive job first: on a start both are due, and the selection needs fresh data.
+    The inbox job (when given) runs last, after the data it screens on."""
     budget = ops_cfg.marketdata.budget_bytes
     warned: dict[str, datetime] = {}
     s = cfg.schedules
-    return [
+    jobs = [
         Job(
             "archive_update",
             s["archive_update"],
@@ -358,6 +433,9 @@ def research_jobs(
             ),
         ),
     ]
+    if inbox is not None:
+        jobs.append(Job("inbox", s["inbox"], inbox))
+    return jobs
 
 
 def build_research_scheduler(
@@ -370,9 +448,10 @@ def build_research_scheduler(
     stops: StopFn,
     reports_dir: Path,
     notify: Callable[[Alert], object],
+    inbox: Callable[[datetime], JobResult] | None = None,
 ) -> Scheduler:
     jobs = research_jobs(
-        cfg, ops_cfg, store, ledger, fetch, announcements_fetch, stops, reports_dir
+        cfg, ops_cfg, store, ledger, fetch, announcements_fetch, stops, reports_dir, inbox
     )
     # one archive pass can outlast several ticks: that is not a resume from sleep
     return Scheduler(jobs, ledger, notify=notify, tick=ops_cfg.tick, detect_resume=False)

@@ -1,0 +1,9 @@
+# config/research/inbox.yaml (Phase 10). Data-only hypothesis inbox; plan's calls in D-65.
+version: 1.0.0
+url: null                      # OWNER STEP: https URL or absolute local path of the inbox repo
+branch: main
+checkout: user_data/marketdata/inbox   # the runner's clone; never edited by hand
+max_file_bytes: 262144
+max_hypotheses_per_pull: 20
+grid_points: 3                 # min, default, max of each parameter
+max_variants: 81

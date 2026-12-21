@@ -118,13 +118,14 @@ def _history(store: ResearchStore, end: datetime = WEEK) -> None:
 
 def test_schedules_section_loads() -> None:
     s = _cfg().schedules
-    assert set(s) == {"archive_update", "universe"}
+    assert set(s) == {"archive_update", "universe", "inbox"}
     assert s["archive_update"] == Every(timedelta(minutes=360))
     assert isinstance(s["universe"], Daily) and s["universe"].at == "04:00"
     assert s["universe"].tz.utcoffset(NOW) == timedelta(0)
+    assert isinstance(s["inbox"], Daily) and s["inbox"].at == "06:00"
 
 
-def test_schedules_must_name_both_jobs() -> None:
+def test_schedules_must_name_every_job() -> None:
     raw = _cfg().model_dump(by_alias=True, mode="python")
     raw["schedules"] = {"universe": {"at": "04:00", "tz": "UTC"}}
     with pytest.raises(ValueError, match="schedules"):

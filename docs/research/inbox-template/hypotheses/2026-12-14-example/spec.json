@@ -1,0 +1,85 @@
+{
+  "description": "Template example only: shows the shape of a hypothesis; it is not a claim of edge.",
+  "entry": {
+    "confirmations": [],
+    "trigger": {
+      "args": {
+        "level": "$rsi_dip"
+      },
+      "block": "rsi_cross_up"
+    }
+  },
+  "evidence_label": "assumption",
+  "exits": [
+    {
+      "args": {
+        "r": "$target_r"
+      },
+      "block": "r_target"
+    },
+    {
+      "args": {},
+      "block": "h4_trend_break"
+    },
+    {
+      "args": {
+        "hours": "$max_hours"
+      },
+      "block": "time_stop"
+    }
+  ],
+  "filters": [
+    {
+      "args": {},
+      "block": "h4_uptrend"
+    }
+  ],
+  "grammar": "1.0",
+  "key": "example-rsi-dip",
+  "market_state": {
+    "conditions": [],
+    "description": "A 4h uptrend: EMA50 above EMA200 and the 4h close above EMA50.",
+    "regimes": [
+      "TREND_UP"
+    ]
+  },
+  "mechanism": "In an established 4h uptrend a short-lived 1h pullback is bought when momentum turns back up; the trend resumes more often than not (assumption, unvalidated; this is a template example).",
+  "name": "Example: RSI dip in a 4h uptrend",
+  "params": {
+    "atr_mult": {
+      "default": 2.0,
+      "max": 3.0,
+      "min": 1.5
+    },
+    "max_hours": {
+      "default": 72.0,
+      "max": 120.0,
+      "min": 24.0
+    },
+    "rsi_dip": {
+      "default": 40.0,
+      "max": 45.0,
+      "min": 30.0
+    },
+    "target_r": {
+      "default": 2.0,
+      "max": 3.0,
+      "min": 1.5
+    }
+  },
+  "sources": [
+    {
+      "accessed": "2026-12-14",
+      "citation": "docs/STRATEGY_BASELINES.md \u00a71",
+      "title": "Strategy baselines, section 1",
+      "url": null
+    }
+  ],
+  "stop": {
+    "args": {
+      "mult": "$atr_mult"
+    },
+    "block": "atr_stop"
+  },
+  "version": "1.0.0"
+}

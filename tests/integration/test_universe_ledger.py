@@ -451,7 +451,7 @@ def test_cli_research_run_wires_the_configured_root(
     assert cli.main(["research", "run"]) == 0
     assert built["store"].root == custom  # not the old user_data/marketdata default
     jobs = {j.name: j for j in got["s"]._jobs}  # noqa: SLF001
-    assert set(jobs) == {"archive_update", "universe"}
+    assert set(jobs) == {"archive_update", "universe", "inbox"}
     monkeypatch.setattr(cli, "_ledger_from_settings", lambda: None)
     assert cli.main(["research", "run"]) == 1
 
