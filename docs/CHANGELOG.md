@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-21 — Phase 10: research engine and market-state model (branch `feat/phase-10-research-engine`, not merged)
+- Verified fact (code and tests). State feature library (`features/state`, `st_` columns on 1h, 4h, 1d, generated `MARKET_STATE_FEATURES.md`), including BTC reference, universe cross-section and calendar context.
+- Shared rule blocks; the three strategies rewired onto them with identical signals; JSON rule-block grammar 1.0 with generated `schema.json` and three library specs; `ConductorStrategy` and the pipeline run a grammar spec in research mode only.
+- Screener (standalone and one-slot views) with the research cost model and stop-first rule; variant runner and throughput benchmark; screener trials, families and effective trials.
+- Parity job (screener vs Freqtrade) with `parity_checks` table (migration 0006); gate item 6 switched on; `gate.yaml` gains only its `parity` section and stays unsigned; `GATE_CODE_VERSION` 10.0; family matching by strategy key or family key.
+- Data-only hypothesis inbox and runner with an append-only hypothesis log (migration 0007), a daily pull job, `config/research/inbox.yaml` (`url: null`), the inbox template and the weekly session instructions.
+- Separate research image (`Dockerfile.research`, git, `research` extra); the trading image contains no research code and no DuckDB (`duckdb` moved to the extra). `resample_4h` and `ResearchSettings` moved to neutral modules.
+- New commands: `research screen bench|run`, `research parity`, `research inbox check|pull`.
+- Documents: this entry, runbook section 10, decisions D-56 to D-68; D-54 recorded as decided by the owner (keep the 10% cost rule, accept fewer than 30 pairs); README setup uses `uv sync --extra research`.
+- Owner awareness (D-59): strategy code identity changed, so the three strategies become new DRAFT rows on the next start and earlier `validate` reports no longer match.
+- Not verified: Docker images (CI blocked by GitHub Actions billing), anything on real data or the owner's PC.
+- No change to `config/risk/*`, `config/freqtrade/*`, the risk engine, strategy statuses or `dry_run`. No live trading, no API keys.
+
 ## 2026-12-21 — Fix: research backtests stopped trading after a few months
 - Verified fact (owner's validation run on fbd9c06, 2026-12-12): in every base run trading stopped within the first 3 of 30 months. trend-pullback and range-reversion then refused 339 and 447 entries for "trade already open" and "ledger and Freqtrade disagree"; vol-breakout stopped with almost no recorded decisions. Those reports are not valid evidence.
 - Verified fact (reproduced in tests): (1) a trade that closed at the same timestamp it opened left two position rows with equal times, and the ledger's newest row was then decided by random id, so the trade could stay OPEN for good. `record_exit` now records the CLOSED row at least 1 µs after the row it replaces. (2) Wallet floats and their products (amount × mark price) can carry more than the ledger's 18 decimal places; the snapshot insert was refused, and since fees are a running total, every later snapshot and entry with it. `build_snapshot` rounds its money values half-even to 18 places (`domain.types.fit_scale`, shared with `pipeline._d`).

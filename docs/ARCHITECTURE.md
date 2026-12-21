@@ -62,7 +62,20 @@ Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry
 | 14 | Research | Archive client, Parquet + DuckDB store (every row has `known_at`; reads through `ResearchStore.connect(as_of)`), point-in-time weekly universe, research service (jobs). Research data only: it never edits the trading allowlist, risk limits or `dry_run`. | `trading_system.research`, services `research`, volume `marketdata` |
 | 15 | Capture | Sidecar writing per-minute `bookTicker` summaries and depth-20 snapshots for the universe pairs from Binance's public stream; reads the universe from `universe/current.json`; imports nothing from `research`. | `trading_system.ops.capture`, service `capture` |
 
-**Import boundary (verified fact, AST test).** Only `trading_system.research` itself and `__main__.py` (lazily, inside the command branch) may import `trading_system.research`. `research` may import trading code (strategies, features, fundamentals) but never `freqtrade` or `ccxt`. The trading loop, risk engine, Freqtrade config and allowlist are unchanged. The `ops` service mounts `marketdata` read-only for health checks.
+**Import boundary (verified fact, AST test).** Only `trading_system.research` itself and `__main__.py` (lazily, inside the command branch) may import `trading_system.research`. `research` may import trading code (strategies, features, fundamentals) but never `freqtrade`, `ccxt` or (Phase 10) `trading_system.integrations.freqtrade`. The trading loop, risk engine, Freqtrade config and allowlist are unchanged. The `ops` service mounts `marketdata` read-only for health checks.
+
+### Research engine (Phase 10)
+
+| # | Component | Responsibility | Where |
+|---|---|---|---|
+| 16 | State feature library | Causal `st_` columns on 1h, 4h and 1d ([Market-state features](MARKET_STATE_FEATURES.md)). | `trading_system.features.state` |
+| 17 | Blocks and grammar | One function per rule, shared by the three module strategies, the screener and `ConductorStrategy`; hypotheses are data (JSON) compiled to a `StrategySpec`. | `trading_system.strategies.blocks`, `.grammar`, `config/strategies/grammar/` |
+| 18 | Screener, trials, inbox | Vectorised screener (standalone and one-slot views), trial registration, the data-only hypothesis inbox. | `trading_system.research.screener`, `.inbox` (research image only) |
+| 19 | Parity | Trade matching and gate item 6 in `evidence/`; the Freqtrade side in `integrations/freqtrade/parity.py`; only `__main__.py` wires the screener to it. | `trading_system.evidence.parity`, `trading_system.integrations.freqtrade.parity` |
+
+**Images (verified fact from the Dockerfiles; recommendation D-67).** `Dockerfile` (trading: `freqtrade`, `ops`, `capture`, `migrate`, `app`) removes `trading_system/research` before installing and installs no extra, so no DuckDB. `Dockerfile.research` (service `research`) is built on Freqtrade 2026.11 with `git` and the `research` extra. **Open question:** neither image has been built by CI yet (GitHub Actions billing, `PROJECT_STATUS.md`). **Verified fact (known limitation):** the trading image's `COPY src` layer still contains the research source; a multi-stage build would remove it (not yet done).
+
+**Import boundaries (verified fact, tests).** `features`, `strategies`, `evidence`, `intelligence` and `integrations` never import `trading_system.research`; `research` never imports `freqtrade` or `integrations.freqtrade`; only `__main__.py` wires both. Inbox content is parsed as JSON or text and never imported or executed. No LLM SDK is in any dependency or image (owner decision: LLMs write no executable code in the trading process).
 
 ## Mandatory decision flow
 

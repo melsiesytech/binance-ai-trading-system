@@ -58,5 +58,8 @@ question**.
 - (verified fact) When screening is refused (no holdout anchor yet, no universe members), the
   pass records nothing and the next pull retries; alerts carry counts and folder names only,
   the reasons are in the results files.
+- (open question, D-66) The results are written on the owner's PC and are not yet returned to
+  this session: until the owner decides how, the session sees only what the owner gives it. A
+  private inbox repository cannot be pulled yet (no credentials are accepted).
 - (open question) The owner step that remains: set `url` in `config/research/inbox.yaml` to the
   inbox repository (an https URL or an absolute local path, without credentials).

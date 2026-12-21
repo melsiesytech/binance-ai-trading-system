@@ -63,3 +63,25 @@ def test_research_commands_run_in_their_containers() -> None:
         assert f"{prefix} {command}" in text, command
     assert "docker compose exec ops python -m trading_system ops capture-report --days 30" in text
     assert not re.findall(r"^uv run python -m trading_system research.*$", text, re.M)
+
+
+def test_phase10_research_commands_run_in_the_research_container() -> None:
+    """Phase 10 commands need the research image (the trading image has no research code);
+    the one `app` command proves that and is expected to exit 2."""
+    text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+    prefix = "docker compose exec research python -m trading_system research"
+    for command in (
+        "screen bench --variants 200 --jobs 4",
+        "screen run --spec /freqtrade/config/strategies/grammar/trend-pullback.json",
+        "parity --strategy trend-pullback --from",
+        "inbox check",
+        "inbox pull",
+    ):
+        assert f"{prefix} {command}" in text, command
+    assert "docker compose run --rm --no-deps app research data report" in text
+    elsewhere = re.findall(
+        r"docker compose (?:exec|run)[^\n`]*?[ \t](?:ops|freqtrade)[ \t]+"
+        r"(?:(?:python )?-m trading_system[ \t]+)?research\b.*",
+        text,
+    )
+    assert elsewhere == []

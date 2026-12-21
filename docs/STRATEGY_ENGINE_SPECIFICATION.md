@@ -47,3 +47,29 @@ All long-only spot. Excluded permanently: martingale, unlimited averaging down, 
 ## Implementation status (Phase 6, 2026-12-11)
 
 - **Verified fact:** owner commands `strategy mark-backtested | promote | suspend | retire` change status only through the allowed transitions, with a required reason and a `strategy.*` system event. Nothing changes status automatically.
+
+## Blocks and grammar (Phase 10)
+
+**Verified fact (code and tests).** `trading_system.strategies.blocks` holds one pure, causal function per rule. The three module strategies and the grammar compiler call the same functions; their signals are identical to the pre-Phase-10 modules (frozen copies under `tests/unit/strategies/legacy`).
+
+| Kind | Blocks |
+|---|---|
+| Entry trigger | `rsi_cross_up`, `close_below_lower_band`, `donchian_breakout` |
+| Confirmation | `rsi_below`, `volume_above_sma` |
+| Filter | `h4_uptrend`, `atr_pct_rank_between`, `min_quote_volume_24h` |
+| Stop | `atr_stop`, `swing_low_stop`, `percent_stop` |
+| Exit | `r_target`, `h4_trend_break`, `middle_band`, `donchian_exit`, `atr_trail`, `time_stop`, `rsi_cross_down` (the opposite signal) |
+
+**Grammar 1.0 (verified fact).** A spec is JSON, validated by strict pydantic models in `strategies/grammar/model.py`; `schema.json` is generated from them (`scripts/build_grammar_schema.py`, checked by a test). It holds: `entry` (one trigger and 0 to 3 confirmations), up to 5 `filters`, one `stop`, `exits` (at least one, including exactly one `time_stop` fed by `$max_hours`), `params` with `default`/`min`/`max`, and the mandatory `mechanism`, `market_state` (regimes and at most 5 state-feature conditions), `sources` and `evidence_label` (verified fact, recommendation, assumption or open question; never "owner decision"). The 4.5% tradeable-stop rule is always applied; a spec cannot remove it.
+
+**Behaviour (recommendation, D-58).** Regimes are applied by selection and conditions to entries. A condition on a missing value (NaN) is false, including `!=`; condition values are finite numbers. A missing column raises `MissingFeatureError` (never a silent "no trades"). `ParamRange` is the search space; the safety limits are each block argument's bounds, so a ±20% perturbation may leave the range but not the bounds; non-whole values of whole-number arguments are truncated as in the modules. Registry category for grammar specs: `grammar`. A spec that reads a research-only feature is not confirmable (D-57).
+
+**Library specs (verified fact).** `config/strategies/grammar/` holds `trend-pullback.json`, `range-reversion.json` and `vol-breakout.json`, the grammar form of the three baselines. They carry `evidence_label: assumption`. The module strategies in `config/strategies/*.yaml` remain the registered ones until the owner retires them after parity on PC data (recommendation, Phase 11).
+
+**Code identity (verified fact; owner awareness D-59).** A strategy's `code_hash` covers its module source and every block file, so editing any block makes all three strategies new versions (DRAFT) that must be validated again.
+
+**How a new block is added (recommendation).**
+1. Write the function in `blocks/entry.py`, `stops.py` or `exits.py`: pure, closed candles only (row t reads rows ≤ t); an exit's `hit`/`trail` must work for scalars and numpy arrays.
+2. Add its `BlockDef` to that file's `BLOCK_LIST` with the argument bounds (`ArgSpec`) and the columns it reads.
+3. Run the block tests: `tests/unit/strategies/test_blocks.py` includes the look-ahead test every block must pass (spec requirement). Add a test of its values.
+4. Update this table and `CHANGELOG.md`, and tell the owner that all strategy versions change (D-59).
