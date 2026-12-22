@@ -5,7 +5,8 @@ refuses both (migration 0002).
   idempotency key is already stored is not written again; the stored one is returned.
   A feature snapshot must be dated exactly at its observation's candle close.
 * ``record_all`` writes several records in one transaction, optionally only if a given
-  row is still the newest one (compare-and-append).
+  row is still the newest one (compare-and-append), and, for a strategy entering PAPER,
+  only if no other strategy is live and the kill switch is off (``LiveGuard``).
 * ``lineage`` rebuilds how a risk decision was reached and refuses partial answers.
 """
 
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, TypeVar
 
-from sqlalchemy import JSON, Engine, Table, and_, insert, or_, select, text
+from sqlalchemy import JSON, Connection, Engine, Table, and_, insert, or_, select, text
 from sqlalchemy.exc import IntegrityError
 
 from trading_system.data.quality import timeframe_delta
@@ -26,6 +27,7 @@ from trading_system.domain.enums import PositionStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Position
 from trading_system.domain.intelligence import (
+    LIVE_STATUSES,
     FeatureSnapshot,
     RegimeClassification,
     StrategyDefinition,
@@ -46,6 +48,20 @@ class LookAheadError(ValueError):
 
 class StaleState(ValueError):
     """The row a change was based on is no longer the newest one."""
+
+
+@dataclass(frozen=True)
+class LiveGuard:
+    """Checked inside the write of a strategy row entering PAPER: no other strategy's newest
+    row is live (PAPER or legacy VALIDATED: one live strategy at a time), and the newest
+    event of ``stop_kinds`` (set, cleared) is not the set one (the kill switch is off)."""
+
+    stop_kinds: tuple[str, str]
+
+
+LIVE_TAKEN = "another strategy is PAPER or VALIDATED (one live strategy at a time)"
+KILL_SWITCH_ON = "kill switch is on"
+_LIVE_LOCK = "strategy.live"
 
 
 class LineageBroken(LookupError):
@@ -127,14 +143,18 @@ class Ledger:
         items: Sequence[Record],
         *,
         newest_check: tuple[type[Record], dict[str, Any], uuid.UUID] | None = None,
+        live_guard: LiveGuard | None = None,
     ) -> list[Record]:
         """Write every item in one transaction, or none.
 
         ``newest_check`` is (model, filters, id): refuse with ``StaleState`` unless the
         newest row of ``model`` matching ``filters`` was ``id`` before this write. The
         filters must name a ``strategy_key`` (``ValueError`` otherwise), which is the
-        PostgreSQL advisory lock that serialises concurrent writers. Proposals and
-        feature snapshots have checks of their own and go through ``record``."""
+        PostgreSQL advisory lock that serialises concurrent writers. ``live_guard``: refuse
+        with ``StaleState`` if, inside this transaction, another strategy is live or the kill
+        switch is on; on PostgreSQL a second advisory lock, taken first, serialises every
+        write that uses it. Proposals and feature snapshots have checks of their own and go
+        through ``record``."""
         for item in items:
             if isinstance(item, TradeProposal | FeatureSnapshot):
                 raise TypeError(f"{type(item).__name__} must be written with record()")
@@ -143,13 +163,23 @@ class Ledger:
         checked = [type(i).model_validate(i.model_dump()) for i in items]
         rows = [(_table(type(i)), to_row(i)) for i in checked]
         with self._engine.begin() as conn:
-            if newest_check is not None and self._engine.dialect.name == "postgresql":
-                conn.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                    {"key": newest_check[1]["strategy_key"]},
-                )
+            if self._engine.dialect.name == "postgresql":
+                # always the live lock before a strategy lock: no lock-order deadlock
+                if live_guard is not None:
+                    conn.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                        {"key": _LIVE_LOCK},
+                    )
+                if newest_check is not None:
+                    conn.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                        {"key": newest_check[1]["strategy_key"]},
+                    )
             for table, row in rows:
                 conn.execute(insert(table).values(**row))
+            if live_guard is not None:
+                # after the inserts (SQLite: we hold the write lock now), leaving them out
+                self._check_live_guard(conn, live_guard, [i.id for i in checked])
             if newest_check is not None:
                 # Checked after the inserts, leaving them out: on SQLite the first insert
                 # takes the database write lock, so no other writer can commit between
@@ -164,6 +194,30 @@ class Ledger:
                 if conn.execute(query).scalar() != expected:
                     raise StaleState("status changed meanwhile")
         return checked
+
+    @staticmethod
+    def _check_live_guard(conn: Connection, guard: LiveGuard, written: list[uuid.UUID]) -> None:
+        strategies = _table(StrategyDefinition)
+        query = (
+            select(strategies.c.strategy_key, strategies.c.status)
+            .where(strategies.c.id.not_in(written))
+            .order_by(strategies.c.recorded_at.desc(), strategies.c.id.desc())
+        )
+        newest: dict[str, str] = {}
+        for key, status in conn.execute(query):
+            newest.setdefault(key, status)
+        live = {s.value for s in LIVE_STATUSES}
+        if any(str(getattr(status, "value", status)) in live for status in newest.values()):
+            raise StaleState(LIVE_TAKEN)
+        events = _table(SystemEvent)
+        kind = conn.execute(
+            select(events.c.kind)
+            .where(events.c.kind.in_(list(guard.stop_kinds)))
+            .order_by(events.c.occurred_at.desc(), events.c.id.desc())
+            .limit(1)
+        ).scalar()
+        if kind == guard.stop_kinds[0]:
+            raise StaleState(KILL_SWITCH_ON)
 
     def get(self, model: type[R], record_id: uuid.UUID) -> R | None:
         table = _table(model)

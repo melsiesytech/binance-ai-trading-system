@@ -643,8 +643,9 @@ def test_job_runs_forward_again_after_a_new_suspension(ledger: Ledger) -> None:
 
 
 def test_job_never_writes_status(ledger: Ledger) -> None:
-    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    # one live strategy at a time: BREAKOUT passes through PAPER before TREND enters it
     _to_status(ledger, BREAKOUT, StrategyStatus.SUSPENDED)
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
     ev = Evidence(ledger)
 
     def rows() -> tuple[int, int]:

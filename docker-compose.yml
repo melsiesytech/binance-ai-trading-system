@@ -102,6 +102,8 @@ services:
       - ftdb:/freqtrade/user_data/db:ro
       - ftfund:/freqtrade/user_data/fundamentals
       - ./config/fundamentals:/freqtrade/config/fundamentals:ro
+      # governance.yaml and gate.yaml for the governance job; it never writes config
+      - ./config/intelligence:/freqtrade/config/intelligence:ro
       - ./backups:/freqtrade/backups
       - ./reports:/freqtrade/reports
       # capture status and disk usage for health checks; read-only

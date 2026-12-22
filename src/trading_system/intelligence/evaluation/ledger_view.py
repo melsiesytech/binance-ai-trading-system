@@ -40,6 +40,7 @@ def outcome_of(ledger: Ledger, p: Position) -> TradeOutcome | None:
         regime=lin.regime.label.value,
         version=lin.strategy.version,
         closed_at=p.recorded_at,
+        definition_id=lin.strategy.id,
     )
 
 

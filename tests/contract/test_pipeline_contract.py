@@ -26,6 +26,7 @@ from trading_system.domain.decisions import RiskDecision, TradeProposal  # noqa:
 from trading_system.domain.enums import PositionStatus, RiskOutcome, StrategyStatus  # noqa: E402
 from trading_system.domain.execution import Position  # noqa: E402
 from trading_system.domain.fundamentals import FundamentalAssessment  # noqa: E402
+from trading_system.domain.intelligence import StrategyDefinition  # noqa: E402
 from trading_system.domain.portfolio import PortfolioSnapshot  # noqa: E402
 from trading_system.governance.states import RuleStamp, apply_transition  # noqa: E402
 from trading_system.integrations.freqtrade.guard import research_allowed  # noqa: E402
@@ -376,3 +377,67 @@ def test_paper_strategy_trades_in_dry_run_path(
         assert d.outcome is RiskOutcome.APPROVED
         lineage = strat.ledger.lineage(d.id)
         assert lineage.strategy.status is StrategyStatus.PAPER
+
+
+def test_suspension_stops_entries_next_candle(
+    research_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The governance job moves the ledger row to SUSPENDED between two candles: from the
+    next candle on there is no entry decision for that strategy; its open trade still exits
+    by its own rule."""
+    cfg = copy.deepcopy(research_config) | {"runmode": RunMode.DRY_RUN}
+    url = f"sqlite:///{tmp_path / 'dry.sqlite'}"
+    run_migrations(url)
+    _paper_ledger(url)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", url)
+    base = _conductor(cfg)
+    policy = load_policy(ROOT / "config/fundamentals/policy.yaml")
+    suspended: list[datetime] = []
+
+    class Clear(FundamentalsView):
+        def assess(self, pair: str, at: datetime) -> FundamentalAssessment:
+            return assess(pair, at, [], policy, research=True)
+
+    class Suspending(base):  # type: ignore[valid-type,misc]
+        def _start_pipeline(self) -> None:
+            self.fundamentals = Clear(lambda: [], policy, research=False)
+            super()._start_pipeline()
+            self.source._market = SyntheticBook(
+                self.dp.market, self.settings.half_spread, self.settings.est_slippage
+            )
+            self.dp._config = dict(self.dp._config) | {"runmode": RunMode.BACKTEST}
+
+        def order_filled(
+            self, pair: str, trade: Any, order: Any, current_time: Any, **kw: Any
+        ) -> None:
+            super().order_filled(pair, trade, order, current_time, **kw)
+            if order.ft_order_side == trade.entry_side and not suspended:
+                at = pd.Timestamp(current_time).to_pydatetime()
+                row = self.ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+                apply_transition(
+                    self.ledger,
+                    row,
+                    StrategyStatus.SUSPENDED,
+                    trigger="rules",
+                    rule="suspend.expectancy",
+                    reason="contract test",
+                    evidence={},
+                    stamp=RuleStamp(None, False, None),
+                    event_kind="strategy.suspended",
+                    now=at,
+                )
+                suspended.append(at)
+
+    trades, strat = _run(cfg, Suspending, monkeypatch)
+    assert suspended and len(trades) == 1
+    assert trades[0]["enter_tag"] == "trend-pullback"
+    assert trades[0]["exit_reason"] in EXITS  # its own exit, not the end of the backtest
+    later = [
+        p
+        for p in strat.ledger.recorded_since(TradeProposal, suspended[0])
+        if p.candle_open_time >= suspended[0]
+    ]
+    assert later == []  # no entry decision once the row is SUSPENDED

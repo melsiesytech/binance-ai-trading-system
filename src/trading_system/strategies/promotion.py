@@ -178,7 +178,8 @@ def _config_hash(ledger: Ledger, row: StrategyDefinition) -> str:
     return cv.config_hash
 
 
-def _read_report(path: Path) -> tuple[dict[str, Any], str]:
+def read_report(path: Path) -> tuple[dict[str, Any], str]:
+    """The report as a JSON object and the sha256 of its bytes."""
     raw = path.read_bytes()
     try:
         data = json.loads(raw)
@@ -258,6 +259,35 @@ def promotion_payload(
     }
 
 
+def promotion_record(
+    ledger: Ledger,
+    row: StrategyDefinition,
+    spec: str,
+    report: dict[str, Any],
+    digest: str,
+    report_name: str,
+    cfg: GateConfig,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The transition evidence and the ``strategy.promoted`` event payload of a promotion that
+    ``check_promotion`` allowed."""
+    reference = _reference(ledger, spec)
+    if reference is None:  # checked by check_promotion; the ledger is append-only
+        raise PromotionRefused([NO_REFERENCE])
+    payload = promotion_payload(report, digest, report_name, row.strategy_key, cfg, reference.id)
+    parity = ledger.latest(ParityCheck, spec_hash=spec)
+    trials = selecting_trials(ledger)
+    evidence = {
+        "report": report_name,
+        "report_sha256": digest,
+        "reference_id": str(reference.id),
+        "parity_id": None if parity is None else str(parity.id),
+        "trial_ids": [str(t.id) for t in trials if t.spec_hash == spec],
+        "selecting_trials": len(trials),
+        "holdout_metrics": payload["holdout_metrics"],
+    }
+    return evidence, payload
+
+
 def promote(
     ledger: Ledger,
     key: str,
@@ -270,10 +300,12 @@ def promote(
     *,
     stamp: RuleStamp,
 ) -> StrategyDefinition:
-    """CONFIRMED -> PAPER, only through ``check_promotion`` and with the kill switch off."""
+    """CONFIRMED -> PAPER, only through ``check_promotion`` and with the kill switch off.
+    The write itself re-checks that no strategy is live and the kill switch is off
+    (``governance.states.apply_transition``)."""
     why = _require_reason(reason)
     row = _current(ledger, key)
-    report, digest = _read_report(report_path)
+    report, digest = read_report(report_path)
     config_hash = _config_hash(ledger, row)
     refused = check_promotion(
         report, row, config_hash, cfg, ledger, risk_max_drawdown, risk_per_trade
@@ -282,22 +314,9 @@ def promote(
         refused.append(KILL_SWITCH)
     if refused:
         raise PromotionRefused(refused)
-    spec = _spec_of(row, config_hash)
-    reference = _reference(ledger, spec)
-    if reference is None:  # checked above; the ledger is append-only
-        raise PromotionRefused([NO_REFERENCE])
-    payload = promotion_payload(report, digest, report_path.name, key, cfg, reference.id)
-    parity = ledger.latest(ParityCheck, spec_hash=spec)
-    trials = selecting_trials(ledger)
-    evidence = {
-        "report": report_path.name,
-        "report_sha256": digest,
-        "reference_id": str(reference.id),
-        "parity_id": None if parity is None else str(parity.id),
-        "trial_ids": [str(t.id) for t in trials if t.spec_hash == spec],
-        "selecting_trials": len(trials),
-        "holdout_metrics": payload["holdout_metrics"],
-    }
+    evidence, payload = promotion_record(
+        ledger, row, _spec_of(row, config_hash), report, digest, report_path.name, cfg
+    )
     return _change(
         ledger,
         row,

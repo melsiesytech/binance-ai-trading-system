@@ -7,7 +7,6 @@ import json
 import shutil
 import sqlite3
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +59,6 @@ def test_one_tick_runs_every_job(layout: Layout, tmp_path: Path) -> None:
         layout,
         load_safety_settings({}),
         Alerter(sink, timedelta(hours=6)),
-        Decimal("0.0025"),
         fetch=lambda: json.loads(FIX.read_text()),
         ping=lambda url: False,
     )
@@ -78,6 +76,27 @@ def test_one_tick_runs_every_job(layout: Layout, tmp_path: Path) -> None:
     from trading_system.domain.decisions import RiskDecision, TradeProposal
 
     assert ledger.latest(TradeProposal) is None and ledger.latest(RiskDecision) is None
+    governance = next(r for r in results if "promotion" in r.summary)
+    assert governance.summary.startswith("promotion frozen: ")  # unsigned today
+
+
+def test_schedules_need_governance_not_drift(tmp_path: Path) -> None:
+    cfg = load_ops_config(ROOT / "config/ops/ops.yaml")
+    assert "governance" in cfg.schedules and "drift" not in cfg.schedules
+    assert str(cfg.version) == "1.2.0"
+    assert cfg.schedules["governance"].due(NOW, NOW - timedelta(minutes=60))
+    assert not cfg.schedules["governance"].due(NOW, NOW - timedelta(minutes=59))
+    assert not hasattr(cfg, "drift")
+    text = (ROOT / "config/ops/ops.yaml").read_text()
+    assert "drift" not in text
+    old = tmp_path / "ops.yaml"
+    old.write_text(text.replace("governance: {every_minutes: 60}", "drift: {every_minutes: 60}"))
+    with pytest.raises(ValueError, match="schedules must be exactly"):
+        load_ops_config(old)
+    extra = tmp_path / "extra.yaml"
+    extra.write_text(text + "drift:\n  min_trades: 10\n")
+    with pytest.raises(ValueError):
+        load_ops_config(extra)
 
 
 def test_failed_refresh_alerts_and_keeps_running(layout: Layout, tmp_path: Path) -> None:
@@ -96,7 +115,6 @@ def test_failed_refresh_alerts_and_keeps_running(layout: Layout, tmp_path: Path)
         layout,
         load_safety_settings({}),
         Alerter(sink, timedelta(hours=6)),
-        Decimal("0.0025"),
         fetch=down,
         ping=lambda url: True,
     )

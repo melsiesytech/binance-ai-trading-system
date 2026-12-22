@@ -59,12 +59,6 @@ class HealthConfig(_Strict):
     backup_max_age: timedelta
 
 
-class DriftConfig(_Strict):
-    min_trades: int = Field(ge=2)
-    z: Decimal = Field(gt=0)
-    drawdown_multiple: Decimal = Field(gt=0)
-
-
 class MarketDataConfig(_Strict):
     root: Path
     budget_bytes: int = Field(gt=0)
@@ -87,14 +81,13 @@ class OpsConfig(_Strict):
     schedules: dict[str, Schedule]
     backup_keep: int = Field(ge=1)
     health: HealthConfig
-    drift: DriftConfig
     marketdata: MarketDataConfig
     capture: CaptureConfig
 
     @field_validator("schedules")
     @classmethod
     def _known(cls, v: dict[str, Schedule]) -> dict[str, Schedule]:
-        need = {"health", "fundamentals_refresh", "backup", "daily_report", "drift"}
+        need = {"health", "fundamentals_refresh", "backup", "daily_report", "governance"}
         if set(v) != need:
             raise ValueError(f"schedules must be exactly {sorted(need)}")
         return v
@@ -132,7 +125,6 @@ def load_ops_config(path: Path) -> OpsConfig:
             "alert_repeat": int(data.pop("alert_repeat_hours")) * hours,
             "schedules": {k: _schedule(v) for k, v in data.pop("schedules").items()},
             "backup_keep": data.pop("backup_keep"),
-            "drift": data.pop("drift"),
             "health": {
                 "freqtrade_ping_url": h["freqtrade_ping_url"],
                 "bot_down_after_failed_pings": h["bot_down_after_failed_pings"],

@@ -208,22 +208,6 @@ def _strategy(args: argparse.Namespace) -> int:
     from trading_system.strategies import promotion as pr
     from trading_system.strategies.registry import load_registry
 
-    if args.strategy_command == "clear-pause":
-        from trading_system.ops import drift
-
-        opened = _ledger_from_settings()
-        if opened is None:
-            return 1
-        ledger, engine = opened
-        try:
-            drift.clear_pause(ledger, args.key, args.reason, datetime.now(UTC))
-        except pr.PromotionRefused as exc:
-            print(json.dumps({"refused": exc.reasons}))
-            return 1
-        finally:
-            engine.dispose()
-        print(json.dumps({"strategy": args.key, "pause_cleared": True}))
-        return 0
     opened = _ledger_from_settings()
     if opened is None:
         return 1
@@ -373,6 +357,54 @@ def _governance_sign(args: argparse.Namespace) -> int:
         engine.dispose()
     print(json.dumps({"approved_sha256": signed}))
     return 0
+
+
+def _governance_run_once() -> int:
+    """``governance run-once``: one pass of the ops governance job (suspension and retirement
+    always; promotion only when every signature holds). Prints what it did; exit 1 when the
+    ledger cannot be read or a wanted change was not written."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops.governance import GovernancePaths, run_once
+    from trading_system.ops.service import _keys
+
+    config_dir = _config_dir()
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        result = run_once(
+            ledger,
+            _keys(config_dir),
+            GovernancePaths(config_dir, Path("reports")),
+            datetime.now(UTC),
+        )
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"governance run failed: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "transitions": [
+                    {
+                        "strategy": t.strategy_key,
+                        "version": t.version,
+                        "from": t.from_status.value,
+                        "to": t.to_status.value,
+                        "rule": t.rule,
+                        "reason": t.reason,
+                    }
+                    for t in result.transitions
+                ],
+                "frozen": result.frozen,
+                "notes": result.notes,
+                "alerts": [{"level": a.level, "key": a.key, "text": a.text} for a in result.alerts],
+            }
+        )
+    )
+    return 1 if result.failed else 0
 
 
 def _governance(args: argparse.Namespace) -> int:
@@ -618,9 +650,7 @@ def _ops(args: argparse.Namespace) -> int:
     size or approve a trade."""
     import os
     from datetime import date
-    from decimal import Decimal
 
-    from trading_system.config.risk import load_risk_config
     from trading_system.integrations.freqtrade.launch import _config_dir
     from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
     from trading_system.ops.config import load_ops_config
@@ -634,7 +664,6 @@ def _ops(args: argparse.Namespace) -> int:
         return 1
     config_dir = _config_dir()
     cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
-    risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
     telegram = TelegramSink.from_env(os.environ)
     alerter = Alerter(telegram or LogSink(), cfg.alert_repeat)
     layout = Layout(
@@ -647,9 +676,7 @@ def _ops(args: argparse.Namespace) -> int:
     ledger = Ledger(engine)
     if args.ops_command == "run":  # pragma: no cover - the long-running service
         configure_logging(settings.log_level, stream=sys.stderr)
-        build(
-            cfg, engine, ledger, layout, settings.safety, alerter, Decimal(risk.risk_per_trade)
-        ).run_forever()
+        build(cfg, engine, ledger, layout, settings.safety, alerter).run_forever()
         return 0
     now = datetime.now(UTC)
     if args.ops_command == "status":
@@ -677,22 +704,18 @@ def _ops(args: argparse.Namespace) -> int:
         )
         return 0 if all(v.level == "ok" for v in states.values()) else 1
     # report
-    from trading_system.domain.intelligence import StrategyDefinition
-    from trading_system.ops.drift import active_pauses
     from trading_system.ops.report import daily_report, render_markdown
     from trading_system.ops.service import _keys
 
     day = date.fromisoformat(args.date)
-    keys = _keys(config_dir)
-    rows = [d for k in keys if (d := ledger.latest(StrategyDefinition, strategy_key=k))]
     try:
         r = daily_report(
             ledger,
             day,
             cfg.timezone,
-            strategy_keys=keys,
+            strategy_keys=_keys(config_dir),
             health={},
-            pauses=active_pauses(ledger, rows),
+            pauses={},  # the drift pause is gone (Phase 11); Task 12 removes the parameter
             now=now,
         )
     finally:
@@ -2211,7 +2234,6 @@ def main(argv: list[str] | None = None) -> int:
     for name, text in (
         ("suspend", "PAPER -> SUSPENDED"),
         ("retire", "any -> RETIRED"),
-        ("clear-pause", "let a drift-paused strategy open trades again (status unchanged)"),
     ):
         cmd = strat_sub.add_parser(name, help=text)
         cmd.add_argument("key")
@@ -2278,6 +2300,11 @@ def main(argv: list[str] | None = None) -> int:
     gbook.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
     gbook.add_argument("--out", type=Path, default=Path("docs/GOVERNANCE_RULEBOOK.md"))
     gbook.add_argument("--check", action="store_true", help="exit 1 if --out is not current")
+    gov_sub.add_parser(
+        "run-once",
+        help="one pass of the ops governance job: suspend and retire always, promote only "
+        "when signed",
+    )
     gsign = gov_sub.add_parser("sign", help="owner only: sign the rules on passing evidence")
     gsign.add_argument("--rulebook", type=Path, required=True, help="the current rulebook")
     gsign.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
@@ -2476,6 +2503,8 @@ def main(argv: list[str] | None = None) -> int:
             return _governance_rulebook(args)
         if args.governance_command == "sign":
             return _governance_sign(args)
+        if args.governance_command == "run-once":
+            return _governance_run_once()
         return _governance(args)
     return 2  # pragma: no cover
 
