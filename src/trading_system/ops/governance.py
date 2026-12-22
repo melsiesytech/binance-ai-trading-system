@@ -788,7 +788,7 @@ def run_once(
         moved = run_models(ledger, paths.models_dir, rule, run.stamp, frozen, now)
         models = moved.transitions
         run.notes += moved.notes
-        run.alerts += moved.alerts
+        run.alerts += [Alert(a.level, a.key, a.message) for a in moved.alerts]
         run.failed |= moved.failed
     except Exception as exc:  # the strategy steps above stand; tell the owner
         run.failed = True

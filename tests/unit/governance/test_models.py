@@ -152,10 +152,15 @@ def test_second_ladder_in_window_ignored(ledger: Ledger, models_dir: Path) -> No
     check = gm.candidate_check(ledger, second.artefacts["linear"], RULE, row, NOW)
     assert not check.fire and "first 1 ladder" in check.reason
     out = run(ledger, models_dir, [])
-    # the first ladder is superseded by the second, which may not adopt: nothing advances
-    assert all(t.to_status is S.RETIRED for t in out.transitions)
+    # the extra ladder deletes nothing: the first still advances, the second never does
+    assert [(t.model_version_id, t.to_status) for t in out.transitions] == [
+        (first.versions["linear"].id, S.CANDIDATE)
+    ]
+    for hours in (1, 2, 3):
+        run(ledger, models_dir, [], NOW + hours * H)
+    assert status(ledger, first, "linear") is S.VALIDATED  # CONFIRMED is not live
     assert status(ledger, second, "linear") is S.RESEARCH
-    assert status(ledger, first, "linear") is S.RETIRED
+    assert status(ledger, second, "gbt") is S.RESEARCH
 
 
 @pytest.mark.parametrize("shift", [timedelta(days=1), -timedelta(days=91)])
@@ -194,6 +199,10 @@ def test_candidate_without_anchor_refused(tmp_path: Path, models_dir: Path) -> N
     check = gm.candidate_check(book, built.artefacts["linear"], RULE, strategy(book), NOW)
     engine.dispose()
     assert not check.fire and "anchor" in check.reason
+    assert check.metrics == {
+        "adoption_id": str(built.adoption.id),
+        "ladder_id": str(built.adoption.ladder_id),
+    }
 
 
 # --- verify and activate -----------------------------------------------------------------
@@ -315,12 +324,12 @@ def test_model_of_revised_strategy_retired(ledger: Ledger, models_dir: Path) -> 
 def test_model_of_missing_or_retired_strategy_retired(ledger: Ledger, models_dir: Path) -> None:
     built = ladder(ledger, models_dir)
     art = built.artefacts["linear"]
-    check = gm.retire_check(ledger, art, S.RESEARCH, None, models_dir)
+    check = gm.retire_check(ledger, art, S.RESEARCH, None, models_dir, rule=RULE)
     assert check is not None and check.rule == "model.retire.strategy"
     row = strategy(ledger, StrategyStatus.PAPER)
-    assert gm.retire_check(ledger, art, S.RESEARCH, row, models_dir) is None
+    assert gm.retire_check(ledger, art, S.RESEARCH, row, models_dir, rule=RULE) is None
     gone = ledger.record(transition(row, StrategyStatus.RETIRED, NOW))
-    check = gm.retire_check(ledger, art, S.RESEARCH, gone, models_dir)
+    check = gm.retire_check(ledger, art, S.RESEARCH, gone, models_dir, rule=RULE)
     assert check is not None and check.rule == "model.retire.strategy"
 
 
@@ -329,10 +338,14 @@ def test_superseded_research_model_retired(ledger: Ledger, models_dir: Path) -> 
     old = ladder(ledger, models_dir, at=NOW - 2 * H, data_to=LIMIT - timedelta(days=91))
     move(ledger, old, "linear", S.RESEARCH, S.CANDIDATE)
     new = ladder(ledger, models_dir, at=NOW - H)
-    check = gm.retire_check(ledger, old.artefacts["gbt"], S.RESEARCH, current(ledger), models_dir)
+    check = gm.retire_check(
+        ledger, old.artefacts["gbt"], S.RESEARCH, current(ledger), models_dir, rule=RULE
+    )
     assert check is not None and check.rule == "model.retire.superseded"
     assert (
-        gm.retire_check(ledger, new.artefacts["gbt"], S.RESEARCH, current(ledger), models_dir)
+        gm.retire_check(
+            ledger, new.artefacts["gbt"], S.RESEARCH, current(ledger), models_dir, rule=RULE
+        )
         is None
     )
     out = run(ledger, models_dir, FROZEN)
@@ -343,6 +356,31 @@ def test_superseded_research_model_retired(ledger: Ledger, models_dir: Path) -> 
     assert status(ledger, new, "linear") is S.RESEARCH
 
 
+def test_later_window_adoption_supersedes(ledger: Ledger, models_dir: Path) -> None:
+    """A later data end supersedes, also when that ladder is beyond its window's limit."""
+    row = strategy(ledger)
+    old = ladder(ledger, models_dir, at=NOW - 3 * H, data_to=LIMIT - timedelta(days=91))
+    art = old.artefacts["linear"]
+    ladder(ledger, models_dir, at=NOW - 4 * H)  # recorded before the old one: not newer
+    assert gm.retire_check(ledger, art, S.RESEARCH, row, models_dir, rule=RULE) is None
+    later = ladder(ledger, models_dir, at=NOW - H)  # second of the later window: ineligible
+    for rule in (RULE, None):
+        check = gm.retire_check(ledger, art, S.RESEARCH, row, models_dir, rule=rule)
+        assert check is not None and check.rule == "model.retire.superseded"
+        assert check.metrics == {"adoption_id": str(later.adoption.id)}
+
+
+def test_eligible_ladder_of_the_same_window_supersedes(ledger: Ledger, models_dir: Path) -> None:
+    row = strategy(ledger)
+    first = ladder(ledger, models_dir, at=NOW - 2 * H)
+    ladder(ledger, models_dir, at=NOW - H)
+    two = RULE.model_copy(update={"max_ladders_per_window": 2})
+    art = first.artefacts["linear"]
+    assert gm.retire_check(ledger, art, S.RESEARCH, row, models_dir, rule=two) is not None
+    assert gm.retire_check(ledger, art, S.RESEARCH, row, models_dir, rule=RULE) is None
+    assert gm.retire_check(ledger, art, S.RESEARCH, row, models_dir, rule=None) is None
+
+
 def test_active_model_is_never_superseded(ledger: Ledger, models_dir: Path) -> None:
     """Replacing an ACTIVE model is the owner's call (governance model-retire)."""
     ledger.record(transition(strategy(ledger), StrategyStatus.PAPER, NOW - H))
@@ -350,7 +388,7 @@ def test_active_model_is_never_superseded(ledger: Ledger, models_dir: Path) -> N
     move(ledger, old, "linear", S.RESEARCH, S.CANDIDATE, S.VALIDATED, S.ACTIVE)
     ladder(ledger, models_dir, at=NOW - H)
     art = old.artefacts["linear"]
-    assert gm.retire_check(ledger, art, S.ACTIVE, current(ledger), models_dir) is None
+    assert gm.retire_check(ledger, art, S.ACTIVE, current(ledger), models_dir, rule=RULE) is None
 
 
 def test_active_model_retired_when_strategy_not_live(ledger: Ledger, models_dir: Path) -> None:
@@ -362,7 +400,8 @@ def test_active_model_retired_when_strategy_not_live(ledger: Ledger, models_dir:
     retired = [t for t in out.transitions if t.model_version_id == built.versions["linear"].id]
     assert [t.rule for t in retired] == ["model.retire.suspended"]
     assert [a.level for a in out.alerts] == ["critical"]
-    assert "linear-filter" in out.alerts[0].text
+    assert "linear-filter" in out.alerts[0].message
+    assert out.alerts[0].key == f"governance.model.{KEY}"
 
 
 def test_active_model_with_unreadable_artefact_retired(ledger: Ledger, models_dir: Path) -> None:
@@ -394,6 +433,59 @@ def test_error_on_an_active_model_retires_it(
     assert status(ledger, built, "gbt") is S.RESEARCH
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_status_read_failure_is_handled_per_model(
+    ledger: Ledger, models_dir: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
+) -> None:
+    built = ladder(ledger, models_dir)
+    ledger.record(transition(strategy(ledger), StrategyStatus.PAPER, NOW - H))
+    move(ledger, built, "linear", S.RESEARCH, S.CANDIDATE, S.VALIDATED, S.ACTIVE)
+    active = built.versions["linear"].id
+    real = gm.model_status
+    failures: list[int] = []
+
+    def flaky(book: Ledger, model_id: Any) -> ModelStatus:
+        if model_id == active and (persistent or not failures):
+            failures.append(1)
+            raise RuntimeError("status unreadable")
+        return real(book, model_id)
+
+    monkeypatch.setattr(gm, "model_status", flaky)
+    out = run(ledger, models_dir, [], NOW + H)
+    assert [a.level for a in out.alerts] == ["critical"]
+    assert any("status unreadable" in n for n in out.notes)
+    # the other model was still taken care of
+    assert any(t.model_version_id != active for t in out.transitions) or any(
+        "gbt-filter" in n for n in out.notes
+    )
+    monkeypatch.setattr(gm, "model_status", real)
+    if persistent:
+        assert out.failed and status(ledger, built, "linear") is S.ACTIVE
+    else:
+        assert not out.failed and status(ledger, built, "linear") is S.RETIRED
+
+
+def test_status_read_failure_keeps_a_research_model(
+    ledger: Ledger, models_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built = ladder(ledger, models_dir)
+    strategy(ledger)
+    real = gm.model_status
+    failures: list[int] = []
+
+    def once(book: Ledger, model_id: Any) -> ModelStatus:
+        if not failures:
+            failures.append(1)
+            raise RuntimeError("status unreadable")
+        return real(book, model_id)
+
+    monkeypatch.setattr(gm, "model_status", once)
+    out = run(ledger, models_dir, FROZEN)
+    assert out.transitions == [] and out.alerts == [] and not out.failed
+    assert any("status unreadable" in n for n in out.notes)
+    assert status(ledger, built, "linear") is S.RESEARCH
+
+
 # --- forward steps ----------------------------------------------------------------------------
 
 
@@ -402,9 +494,10 @@ def test_forward_steps_frozen(ledger: Ledger, models_dir: Path) -> None:
     strategy(ledger)
     out = run(ledger, models_dir, FROZEN)
     assert out.transitions == []
-    assert any(FROZEN[0] in note for note in out.notes)
+    assert out.notes == [f"models: 2 held while frozen: {FROZEN[0]}"]  # one note per run
     out = gm.run_models(ledger, models_dir, None, SIGNED, [], NOW)  # no models section
     assert out.transitions == []
+    assert out.notes == ["models: 2 held while frozen: the rules have no models section"]
     assert status(ledger, built, "linear") is S.RESEARCH
 
 

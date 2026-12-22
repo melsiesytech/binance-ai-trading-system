@@ -7,7 +7,9 @@ strategy, and is stamped strictly after the strategy's newest model transition, 
 newest one is always defined.
 
 ``run_models`` is the governance job's model step. Retirement comes first and always runs,
-signed or not, because it only reduces risk. The forward steps run only while promotion is
+signed or not, because it only reduces risk. A model that is not ACTIVE is superseded only
+by a newer ladder that counts for its own window or has a later data end, so an extra ladder
+removes nothing. The forward steps run only while promotion is
 open (no freeze reasons) and the rules have a ``models`` section, one step per model and run:
 
 - RESEARCH -> CANDIDATE (``model.adopt``): the adoption test, recomputed here from the raw
@@ -49,7 +51,6 @@ from trading_system.governance.states import RuleStamp, TransitionRefused, ident
 from trading_system.models.artefact import ArtefactError, load_artefact
 from trading_system.models.inputs import MODEL_FEATURES
 from trading_system.models.registry import active_filter, model_status, newest_model_transition
-from trading_system.ops.alerts import Alert
 from trading_system.persistence.ledger import Ledger, StaleState
 
 _S = ModelStatus
@@ -173,6 +174,45 @@ def _identity_of(ledger: Ledger, strategy: StrategyDefinition | None) -> str | N
     return None if strategy is None else identity(ledger, strategy)
 
 
+def _order(adoption: ModelAdoption) -> tuple[datetime, str]:
+    """The order in which ladders count: by ``recorded_at``, then id."""
+    return adoption.recorded_at, str(adoption.id)
+
+
+def _window_rank(ledger: Ledger, adoption: ModelAdoption) -> tuple[int, int]:
+    """The place (from 1) of ``adoption`` among the ladders of its ``(spec_hash, use,
+    data_to)`` window, and how many there are."""
+    window = ledger.recorded_since(
+        ModelAdoption,
+        _EPOCH,
+        spec_hash=adoption.spec_hash,
+        use=adoption.use,
+        data_to=adoption.data_to,
+    )
+    return 1 + sum(_order(a) < _order(adoption) for a in window), len(window)
+
+
+def _superseding(
+    ledger: Ledger, art: ModelArtefact, rule: ModelRule | None
+) -> ModelAdoption | None:
+    """The oldest ladder that replaces ``art``'s model: one of the same spec and use, newer
+    than the model's own, that either counts for its window (rank within
+    ``max_ladders_per_window``; unknown without ``rule``) or has a later data end. An extra
+    ladder that may not adopt never removes a model of its own window."""
+    own = adoption_for(ledger, art)
+    since = (art.recorded_at, "") if own is None else _order(own)
+    data_to = art.data_to if own is None else own.data_to
+    rows = ledger.recorded_since(ModelAdoption, _EPOCH, spec_hash=art.spec_hash, use=art.use)
+    for other in sorted(rows, key=_order):
+        if _order(other) <= since or (own is not None and other.id == own.id):
+            continue
+        if other.data_to > data_to or (
+            rule is not None and _window_rank(ledger, other)[0] <= rule.max_ladders_per_window
+        ):
+            return other
+    return None
+
+
 def _rung_result(adoption: ModelAdoption, rung: str, rule: ModelRule) -> tuple[str, int, str]:
     """The adopted rung, how many folds ``rung`` raised, and why."""
     decision = ladder_decision(adoption.folds, rule)
@@ -213,21 +253,19 @@ def candidate_check(
         return Check(False, name, why, metrics)
     limit = _in_sample_end(ledger, now)
     if limit is None:
-        return Check(False, name, "no holdout anchor recorded: the in-sample end is unknown")
+        why = "no holdout anchor recorded: the in-sample end is unknown"
+        return Check(False, name, why, metrics)
     if adoption.data_to != limit:
         why = (
             f"the ladder's data end {adoption.data_to.isoformat()} is not the in-sample end "
             f"in force ({limit.isoformat()})"
         )
         return Check(False, name, why, metrics)
-    window = ledger.recorded_since(
-        ModelAdoption, _EPOCH, spec_hash=adoption.spec_hash, use=adoption.use, data_to=limit
-    )
-    first = sorted(window, key=lambda a: (a.recorded_at, str(a.id)))[: rule.max_ladders_per_window]
-    if adoption.id not in {a.id for a in first}:
+    rank, ladders = _window_rank(ledger, adoption)
+    if rank > rule.max_ladders_per_window:
         why = (
             f"only the first {rule.max_ladders_per_window} ladder(s) of a window count; this "
-            f"is one of {len(window)}"
+            f"is one of {ladders}"
         )
         return Check(False, name, why, metrics)
     if strategy is None or strategy.status not in _CANDIDATE_STATUSES:
@@ -284,6 +322,8 @@ def retire_check(
     status: ModelStatus,
     strategy: StrategyDefinition | None,
     models_dir: Path,
+    *,
+    rule: ModelRule | None,
 ) -> Check | None:
     """The first retirement rule that fires, or None."""
     if strategy is None or strategy.status is StrategyStatus.RETIRED:
@@ -303,19 +343,13 @@ def retire_check(
         if not verified.fire:
             return Check(True, "model.retire.artefact", f"artefact unusable: {verified.reason}")
         return None
-    own = adoption_for(ledger, art)
-    since = art.recorded_at if own is None else own.recorded_at
-    newer = [
-        a
-        for a in ledger.recorded_since(ModelAdoption, since, spec_hash=art.spec_hash, use=art.use)
-        if a.recorded_at > since and (own is None or a.id != own.id)
-    ]
-    if newer:
+    newer = _superseding(ledger, art, rule)
+    if newer is not None:
         return Check(
             True,
             "model.retire.superseded",
-            f"a newer ladder ({newer[0].recorded_at.isoformat()}) replaces it",
-            {"adoption_id": str(newer[0].id)},
+            f"a newer ladder ({newer.recorded_at.isoformat()}) replaces it",
+            {"adoption_id": str(newer.id)},
         )
     return None
 
@@ -324,9 +358,18 @@ def retire_check(
 
 
 @dataclass(frozen=True)
+class ModelAlert:
+    """What the owner is to be told; the ops job turns it into an alert."""
+
+    level: Literal["info", "critical"]
+    key: str
+    message: str
+
+
+@dataclass(frozen=True)
 class ModelRun:
     transitions: list[ModelTransition]
-    alerts: list[Alert]
+    alerts: list[ModelAlert]
     notes: list[str]
     failed: bool = False
     """A retirement of an ACTIVE model the run wanted to write was not written."""
@@ -341,9 +384,11 @@ class _Models:
     frozen: Sequence[str]
     now: datetime
     transitions: list[ModelTransition] = field(default_factory=list)
-    alerts: list[Alert] = field(default_factory=list)
+    alerts: list[ModelAlert] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     failed: bool = False
+    held: int = 0
+    """Models with no forward step because promotion is frozen."""
 
     def change(
         self, mv: ModelVersion, art: ModelArtefact, to: ModelStatus, check: Check
@@ -388,7 +433,7 @@ class _Models:
                 f"model {_label(art)} of {art.strategy_key} RETIRED ({check.rule}): "
                 f"{check.reason}. The strategy trades on its rules alone."
             )
-        self.alerts.append(Alert("critical", f"governance.model.{art.strategy_key}", text))
+        self.alerts.append(ModelAlert("critical", f"governance.model.{art.strategy_key}", text))
 
     def forward(
         self,
@@ -413,7 +458,7 @@ class _Models:
             return
         if self.change(mv, art, to, check) is not None and to is _S.ACTIVE:
             self.alerts.append(
-                Alert(
+                ModelAlert(
                     "info",
                     f"governance.model.{art.strategy_key}",
                     f"model {_label(art)} ACTIVE as the trade filter of {art.strategy_key} "
@@ -422,32 +467,39 @@ class _Models:
             )
 
     def model(self, art: ModelArtefact, records: int) -> None:
-        status = model_status(self.ledger, art.model_version_id)
-        if status is _S.RETIRED:
-            return
+        status: ModelStatus | None = None
         mv: ModelVersion | None = None
         try:
-            mv = self.ledger.get(ModelVersion, art.model_version_id)
+            mv = self.ledger.get(ModelVersion, art.model_version_id)  # first: retiring needs it
+            status = model_status(self.ledger, art.model_version_id)
+            if status is _S.RETIRED:
+                return
             if mv is None or records != 1:
                 raise ValueError(f"model {art.model_version_id}: {records} artefact records")
             strategy = self.ledger.latest(StrategyDefinition, strategy_key=art.strategy_key)
-            check = retire_check(self.ledger, art, status, strategy, self.models_dir)
+            check = retire_check(
+                self.ledger, art, status, strategy, self.models_dir, rule=self.rule
+            )
             if check is not None:
                 self.retire(mv, art, status, check)
                 return
             if self.frozen or self.rule is None:
-                why = "; ".join(self.frozen) or "the rules have no models section"
-                self.notes.append(f"{_label(art)}: stays {status.value} (frozen: {why})")
+                self.held += 1
                 return
             self.forward(mv, art, status, strategy, self.rule)
         except Exception as exc:  # fail closed: an ACTIVE model that cannot be judged retires
             self.notes.append(f"{_label(art)}: evaluation failed: {_error(exc)}")
+            if status is None:
+                try:
+                    status = model_status(self.ledger, art.model_version_id)
+                except Exception:  # unknown: it may be the ACTIVE one
+                    status = _S.ACTIVE
             if status is not _S.ACTIVE:
                 return
             if mv is None:
                 self.failed = True
                 self.alerts.append(
-                    Alert(
+                    ModelAlert(
                         "critical",
                         f"governance.model.{art.strategy_key}",
                         f"ACTIVE model {_label(art)} cannot be judged and has no model record "
@@ -479,6 +531,9 @@ def run_models(
             continue
         seen.add(art.model_version_id)
         run.model(art, counts[art.model_version_id])
+    if run.held:
+        why = "; ".join(run.frozen) or "the rules have no models section"
+        run.notes.append(f"models: {run.held} held while frozen: {why}")
     return ModelRun(run.transitions, run.alerts, run.notes, run.failed)
 
 

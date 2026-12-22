@@ -89,8 +89,9 @@ def test_model_forward_frozen_today(
         out = run(ledger, paths, NOW + hours * H)
         assert out.frozen and out.model_transitions == []
     assert model_status(ledger, built.versions["linear"].id) is S.RESEARCH
-    notes = [n for n in out.notes if "linear-filter" in n]
-    assert notes and "governance rules not signed" in notes[0]
+    notes = [n for n in out.notes if n.startswith("models: ")]
+    assert len(notes) == 1 and notes[0].startswith("models: 2 held while frozen: ")
+    assert "governance rules not signed" in notes[0]
 
 
 def test_signed_open_model_reaches_active_in_three_runs(

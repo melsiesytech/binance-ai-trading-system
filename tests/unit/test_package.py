@@ -170,6 +170,19 @@ def test_governance_and_ops_never_import_research() -> None:
     assert not (SRC / "ops" / "drift.py").exists()  # replaced by ops/governance.py
 
 
+def test_governance_never_imports_ops() -> None:
+    """ops/ drives governance/, never the other way round."""
+    files = list((SRC / "governance").rglob("*.py"))
+    assert files
+    offenders = [
+        f"{path}:{n}"
+        for path in files
+        for n in _absolute_imports(path.read_text(), _package_of(path))
+        if n == "trading_system.ops" or n.startswith("trading_system.ops.")
+    ]
+    assert offenders == []
+
+
 def test_research_import_checker_flags_bypass_forms() -> None:
     pkg = "trading_system.ops"
     for source in (
