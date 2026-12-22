@@ -340,6 +340,7 @@ def render_markdown(r: DailyReport) -> str:
 
 
 _TELEGRAM_CHANGES = 3
+_RISK_REDUCING = frozenset({"SUSPENDED", "RETIRED"})
 
 
 def telegram_summary(r: DailyReport) -> str:
@@ -347,9 +348,11 @@ def telegram_summary(r: DailyReport) -> str:
     state = (
         f"frozen ({len(frozen)} reason{'' if len(frozen) == 1 else 's'})" if frozen else "signed"
     )
-    changes = [f"{t['strategy']} {t['from']} → {t['to']} ({t['rule']})" for t in r.transitions]
+    # suspensions and retirements first (in time order), so the cut never drops one
+    ordered = sorted(r.transitions, key=lambda t: t["to"] not in _RISK_REDUCING)
+    changes = [f"{t['strategy']} {t['from']} → {t['to']} ({t['rule']})" for t in ordered]
     if len(changes) > _TELEGRAM_CHANGES:
-        changes = [*changes[-_TELEGRAM_CHANGES:], f"{len(changes) - _TELEGRAM_CHANGES} earlier"]
+        changes = [*changes[:_TELEGRAM_CHANGES], f"{len(changes) - _TELEGRAM_CHANGES} more"]
     parts = [
         f"Daily paper report {r.day}: equity {r.equity_end if r.equity_end is not None else 'n/a'}"
         f" USDT, day {_money(r.day_pnl)}, week {_money(r.week_pnl)}.",

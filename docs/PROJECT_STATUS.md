@@ -104,7 +104,7 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - No ML model: only the harness and the rule baseline (by design).
 
 ## Phase 7 implementation status (2026-12-11, merged into main from feat/phase-7-continuous-paper)
-- **Verified fact (tests):** restart recovery (bot without ledger makes no proposals and reconnects), app role cannot update/delete/truncate/alter/drop (PostgreSQL), scheduler catch-up and restart behaviour, Telegram send-only and token never logged, health checks, SQLite backup consistency, ledger dump/restore with the real sidecar script, daily report numbers at the Cairo day boundary, drift pause/clear and its effect on dry-run evidence.
+- **Verified fact (tests):** restart recovery (bot without ledger makes no proposals and reconnects), app role cannot update/delete/truncate/alter/drop (PostgreSQL), scheduler catch-up and restart behaviour, Telegram send-only and token never logged, health checks, SQLite backup consistency, ledger dump/restore with the real sidecar script, daily report numbers at the Cairo day boundary. (The drift pause/clear and its tests were removed in Phase 11: the governance job replaced it, D-39.)
 - **Not verified here:** Docker Desktop autostart, Windows sleep behaviour and real Telegram delivery (owner's PC); the 8-week dry-run itself (starts after a promotion).
 - **Owner decisions:** PC now, server later (D-03); drift → pause entries and alert (D-39). Provisional ops values in D-38.
 
@@ -130,7 +130,7 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Verified fact (tests in the build environment):** the status state machine and transition records, rule signature and freeze reasons, suspension, reinstatement and retirement rules, the hourly ops job, owner commands, rulebook and signing refusals, the research evidence job, the library in the daily report.
 - **Verified fact (measured):** the replay of the suspension rule misses its targets (seed 0: 61 detections, target at least 80; 58 false suspensions, target at most 10; seeds 1 to 4 also fail). Gate calibration still fails (D-42).
 - **Consequence:** neither the gate nor the governance rules can be signed; nothing is promoted and every strategy stays DRAFT.
-- **Open questions (owner):** D-82 (replay), D-42 (gate calibration), D-85 (risk-reducing changes while unsigned); to confirm: D-44 (system comparison deferred), D-75 (owner promote without the governance signature).
+- **Open questions (owner):** D-82 (replay), D-42 (gate calibration), D-85 (risk-reducing changes while unsigned); to confirm: D-44 (system comparison deferred). D-75 changed in the final review: the owner's `strategy promote` now needs the governance signature too (verified fact).
 - **Not verified:** Docker images and config mounts (CI has not run; no Docker here), real data, the owner's PC (runbook §11). Nothing here shows that any strategy is profitable.
 
 ## Next milestone

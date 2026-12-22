@@ -457,7 +457,9 @@ def test_insufficient_perturbation_bound_is_null_and_fails_closed(
     report = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
     (entry,) = [p for p in report["perturbations"] if p["params"] == short]
     assert entry["bound"] is None
-    inputs = gate_inputs_from(report, ledger, gate_cfg, Decimal("0.05"), params=params)
+    inputs = gate_inputs_from(
+        report, ledger, gate_cfg, Decimal("0.05"), params=params, allowlist=None
+    )
     assert sum(1 for b in inputs.perturbation_bounds if math.isnan(b)) == 1
     check = next(c for c in report["gate_v2"]["checks"] if c["check"] == "perturbations")
     assert check["passed"] is False and check["measured"] is None  # NaN written as null
@@ -730,7 +732,9 @@ def test_windows_use_the_gate_window_months_and_match_promotion(
     # 2024-01-01 .. 2026-06-13 in 6-month windows
     assert len(report["windows"]) == 5
     item = load_registry(ROOT / "config" / "strategies")["trend-pullback"]
-    inputs = gate_inputs_from(report, ledger, six, Decimal("0.05"), params=item.params)
+    inputs = gate_inputs_from(
+        report, ledger, six, Decimal("0.05"), params=item.params, allowlist=None
+    )
     assert inputs.windows_r == [w["expectancy_r"] for w in report["windows"]]
 
 

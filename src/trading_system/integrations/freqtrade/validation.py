@@ -1005,7 +1005,15 @@ def run_validation(
     # the trials above name this report: it is written whatever the gate evaluation does
     try:
         inputs = gate_inputs_from(
-            report, ledger, gate, risk_dd, params=item.params, system_comparison_pending=pending
+            report,
+            ledger,
+            gate,
+            risk_dd,
+            params=item.params,
+            # the backtest's own pairs (the guarded config's allowlist): only a parity check
+            # over exactly them counts, as promotion judges it with pairs.json
+            allowlist=list(base_config["exchange"]["pair_whitelist"]),
+            system_comparison_pending=pending,
         )
         verdict = evaluate_gate(inputs, gate, risk_dd)
         gate_v2 = _finite({"verdict": verdict.verdict.value, "checks": verdict.checks})

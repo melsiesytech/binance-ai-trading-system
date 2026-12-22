@@ -17,12 +17,16 @@ from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.governance import StrategyTransition
 from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
-from trading_system.governance.states import RuleStamp, TransitionRefused, apply_transition
+from trading_system.governance.states import (
+    FORCED,
+    RELEASED,
+    RuleStamp,
+    TransitionRefused,
+    apply_transition,
+)
 from trading_system.persistence.ledger import Ledger, StaleState
 from trading_system.risk import controls
 
-FORCED = "governance.forced"
-RELEASED = "governance.released"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _US = timedelta(microseconds=1)
 _REASON_MAX = 500  # StrategyTransition.reason

@@ -7,16 +7,20 @@ belong to the current spec hash. ``suspensions`` counts that spec's suspensions,
 retirement rule does. ``by_market_state`` is by strategy key. Only selecting trials are
 shown: a perturbed or cost-stress run is not the strategy's result. The dry-run numbers
 are every closed dry-run trade of the spec, over all its periods in PAPER; the suspension
-rule judges only those since the newest entry."""
+rule judges only those since the newest entry. A note is one line; a database error is
+named by its type only (its text can hold the query and connection details)."""
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import GovernanceEvidence, StrategyTransition
@@ -75,11 +79,22 @@ def governance_header(
     }
 
 
+def _note(text: str) -> str:
+    """One line, at most ``_NOTE_MAX`` characters."""
+    return " ".join(text.split())[:_NOTE_MAX]
+
+
+def _failure(exc: BaseException) -> str:
+    if isinstance(exc, SQLAlchemyError):
+        return type(exc).__name__
+    return f"{type(exc).__name__}: {exc}"
+
+
 def _attempt[T](notes: list[str], label: str, read: Callable[[], T]) -> T | None:
     try:
         return read()
     except Exception as exc:  # fail soft: a view, it decides nothing
-        notes.append(f"{label} unreadable: {type(exc).__name__}: {exc}"[:_NOTE_MAX])
+        notes.append(_note(f"{label} unreadable: {_failure(exc)}"))
         return None
 
 
@@ -131,7 +146,7 @@ def _parity(
         return None
     verdict = confirm_check(check, gate)
     if not verdict.metrics:
-        notes.append(f"parity: {verdict.reason}"[:_NOTE_MAX])
+        notes.append(_note(f"parity: {verdict.reason}"))
     return {
         "passed": verdict.fire,
         "match_share": verdict.metrics.get("match_share"),
@@ -142,8 +157,12 @@ def _parity(
 
 def _gate_verdict(directory: Path, key: str, spec: str, notes: list[str]) -> str | None:
     """``gate_v2.verdict`` of the newest (by name) schema-2 report of ``spec``. An
-    unreadable report of this strategy that is newer leaves the verdict unknown."""
-    for path in sorted(directory.glob(f"{key}-*.json"), key=lambda p: p.name, reverse=True):
+    unreadable report of this strategy that is newer leaves the verdict unknown. Only names
+    ``<key>-<version>-<YYYYmmddTHHMMSS>.json`` (as ``validate`` writes them) are this
+    strategy's: ``<key>-*`` would also match a longer key."""
+    name = re.compile(rf"{re.escape(key)}-\d+\.\d+\.\d+-\d{{8}}T\d{{6}}\.json")
+    mine = [p for p in directory.glob(f"{key}-*.json") if name.fullmatch(p.name)]
+    for path in sorted(mine, key=lambda p: p.name, reverse=True):
         try:
             data = json.loads(path.read_bytes())
             if not isinstance(data, dict):
@@ -152,7 +171,7 @@ def _gate_verdict(directory: Path, key: str, spec: str, notes: list[str]) -> str
                 continue
             return str(data["gate_v2"]["verdict"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            notes.append(f"report {path.name} unreadable: {type(exc).__name__}"[:_NOTE_MAX])
+            notes.append(_note(f"report {path.name} unreadable: {type(exc).__name__}"))
             return None
     return None
 
@@ -170,6 +189,7 @@ def _row(
     allowlist: Sequence[str] | None,
     gate: ParityGate | None,
     outcomes: list[TradeOutcome] | None,
+    trials: list[ResearchTrial] | None,
     notes: list[str],
 ) -> LibraryRow:
     def transitions() -> list[StrategyTransition]:  # newest first
@@ -179,14 +199,10 @@ def _row(
     spec = _attempt(notes, "spec hash", lambda: identity(ledger, d))
     family = _attempt(notes, "family", lambda: family_of(key))
     count = None
-    if family is not None:
+    if family is not None and trials is not None:
         # earlier trials are filed under the key itself (as the gate counts them)
         names = {key, family}
-        count = _attempt(
-            notes,
-            "family trials",
-            lambda: sum(t.family in names for t in selecting_trials(ledger)),
-        )
+        count = sum(t.family in names for t in trials)
     suspensions = dry = mean = trial = parity = verdict = reference = None
     if spec is not None:
         if history is not None:
@@ -247,6 +263,7 @@ def library_view(
     pair allowlist) and ``parity_gate`` are None when unusable: parity is then not judged."""
     shared: list[str] = []
     outcomes = _attempt(shared, "closed trades", lambda: trade_outcomes(ledger))
+    trials = _attempt(shared, "family trials", lambda: selecting_trials(ledger))  # read once
     out: list[LibraryRow] = []
     for key in keys:
         notes = list(shared)
@@ -254,9 +271,11 @@ def library_view(
             d = ledger.latest(StrategyDefinition, strategy_key=key)
             if d is None:
                 continue
-            row = _row(ledger, key, d, validation_dir, allowlist, parity_gate, outcomes, notes)
+            row = _row(
+                ledger, key, d, validation_dir, allowlist, parity_gate, outcomes, trials, notes
+            )
         except Exception as exc:  # fail soft
-            notes.append(f"strategy unreadable: {type(exc).__name__}: {exc}"[:_NOTE_MAX])
+            notes.append(_note(f"strategy unreadable: {_failure(exc)}"))
             row = LibraryRow(key=key, notes=notes)
         out.append(row)
     return out

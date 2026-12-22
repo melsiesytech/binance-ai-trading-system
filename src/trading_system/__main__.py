@@ -205,7 +205,9 @@ def _demote(
     ledger: Ledger, key: str, to: Literal["SUSPENDED", "RETIRED"], reason: str, now: datetime
 ) -> dict[str, str]:
     """The owner's forced demotion, and the strategy's row afterwards. A suspension of an
-    already SUSPENDED strategy writes no new row, only the force."""
+    already SUSPENDED strategy writes no new row, only the force: ``held`` then names the
+    ``governance.forced`` event recorded (the rules never reinstate it until ``release``)."""
+    from trading_system.domain.events import SystemEvent
     from trading_system.domain.intelligence import StrategyDefinition
     from trading_system.governance import owner
     from trading_system.integrations.freqtrade.launch import _config_dir
@@ -215,11 +217,14 @@ def _demote(
             "RETIRED is permanent for this spec: it can never be promoted again.",
             file=sys.stderr,
         )
-    owner.demote(ledger, key, to, reason, now, _rule_stamp(ledger, _config_dir()))
+    done = owner.demote(ledger, key, to, reason, now, _rule_stamp(ledger, _config_dir()))
     row = ledger.latest(StrategyDefinition, strategy_key=key)
     if row is None:  # unreachable: demote refuses an unknown strategy
         raise RuntimeError(f"no ledger row for {key}")
-    return {"strategy": row.strategy_key, "version": row.version, "status": row.status.value}
+    out = {"strategy": row.strategy_key, "version": row.version, "status": row.status.value}
+    if isinstance(done, SystemEvent):
+        out["held"] = done.kind
+    return out
 
 
 def _governance_owner(args: argparse.Namespace) -> int:
@@ -311,7 +316,14 @@ def _strategy(args: argparse.Namespace) -> int:
             to: Literal["SUSPENDED", "RETIRED"] = (
                 "SUSPENDED" if args.strategy_command == "suspend" else "RETIRED"
             )
-            print(json.dumps(_demote(ledger, args.key, to, args.reason, now)))
+            try:
+                demoted = _demote(ledger, args.key, to, args.reason, now)
+            except TransitionRefused:
+                raise
+            except Exception as exc:  # type name only: never the URL (as `governance demote`)
+                print(json.dumps({"error": f"not written: {type(exc).__name__}"}))
+                return 1
+            print(json.dumps(demoted))
             return 0
     except (pr.PromotionRefused, TransitionRefused) as exc:
         print(json.dumps({"refused": exc.reasons}))
@@ -438,9 +450,9 @@ def _governance_run_once() -> int:
         return 1
     ledger, engine = opened
     try:
-        result = run_once(
+        result = run_once(  # an unreadable registry still evaluates the live strategies
             ledger,
-            _keys(config_dir),
+            lambda: _keys(config_dir),
             GovernancePaths(config_dir, REPORTS_ROOT),
             datetime.now(UTC),
         )
@@ -2136,6 +2148,7 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
     from trading_system.evidence.gate import load_gate
     from trading_system.governance.rules import load_rules
     from trading_system.governance.states import identity
+    from trading_system.integrations.freqtrade.guard import load_allowlist  # pure Python
     from trading_system.research import governance as gov
     from trading_system.research.config import load_research_data_config
     from trading_system.research.screener.trials import in_sample_end
@@ -2203,6 +2216,7 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
             forward,
             parity,
             every_days,
+            allowlist=lambda: load_allowlist(config_dir / "freqtrade" / "pairs.json"),
         )
         return job(now)
 

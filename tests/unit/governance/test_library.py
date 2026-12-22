@@ -7,11 +7,13 @@ import json
 import shutil
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import (
@@ -232,11 +234,10 @@ def test_library_parity_recomputes_passed(ledger: Ledger, tmp_path: Path) -> Non
 
 
 def test_library_shows_owner_forced(ledger: Ledger, tmp_path: Path) -> None:
-    d = strategy(ledger, StrategyStatus.PAPER)
+    strategy(ledger, StrategyStatus.PAPER)
     owner.demote(ledger, KEY, "SUSPENDED", "mine", T0 + H, STAMP)
     [row] = view(ledger, tmp_path)
     assert row.owner_forced and row.last_rule == "owner.suspended"
-    assert d.id is not None
 
 
 def test_library_tolerates_unreadable_report(ledger: Ledger, tmp_path: Path) -> None:
@@ -296,6 +297,57 @@ def test_library_ignores_non_selecting_runs(ledger: Ledger, tmp_path: Path) -> N
     [row] = view(ledger, tmp_path)
     assert row.latest_trial is not None and row.latest_trial["trades"] == 40
     assert "TREND_UP" in row.by_market_state
+
+
+def test_library_notes_collapse_whitespace_and_name_database_errors_only(
+    ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review F8: a note is one line; a database error shows its type only (its text
+    can hold the query and connection details)."""
+    strategy(ledger)
+
+    def multiline(_: Any) -> Any:
+        raise ValueError("first line\n   second\tline  ")
+
+    def database(*_: Any) -> Any:
+        raise OperationalError("SELECT * FROM x", {}, Exception("postgresql://u:pw@db/ledger"))
+
+    monkeypatch.setattr(lib, "selecting_trials", multiline)
+    monkeypatch.setattr(lib, "_latest_trial", database)
+    [row] = view(ledger, tmp_path)
+    assert "family trials unreadable: ValueError: first line second line" in row.notes
+    assert "latest trial unreadable: OperationalError" in row.notes
+    assert not any("pw@" in n or "SELECT" in n or "\n" in n for n in row.notes)
+
+
+def test_library_reads_selecting_trials_once(
+    ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy(ledger)
+    trial(ledger)
+    calls: list[int] = []
+    real = lib.selecting_trials
+
+    def counted(led: Ledger) -> Any:
+        calls.append(1)
+        return real(led)
+
+    monkeypatch.setattr(lib, "selecting_trials", counted)
+    rows = view(ledger, tmp_path, keys=(KEY, KEY, "nobody"))
+    assert [r.family_selecting_trials for r in rows] == [1, 1] and calls == [1]
+
+
+def test_library_reports_of_a_longer_key_are_not_this_strategys(
+    ledger: Ledger, tmp_path: Path
+) -> None:
+    """Final review F10: ``trend-pullback-*`` also matches ``trend-pullback-fast-...``; only
+    ``<key>-<version>-<stamp>.json`` names are this strategy's reports."""
+    strategy(ledger)
+    validation_report(tmp_path, "20250101T000000", "PASS")
+    other = tmp_path / f"{KEY}-fast-{ITEM.definition.version}-20270101T000000.json"
+    other.write_text("{not json")
+    [row] = view(ledger, tmp_path)
+    assert row.gate_verdict == "PASS" and not any("unreadable" in n for n in row.notes)
 
 
 # --- the daily report ---------------------------------------------------------------------
@@ -370,6 +422,31 @@ def test_telegram_mentions_frozen_and_suspension(ledger: Ledger, tmp_path: Path)
     assert "Governance: frozen (2 reasons)" in text
     assert f"{KEY} PAPER → SUSPENDED (suspend.parity)" in text
     assert "drift" not in text and len(text) <= 1000
+
+
+def test_telegram_keeps_suspensions_and_retirements_before_the_cut(
+    ledger: Ledger, tmp_path: Path
+) -> None:
+    """Final review F10: with more than three changes, every suspension and retirement is
+    named first; the cut drops forward steps."""
+    strategy(ledger)
+    base = report(ledger, tmp_path, [])
+
+    def change(key: str, frm: str, to: str, rule: str) -> dict[str, str]:
+        return {"strategy": key, "from": frm, "to": to, "rule": rule}
+
+    changes = [
+        change("a", "PAPER", "SUSPENDED", "suspend.data"),
+        change("b", "DRAFT", "SCREENED", "screen.trial"),
+        change("c", "SCREENED", "CONFIRMED", "confirm.parity"),
+        change("d", "BACKTESTED", "SCREENED", "screen.trial"),
+        change("e", "SUSPENDED", "RETIRED", "retire.count"),
+    ]
+    text = telegram_summary(replace(base, transitions=changes))
+    assert "a PAPER → SUSPENDED (suspend.data)" in text
+    assert "e SUSPENDED → RETIRED (retire.count)" in text
+    assert "2 more" in text
+    assert text.index("a PAPER") < text.index("e SUSPENDED") < text.index("b DRAFT")
 
 
 # --- CLI ---------------------------------------------------------------------------------

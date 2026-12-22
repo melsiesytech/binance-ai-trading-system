@@ -11,20 +11,20 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from test_ledger import T0, build_chain
-from test_promotion_flow import APPROVED, promote, write_report
+from test_promotion_flow import APPROVED, STAMP, promote, write_report
 from test_promotion_flow import T0 as PROMOTION_T0
 from test_promotion_flow import seed as seed_confirmed
 
 from trading_system.config.safety import SafetySettings
 from trading_system.domain.decisions import RiskCheckResult, RiskDecision
 from trading_system.domain.enums import PositionStatus, RiskOutcome
+from trading_system.governance import owner
 from trading_system.ops.alerts import Alerter, CheckState, LogSink
 from trading_system.ops.config import load_ops_config
 from trading_system.ops.report import daily_report, render_markdown, telegram_summary
 from trading_system.ops.service import Layout, build
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
-from trading_system.strategies import promotion as pr
 
 ROOT = Path(__file__).resolve().parents[2]
 CAIRO = ZoneInfo("Africa/Cairo")
@@ -152,7 +152,7 @@ def test_dry_run_clock_starts_at_paper(ledger: Ledger, tmp_path: Path) -> None:
 
     day, md = clock(at + timedelta(days=2))
     assert day == 3 and "dry-run day 3 of 56" in md
-    pr.suspend(ledger, "trend-pullback", "x", at + timedelta(days=3))
+    owner.demote(ledger, "trend-pullback", "SUSPENDED", "x", at + timedelta(days=3), STAMP)
     day, md = clock(at + timedelta(days=4))
     assert day is None and "No PAPER strategy" in md
 

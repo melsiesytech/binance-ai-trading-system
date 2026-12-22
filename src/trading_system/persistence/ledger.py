@@ -15,7 +15,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from sqlalchemy import JSON, Connection, Engine, Table, and_, insert, or_, select, text
@@ -23,9 +23,10 @@ from sqlalchemy.exc import IntegrityError
 
 from trading_system.data.quality import timeframe_delta
 from trading_system.domain.decisions import Opportunity, RiskDecision, TradeProposal
-from trading_system.domain.enums import PositionStatus
+from trading_system.domain.enums import PositionStatus, StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Position
+from trading_system.domain.governance import StrategyTransition
 from trading_system.domain.intelligence import (
     LIVE_STATUSES,
     FeatureSnapshot,
@@ -51,16 +52,30 @@ class StaleState(ValueError):
 
 
 @dataclass(frozen=True)
+class OwnerHold:
+    """The SUSPENDED row ``row_id`` that a change leaves must not be held by the owner: it is
+    held when an owner transition into it, or a ``force_kind`` event naming it
+    (``payload.definition_id``), is not followed by a ``release_kind`` event naming it."""
+
+    row_id: uuid.UUID
+    force_kind: str
+    release_kind: str
+
+
+@dataclass(frozen=True)
 class LiveGuard:
     """Checked inside the write of a strategy row entering PAPER: no other strategy's newest
-    row is live (PAPER or legacy VALIDATED: one live strategy at a time), and the newest
-    event of ``stop_kinds`` (set, cleared) is not the set one (the kill switch is off)."""
+    row is live (PAPER or legacy VALIDATED: one live strategy at a time), the newest
+    event of ``stop_kinds`` (set, cleared) is not the set one (the kill switch is off), and,
+    with ``hold``, the row it leaves is not held by the owner."""
 
     stop_kinds: tuple[str, str]
+    hold: OwnerHold | None = None
 
 
 LIVE_TAKEN = "another strategy is PAPER or VALIDATED (one live strategy at a time)"
 KILL_SWITCH_ON = "kill switch is on"
+OWNER_HELD = "the suspension is held by the owner (governance release first)"
 _LIVE_LOCK = "strategy.live"
 
 
@@ -90,6 +105,11 @@ def _table(model: type[Record]) -> Table:
         return Base.metadata.tables[TABLE_FOR[model]]
     except KeyError:
         raise TypeError(f"{model.__name__} is not a ledger record") from None
+
+
+def _aware(at: datetime) -> datetime:
+    """A stored time as UTC (SQLite returns it without a zone)."""
+    return at.replace(tzinfo=UTC) if at.tzinfo is None else at
 
 
 def to_row(item: Record) -> dict[str, Any]:
@@ -218,6 +238,38 @@ class Ledger:
         ).scalar()
         if kind == guard.stop_kinds[0]:
             raise StaleState(KILL_SWITCH_ON)
+        if guard.hold is not None and Ledger._held(conn, guard.hold):
+            raise StaleState(OWNER_HELD)
+
+    @staticmethod
+    def _held(conn: Connection, hold: OwnerHold) -> bool:
+        """Whether ``hold.row_id`` is held by the owner, read inside the write."""
+        named = str(hold.row_id)
+        events = _table(SystemEvent)
+        marks: dict[str, list[datetime]] = {hold.force_kind: [], hold.release_kind: []}
+        rows = conn.execute(
+            select(events.c.kind, events.c.occurred_at, events.c.payload).where(
+                events.c.kind.in_([hold.force_kind, hold.release_kind])
+            )
+        )
+        for kind, at, payload in rows:
+            if isinstance(payload, dict) and payload.get("definition_id") == named:
+                marks[kind].append(_aware(at))
+        changes = _table(StrategyTransition)
+        owner_into = conn.execute(
+            select(changes.c.recorded_at, changes.c.to_status).where(
+                changes.c.definition_id == hold.row_id, changes.c.trigger == "owner"
+            )
+        )
+        forced = marks[hold.force_kind] + [
+            _aware(at)
+            for at, status in owner_into
+            if str(getattr(status, "value", status)) == StrategyStatus.SUSPENDED.value
+        ]
+        if not forced:
+            return False
+        newest = max(forced)
+        return not any(at > newest for at in marks[hold.release_kind])
 
     def get(self, model: type[R], record_id: uuid.UUID) -> R | None:
         table = _table(model)

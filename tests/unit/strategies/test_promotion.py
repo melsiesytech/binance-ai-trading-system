@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from trading_system.domain.enums import StrategyStatus
-from trading_system.domain.governance import GovernanceEvidence, trades_digest
+from trading_system.domain.governance import REFERENCE_ENGINE, GovernanceEvidence, trades_digest
 from trading_system.domain.research import HoldoutAccess, ParityCheck
 from trading_system.evidence.gate import GateConfig, load_gate
 from trading_system.evidence.inputs import perturbations
@@ -28,6 +28,7 @@ ITEM = load_registry(ROOT / "config/strategies")["trend-pullback"]
 T0 = datetime(2026, 12, 11, tzinfo=UTC)
 RISK_DD = Decimal("0.05")
 RISK_PER_TRADE = Decimal("0.0025")
+ALLOW = ["BTC/USDT", "ETH/USDT"]  # the full pair allowlist promotion is given
 SHIPPED = load_gate(ROOT / "config/intelligence/gate.yaml")
 SIGNED = SHIPPED.model_copy(
     update={
@@ -159,6 +160,7 @@ def parity(ledger: Ledger, spec: str) -> None:
                 "expectancy_screener_r": 0.2,
                 "expectancy_freqtrade_r": 0.2,
                 "expectancy_diff_r": 0.0,
+                "pairs": list(ALLOW),  # the full allowlist (final review F4)
             },
             report_path="/nowhere/parity.json",
             report_sha256="e" * 64,
@@ -179,10 +181,10 @@ def reference(ledger: Ledger, spec: str) -> GovernanceEvidence:
             data_from=T0 - timedelta(days=300),
             data_to=T0,
             costs={},
-            pairs=["BTC/USDT"],
+            pairs=list(ALLOW),
             trades=trades,
             trades_sha256=trades_digest(trades),
-            engine_version="test",
+            engine_version=REFERENCE_ENGINE,
         )
     )
 
@@ -200,6 +202,7 @@ def refusals(r: dict[str, Any], ledger: Ledger, cfg: GateConfig = SIGNED, **kw: 
         ledger,
         kw.get("risk_dd", RISK_DD),
         kw.get("risk_per_trade", RISK_PER_TRADE),
+        allowlist=kw.get("allowlist", ALLOW),
     )
 
 

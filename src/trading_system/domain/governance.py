@@ -27,6 +27,12 @@ if TYPE_CHECKING:
     from trading_system.evidence.stats import TradeR
 
 _TRADE_KEYS = {"pair", "closed", "r"}
+REFERENCE_ENGINE = "screener 10.1/governance 11.0"
+"""The ``engine_version`` the research image records on ``GovernanceEvidence`` (its screener
+version and the governance code version). A one-slot reference computed by another engine is
+not used for promotion or reinstatement (it still bounds a suspension). Defined here so the
+trading path can check it without importing research code; research uses this constant and
+a test ties it to ``SCREENER_VERSION``."""
 
 
 class StrategyTransition(Record):

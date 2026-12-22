@@ -458,12 +458,18 @@ class PipelineProposalSource:
         )
 
     def _strategies(self, now: datetime) -> dict[str, StrategyDefinition]:
+        """The newest ledger row of each registry strategy: it carries any status change made
+        since start-up. A newest row of another code or config than this process loaded
+        (another writer recorded a changed strategy; D-86) is returned with ``enabled`` off,
+        in memory only: it is not eligible, has no evidence and the risk engine refuses it."""
         definitions = self._definitions or self.sync_strategies(now)
-        # the newest row carries any status change the owner recorded since start-up
-        return {
-            k: self._ledger.latest(StrategyDefinition, strategy_key=k) or d
-            for k, d in definitions.items()
-        }
+        rows: dict[str, StrategyDefinition] = {}
+        for k, d in definitions.items():
+            row = self._ledger.latest(StrategyDefinition, strategy_key=k) or d
+            if row.id != d.id and not self._same(row, self._registry[k]):
+                row = row.model_copy(update={"enabled": False})
+            rows[k] = row
+        return rows
 
     def current_registry(self, now: datetime) -> dict[str, RegistryItem]:
         """The registry with each strategy's CURRENT ledger row: the status the owner set

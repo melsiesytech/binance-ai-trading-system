@@ -1,7 +1,10 @@
 """The autonomous governance job (Phase 11; replaces the D-39 drift pause).
 
-Every run, for each registry strategy, the risk-reducing steps come first and always run,
-signed or not (spec 6.5):
+Every run evaluates the registry strategies and every strategy whose newest ledger row is
+live (PAPER, legacy VALIDATED) or SUSPENDED, also when its key left the registry or the
+registry cannot be read (``strategy_keys``; an unreadable registry is the persisting
+condition ``governance.registry``). For each, the risk-reducing steps come first and always
+run, signed or not (spec 6.5):
 
 1. a live (PAPER, legacy VALIDATED) strategy is suspended when a suspension rule fires under
    any usable rule set (the current file and the last signed set), when the rules are
@@ -15,10 +18,12 @@ refused blocks every forward step of that strategy in the same run, and is repor
 persisting condition (``GovernanceRun.conditions``) that the ops ``Alerter`` de-duplicates.
 
 Only then, and only when ``freeze_reasons`` is empty (governance rules signed, gate signed and
-calibrated, kill switch off), may one forward step run per strategy: DRAFT/BACKTESTED ->
-SCREENED, SCREENED -> CONFIRMED, CONFIRMED -> PAPER (through ``check_promotion``), or
-SUSPENDED -> PAPER on forward evidence. The write into PAPER re-checks, inside its
-transaction, that no other strategy is live and the kill switch is off.
+calibrated, kill switch off), may one forward step run per registry strategy: DRAFT/BACKTESTED
+-> SCREENED, SCREENED -> CONFIRMED, CONFIRMED -> PAPER (through ``check_promotion``), or
+SUSPENDED -> PAPER on forward evidence (a forward test at gate.yaml's current stress
+multipliers, and a one-slot reference of the current engine over the current allowlist). The
+write into PAPER re-checks, inside its transaction, that no other strategy is live, the kill
+switch is off and, for a reinstatement, that the owner does not hold the suspension.
 
 The job never creates, sizes or approves a trade, never writes ``config/``, and every
 statistic is recomputed here from raw per-trade R. Fail closed: anything doubtful means no
@@ -59,6 +64,7 @@ from trading_system.governance.decisions import (
     suspension_checks,
 )
 from trading_system.governance.library import LibraryRow, governance_header, library_view
+from trading_system.governance.provenance import forward_mismatch, reference_mismatch
 from trading_system.governance.states import (
     RuleStamp,
     TransitionRefused,
@@ -88,7 +94,9 @@ _REASON_MAX = 300
 SUSPENDED_KIND = "strategy.suspended"
 RETIRED_KIND = "strategy.retired"
 RULES_CONDITION = "governance.rules"
+REGISTRY_CONDITION = "governance.registry"
 _DONE = frozenset({StrategyStatus.SUSPENDED, StrategyStatus.RETIRED})
+_HELD = frozenset({StrategyStatus.SUSPENDED})
 REINSTATED_KIND = "strategy.reinstated"
 _FORWARD_KIND = {
     StrategyStatus.SCREENED: "strategy.screened",
@@ -196,6 +204,8 @@ class _Run:
     failed: bool = False
     blocked: set[str] = field(default_factory=set)
     """Keys whose risk-reducing step failed or was refused in this run: no forward step."""
+    registry: frozenset[str] = frozenset()
+    """The registry keys: only they may take a forward step (the bot loads only them)."""
     _outcomes: list[TradeOutcome] | None = None
     _allowlist: list[str] | None = None
 
@@ -495,6 +505,7 @@ class _Run:
                 self.ledger,
                 risk.max_drawdown,
                 risk.risk_per_trade,
+                allowlist=self.allowlist(),
             )
             if reasons:
                 self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {'; '.join(reasons)}")
@@ -526,8 +537,13 @@ class _Run:
             return
         ref = self.reference(spec)
         reference_r = [] if ref is None else [t.r for t in ref.trade_rs()]
-        if not reference_r or not all(math.isfinite(r) for r in reference_r):
-            self.notes.append(f"{d.strategy_key}: stays SUSPENDED (no usable one-slot reference)")
+        # another engine or pair set counts as missing here (suspension still uses it)
+        mismatch = None if ref is None else reference_mismatch(ref, self.allowlist())
+        if mismatch or not reference_r or not all(math.isfinite(r) for r in reference_r):
+            why = "" if mismatch is None else f": the newest was {mismatch}"
+            self.notes.append(
+                f"{d.strategy_key}: stays SUSPENDED (no usable one-slot reference{why})"
+            )
             return
         since = suspension.recorded_at
         forward = next(
@@ -543,6 +559,12 @@ class _Run:
         if forward is None:
             self.notes.append(f"{d.strategy_key}: stays SUSPENDED (no forward test since {since})")
             return
+        if self.gate is None:  # checked by forward(); never reinstate without it
+            return
+        stale = forward_mismatch(forward, self.gate.in_sample)
+        if stale is not None:
+            self.notes.append(f"{d.strategy_key}: stays SUSPENDED (forward test unusable: {stale})")
+            return
         if not self.sets or len(self.sets) > 2:
             self.notes.append(f"{d.strategy_key}: stays SUSPENDED (no usable rule sets)")
             return
@@ -551,8 +573,13 @@ class _Run:
             self.sets[0].reinstatement,
             self.sets[1].reinstatement if len(self.sets) > 1 else None,
         )
-        # read again: the owner may have forced the suspension while the test ran
-        if not may_reinstate(check, owner_forced=owner.owner_forced(self.ledger, d)):
+        # read again: the owner may have forced the suspension while the test ran (the write
+        # checks it once more inside its transaction)
+        forced = owner.owner_forced(self.ledger, d)
+        if forced:
+            self.notes.append(f"{d.strategy_key}: stays SUSPENDED (suspended by the owner)")
+            return
+        if not may_reinstate(check, owner_forced=forced):
             self.notes.append(f"{d.strategy_key}: stays SUSPENDED ({check.reason})")
             return
         evidence = {
@@ -591,6 +618,9 @@ class _Run:
         if d is not start or self.frozen or key in self.blocked:
             # at most one change per strategy and run; nothing forward while frozen or after a
             # risk-reducing step failed or was refused
+            return
+        if key not in self.registry:
+            self.notes.append(f"{key}: not in the registry (risk-reducing steps only)")
             return
         try:
             self.forward(d, spec)
@@ -661,15 +691,57 @@ def library_rows(ledger: Ledger, keys: Sequence[str], paths: GovernancePaths) ->
     )
 
 
+def _read_registry(registry: Callable[[], Sequence[str]]) -> tuple[list[str], str | None]:
+    try:
+        return list(dict.fromkeys(registry())), None
+    except Exception as exc:  # the ledger keys are still evaluated
+        return [], _error(exc)
+
+
+def _with_held(ledger: Ledger, listed: Sequence[str]) -> list[str]:
+    newest: dict[str, StrategyStatus] = {}
+    for row in ledger.recorded_since(StrategyDefinition, _EPOCH):  # newest first
+        newest.setdefault(row.strategy_key, row.status)
+    held = {k for k, status in newest.items() if status in LIVE_STATUSES or status in _HELD}
+    return [*listed, *sorted(held - set(listed))]
+
+
+def strategy_keys(
+    ledger: Ledger, registry: Callable[[], Sequence[str]]
+) -> tuple[list[str], str | None]:
+    """The registry keys, then every other key whose newest ledger row is live or SUSPENDED
+    (sorted), so a live strategy is always evaluated. If the registry cannot be read, the
+    ledger keys alone and why. An unreadable ledger raises."""
+    listed, error = _read_registry(registry)
+    return _with_held(ledger, listed), error
+
+
 def run_once(
-    ledger: Ledger, keys: Sequence[str], paths: GovernancePaths, now: datetime
+    ledger: Ledger,
+    keys: Sequence[str] | Callable[[], Sequence[str]],
+    paths: GovernancePaths,
+    now: datetime,
 ) -> GovernanceRun:
-    """One governance pass over ``keys``. An unreadable ledger raises (nothing can be judged
+    """One governance pass. ``keys`` are the registry keys (or a callable that reads them);
+    every live or SUSPENDED ledger strategy is evaluated too (``strategy_keys``), but only
+    registry keys may take a forward step. An unreadable ledger raises (nothing can be judged
     or written); unusable gate or risk files only freeze promotion."""
+    listed, registry_error = _read_registry(keys if callable(keys) else (lambda: keys))
+    names = _with_held(ledger, listed)
     freeze = current_freeze(ledger, paths)
     state, gate, risk, frozen = freeze.state, freeze.gate, freeze.risk, freeze.frozen
     sets = risk_rule_sets(state)
     run = _Run(ledger, paths, now, state, sets, gate, risk, frozen, gr.stamp(state, gate))
+    if registry_error is None:
+        run.registry = frozenset(listed)
+        run.conditions[REGISTRY_CONDITION] = CheckState("ok", "ok")
+    else:
+        run.failed = True
+        run.conditions[REGISTRY_CONDITION] = CheckState(
+            "critical",
+            f"strategy registry unreadable ({registry_error}): only live and SUSPENDED "
+            "strategies are evaluated, and nothing moves forward.",
+        )
     if not sets:
         run.conditions[RULES_CONDITION] = CheckState(
             "critical",
@@ -684,7 +756,7 @@ def run_once(
         )
     else:
         run.conditions[RULES_CONDITION] = CheckState("ok", "ok")
-    for key in keys:
+    for key in names:
         run.strategy(key)
         run.conditions.setdefault(f"governance.check.{key}", CheckState("ok", "ok"))
     return GovernanceRun(run.transitions, frozen, run.notes, run.alerts, run.failed, run.conditions)
@@ -696,11 +768,12 @@ def governance_job(
     paths: GovernancePaths,
     observe: Callable[[str, CheckState, datetime], None] | None = None,
 ) -> Callable[[datetime], JobResult]:
-    """``observe`` (the ops ``Alerter.observe``) receives the run's persisting conditions, so
-    each is alerted once per repeat window; without it they become alerts of this run."""
+    """``keys`` reads the registry keys on every run (``run_once``). ``observe`` (the ops
+    ``Alerter.observe``) receives the run's persisting conditions, so each is alerted once per
+    repeat window; without it they become alerts of this run."""
 
     def job(now: datetime) -> JobResult:
-        result = run_once(ledger, keys(), paths, now)
+        result = run_once(ledger, keys, paths, now)
         head = (
             f"promotion frozen: {'; '.join(result.frozen)}" if result.frozen else "promotion open"
         )

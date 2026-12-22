@@ -17,6 +17,7 @@ import pytest
 from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.governance import (
+    REFERENCE_ENGINE,
     GovernanceEvidence,
     StrategyTransition,
     trades_digest,
@@ -32,7 +33,8 @@ from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import load_gate
 from trading_system.evidence.inputs import perturbations
 from trading_system.evidence.trials import spec_hash
-from trading_system.governance.states import RuleStamp
+from trading_system.governance import owner
+from trading_system.governance.states import RuleStamp, TransitionRefused
 from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
@@ -54,7 +56,9 @@ APPROVED = CFG.model_copy(
 T0 = datetime(2026, 12, 11, 12, tzinfo=UTC)
 S = timedelta(seconds=1)
 US = timedelta(microseconds=1)
-STAMP = RuleStamp(rules_sha256=None, rules_signed=False, gate_thresholds_sha256=None)
+# the governance rules signed (owner promotion needs it, final review F1)
+STAMP = RuleStamp(rules_sha256="b" * 64, rules_signed=True, gate_thresholds_sha256=None)
+UNSIGNED_RULES = RuleStamp(rules_sha256="b" * 64, rules_signed=False, gate_thresholds_sha256=None)
 SPEC = spec_hash(
     "trend-pullback",
     ITEM.definition.version,
@@ -111,11 +115,18 @@ def record_parity(
     )
 
 
-def record_reference(ledger: Ledger) -> GovernanceEvidence:
+def record_reference(
+    ledger: Ledger,
+    *,
+    engine: str = REFERENCE_ENGINE,
+    pairs: list[str] | None = None,
+    at: datetime = T0,
+) -> GovernanceEvidence:
+    """A one-slot reference of the current engine over the full allowlist unless overridden."""
     trades = [{"pair": "BTC/USDT", "closed": T0.isoformat(), "r": 1.0}]
     return ledger.record(
         GovernanceEvidence(
-            recorded_at=T0,
+            recorded_at=at,
             kind="one_slot_reference",
             spec_hash=SPEC,
             strategy_key="trend-pullback",
@@ -123,10 +134,10 @@ def record_reference(ledger: Ledger) -> GovernanceEvidence:
             data_from=T0 - timedelta(days=300),
             data_to=T0,
             costs={},
-            pairs=["BTC/USDT"],
+            pairs=list(ALLOW if pairs is None else pairs),
             trades=trades,
             trades_sha256=trades_digest(trades),
-            engine_version="test",
+            engine_version=engine,
         )
     )
 
@@ -211,10 +222,64 @@ def write_report(tmp_path: Path, **over: Any) -> Path:
     return path
 
 
-def promote(ledger: Ledger, report: Path, reason: str, cfg: Any, at: datetime) -> Any:
+def demote(ledger: Ledger, to: Any, reason: str, at: datetime) -> StrategyDefinition:
+    """The owner's forced demotion (``governance.owner.demote``); the row afterwards."""
+    owner.demote(ledger, "trend-pullback", to, reason, at, STAMP)
+    row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+    assert row is not None
+    return row
+
+
+def promote(
+    ledger: Ledger, report: Path, reason: str, cfg: Any, at: datetime, stamp: RuleStamp = STAMP
+) -> Any:
     return pr.promote(
-        ledger, "trend-pullback", report, reason, cfg, *RISK, at, stamp=STAMP, allowlist=ALLOW
+        ledger, "trend-pullback", report, reason, cfg, *RISK, at, stamp=stamp, allowlist=ALLOW
     )
+
+
+def test_owner_promotion_needs_signed_governance_rules(ledger: Ledger, tmp_path: Path) -> None:
+    """Final review F1: the owner's promotion needs the governance signature too."""
+    seed(ledger)
+    report = write_report(tmp_path)
+    with pytest.raises(pr.PromotionRefused) as info:
+        promote(ledger, report, "ok", APPROVED, T0 + S, stamp=UNSIGNED_RULES)
+    assert info.value.reasons == [pr.GOVERNANCE_UNSIGNED]
+    assert pr.GOVERNANCE_UNSIGNED == "governance rules are not signed (governance sign)"
+    assert promote(ledger, report, "ok", APPROVED, T0 + 2 * S).status is StrategyStatus.PAPER
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        {"engine": "screener 0.1/governance 11.0"},  # computed by another engine
+        {"pairs": ["BTC/USDT"]},  # over a narrowed pair set
+    ],
+)
+def test_reference_of_another_provenance_cannot_promote(
+    ledger: Ledger, tmp_path: Path, reference: dict[str, Any]
+) -> None:
+    """Final review F3: a reference counts only if computed by the current engine over the
+    current allowlist; a newer mismatching one hides an older matching one."""
+    seed(ledger, reference=False)
+    record_reference(ledger, **reference)
+    report = write_report(tmp_path)
+    with pytest.raises(pr.PromotionRefused) as info:
+        promote(ledger, report, "ok", APPROVED, T0 + S)
+    assert len(info.value.reasons) == 1
+    assert info.value.reasons[0].startswith(pr.NO_REFERENCE)
+    record_reference(ledger, at=T0 + US)
+    assert promote(ledger, report, "ok", APPROVED, T0 + S).status is StrategyStatus.PAPER
+
+
+def test_gate_judges_the_full_allowlist_parity(ledger: Ledger, tmp_path: Path) -> None:
+    """Final review F4: a newer passing check over a narrowed pair set cannot hide a failing
+    full-allowlist check from the gate."""
+    seed(ledger, parity=False)
+    record_parity(ledger, share=0.5)  # full allowlist: fails
+    record_parity(ledger, pairs=ALLOW[:1], at=T0 + US)  # narrowed, newer: passes
+    with pytest.raises(pr.PromotionRefused, match=r"failing checks: parity"):
+        promote(ledger, write_report(tmp_path), "ok", APPROVED, T0 + S)
 
 
 def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
@@ -241,7 +306,7 @@ def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
     assert ev.basis == "holdout"
     assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 20  # type: ignore[union-attr]
 
-    suspended = pr.suspend(ledger, "trend-pullback", "drift", T0 + 3 * S)
+    suspended = demote(ledger, "SUSPENDED", "drift", T0 + 3 * S)
     assert pr.evidence_for(ledger, [suspended]).entries == ()  # not eligible: no evidence
     change = ledger.latest(StrategyTransition, strategy_key="trend-pullback")
     assert change is not None and (change.trigger, change.rule) == ("owner", "owner.suspended")
@@ -302,7 +367,7 @@ def test_reinstated_strategy_keeps_promotion_evidence(ledger: Ledger, tmp_path: 
     seed(ledger)
     row = promote(ledger, write_report(tmp_path), "ok", APPROVED, T0 + S)
     before = pr.evidence_for(ledger, [row])
-    suspended = pr.suspend(ledger, "trend-pullback", "drift", T0 + 2 * S)
+    suspended = demote(ledger, "SUSPENDED", "drift", T0 + 2 * S)
     back = ledger.record(transition(suspended, StrategyStatus.PAPER, T0 + 3 * S))
     assert pr.evidence_for(ledger, [back]).entries == before.entries != ()
     assert pr.promoted_at(ledger, back) == T0 + S
@@ -318,11 +383,9 @@ def test_kill_switch_refuses_promotion_but_not_demotion(ledger: Ledger, tmp_path
     controls.set_emergency_stop(ledger, False, "clear", T0 + S)
     promote(ledger, report, "ok", APPROVED, T0 + 2 * S)
     controls.set_emergency_stop(ledger, True, "stop again", T0 + 3 * S)
-    row = pr.suspend(ledger, "trend-pullback", "demote", T0 + 4 * S)
+    row = demote(ledger, "SUSPENDED", "demote", T0 + 4 * S)
     assert row.status is StrategyStatus.SUSPENDED
-    assert pr.retire(ledger, "trend-pullback", "gone", T0 + 5 * S).status is (
-        StrategyStatus.RETIRED
-    )
+    assert demote(ledger, "RETIRED", "gone", T0 + 5 * S).status is StrategyStatus.RETIRED
 
 
 @pytest.mark.parametrize(
@@ -374,17 +437,17 @@ def test_report_for_another_config_cannot_promote(ledger: Ledger, tmp_path: Path
 def test_unknown_strategy_and_bad_report(ledger: Ledger, tmp_path: Path) -> None:
     bad = tmp_path / "r.json"
     bad.write_text("[1, 2]")
-    with pytest.raises(pr.PromotionRefused, match="unknown strategy"):
-        pr.suspend(ledger, "trend-pullback", "x", T0)
+    with pytest.raises(TransitionRefused, match="unknown strategy"):
+        demote(ledger, "SUSPENDED", "x", T0)
     seed(ledger, confirmed=False)
     with pytest.raises(pr.PromotionRefused, match="JSON object"):
         promote(ledger, bad, "x", APPROVED, T0 + S)
     bad.write_text("{nope")
     with pytest.raises(pr.PromotionRefused, match="not valid JSON"):
         promote(ledger, bad, "x", APPROVED, T0 + S)
-    with pytest.raises(pr.PromotionRefused, match="only PAPER or VALIDATED"):
-        pr.suspend(ledger, "trend-pullback", "x", T0 + S)  # DRAFT cannot be suspended
-    assert pr.retire(ledger, "trend-pullback", "x", T0 + S).status is StrategyStatus.RETIRED
+    with pytest.raises(TransitionRefused, match="only PAPER or VALIDATED"):
+        demote(ledger, "SUSPENDED", "x", T0 + S)  # DRAFT cannot be suspended
+    assert demote(ledger, "RETIRED", "x", T0 + S).status is StrategyStatus.RETIRED
     change = ledger.latest(StrategyTransition, strategy_key="trend-pullback")
     assert change is not None and (change.trigger, change.rule) == ("owner", "owner.retired")
 
@@ -418,7 +481,10 @@ def test_cli_strategy_commands(
     args = ["--report", str(report), "--reason", "ok"]
     assert main(["strategy", "promote", "trend-pullback", *args]) == 1  # gate unsigned
     refused = json.loads(capsys.readouterr().out)["refused"]
-    assert refused == ["gate not signed or not calibrated for the current risk settings"]
+    assert refused == [
+        "gate not signed or not calibrated for the current risk settings",
+        "governance rules are not signed (governance sign)",
+    ]
     with pytest.raises(SystemExit):  # removed with promotion.yaml
         main(["strategy", "thresholds-hash"])
     capsys.readouterr()

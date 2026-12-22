@@ -35,6 +35,7 @@ from trading_system.research.screener.costs import research_costs
 from trading_system.research.screener.data import PairBase, bases_from_frames
 from trading_system.research.screener.engine import standalone
 from trading_system.research.screener.oneslot import one_slot
+from trading_system.research.screener.trials import SCREENER_VERSION
 from trading_system.strategies.grammar.compile import compile_spec
 from trading_system.strategies.grammar.model import library
 from trading_system.strategies.registry import load_registry
@@ -426,3 +427,8 @@ def test_btc_gap_longer_than_a_day_is_refused(missing: range, refused: bool) -> 
         return
     with pytest.raises(EvidenceRefused, match="gap of more than a day"):
         check_btc_coverage(opens, start, S + N * H)
+
+
+def test_reference_engine_names_the_current_screener() -> None:
+    """The trading path checks this constant (final review F3): it must follow the screener."""
+    assert f"screener {SCREENER_VERSION}/governance 11.0" == REFERENCE_ENGINE

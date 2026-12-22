@@ -435,3 +435,40 @@ def test_strategy_suspend_alias_writes_owner_transition(
         "owner.suspended",
         row.id,
     )
+
+
+@pytest.mark.parametrize("command", ["suspend", "retire"])
+def test_strategy_suspend_retire_errors_are_json(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """Final review F7: like `governance demote`, an error prints JSON with the type name only
+    (never the database URL)."""
+    url = f"sqlite:///{tmp_path / 'empty.db'}"  # no schema
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.chdir(tmp_path)
+    code, out, _ = _run(capsys, "strategy", command, "trend-pullback", "--reason", "x")
+    assert code == 1 and out == {"error": "not written: OperationalError"}
+    assert str(tmp_path) not in json.dumps(out)
+
+
+def test_demote_cli_shows_a_force_on_an_already_suspended_strategy(
+    config_dir: Path, url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Final review F10: forcing a strategy the rules already suspended writes no new row; the
+    CLI says the owner's hold was recorded."""
+    _paper(url)
+    engine = make_engine(url)
+    ledger = Ledger(engine)
+    row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+    assert row is not None
+    ledger.record(transition(row, StrategyStatus.SUSPENDED, row.recorded_at + timedelta(seconds=1)))
+    engine.dispose()
+    args = ("governance", "demote", "trend-pullback", "--reason", "x", "--to", "SUSPENDED")
+    code, out, _ = _run(capsys, *args)
+    assert (code, out["status"], out["held"]) == (0, "SUSPENDED", "governance.forced")
+    code, out, _ = _run(capsys, "strategy", "suspend", "trend-pullback", "--reason", "x")
+    assert (code, out["held"]) == (0, "governance.forced")

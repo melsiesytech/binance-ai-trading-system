@@ -21,10 +21,12 @@ from trading_system.domain.intelligence import (
 )
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.trials import spec_hash
-from trading_system.persistence.ledger import Ledger, LiveGuard, StaleState
+from trading_system.persistence.ledger import Ledger, LiveGuard, OwnerHold, StaleState
 from trading_system.risk.controls import STOP_CLEARED, STOP_SET
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+FORCED = "governance.forced"
+RELEASED = "governance.released"
 
 
 @dataclass(frozen=True)
@@ -79,7 +81,10 @@ def apply_transition(
     """Move ``current`` to ``to``. Refused when the order is not allowed, when a retired
     spec would advance, or when ``current`` is no longer the newest row of its strategy.
     Entering PAPER is also refused, inside the same write, while another strategy is live
-    or the kill switch is on: two promotions can never both reach PAPER."""
+    or the kill switch is on: two promotions can never both reach PAPER. Leaving SUSPENDED
+    for PAPER is refused, inside the same write, while the owner holds the suspension
+    (``governance.owner.owner_forced``), so a force recorded after the caller's own read
+    still wins."""
     try:
         row = transition(current, to, now)
     except InvalidTransition as exc:
@@ -121,11 +126,17 @@ def apply_transition(
     if overlap:
         raise ValueError(f"event_payload must not overwrite core event keys: {', '.join(overlap)}")
     event = SystemEvent(recorded_at=now, kind=event_kind, payload={**core, **extra})
+    guard = None
+    if to in LIVE_STATUSES:
+        hold = None
+        if current.status is StrategyStatus.SUSPENDED:
+            hold = OwnerHold(current.id, FORCED, RELEASED)
+        guard = LiveGuard((STOP_SET, STOP_CLEARED), hold)
     try:
         ledger.record_all(
             [row, record, event],
             newest_check=(StrategyDefinition, {"strategy_key": current.strategy_key}, current.id),
-            live_guard=LiveGuard((STOP_SET, STOP_CLEARED)) if to in LIVE_STATUSES else None,
+            live_guard=guard,
         )
     except StaleState as exc:
         raise TransitionRefused([str(exc)]) from exc

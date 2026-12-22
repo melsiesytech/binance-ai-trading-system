@@ -84,7 +84,7 @@ services:
       - "127.0.0.1:8080:8080"
 
   # Ops scheduler (Phase 7): health checks and Telegram alerts, daily delisting refresh,
-  # Freqtrade DB backup, daily report, drift pause. No ports; app role only.
+  # Freqtrade DB backup, daily report, hourly governance job (Phase 11). No ports; app role only.
   ops:
     build: .
     restart: unless-stopped

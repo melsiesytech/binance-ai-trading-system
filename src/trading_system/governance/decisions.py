@@ -236,7 +236,9 @@ def risk_rule_sets(state: RuleState) -> list[GovernanceRules]:
     one. Empty means the rules are unusable and the caller fails closed: neither exists, or a
     signed event exists whose stored rules are unusable (the file alone could be a loosening
     of them)."""
-    if state.snapshot_unusable and not state.signed:
+    # ``signed`` needs a usable snapshot, so an unusable one is never signed: no rule set the
+    # file alone defines may replace the signed one it could be loosening
+    if state.snapshot_unusable:
         return []
     sets: list[GovernanceRules] = []
     for rules in (state.current, state.signed_snapshot):

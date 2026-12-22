@@ -15,6 +15,7 @@ from trading_system.config.risk import load_risk_config
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.governance import (
+    REFERENCE_ENGINE,
     GovernanceEvidence,
     StrategyTransition,
     trades_digest,
@@ -26,6 +27,7 @@ from trading_system.evidence.trials import spec_hash
 from trading_system.governance import owner
 from trading_system.governance import rules as gr
 from trading_system.governance.states import RuleStamp, TransitionRefused, apply_transition
+from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.ops import governance as gov
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
@@ -40,6 +42,8 @@ SPEC = spec_hash(
 )
 T0 = datetime(2026, 12, 11, 12, tzinfo=UTC)
 H = timedelta(hours=1)
+ALLOW = load_allowlist(ROOT / "config/freqtrade/pairs.json")
+STRESS = {"stress_fee_multiplier": 2.0, "stress_slippage_multiplier": 3.0}  # gate.yaml
 STAMP = RuleStamp(rules_sha256=None, rules_signed=False, gate_thresholds_sha256=None)
 _PATH = {
     StrategyStatus.DRAFT: (),
@@ -141,11 +145,13 @@ def evidence(ledger: Ledger, kind: str, start: datetime, n: int) -> None:
             version=ITEM.definition.version,
             data_from=start,
             data_to=start + timedelta(days=29),
-            costs={},
-            pairs=["BTC/USDT"],
+            # as research records them: gate.yaml's stress multipliers on the forward test,
+            # the current engine over the full allowlist (final review F3)
+            costs=STRESS if kind == "forward_test" else {},
+            pairs=ALLOW,
             trades=trades,
             trades_sha256=trades_digest(trades),
-            engine_version="test",
+            engine_version=REFERENCE_ENGINE,
         )
     )
 

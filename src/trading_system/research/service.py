@@ -29,10 +29,12 @@ results of the folders judged before a refusal are still written). A missing or 
 ``inbox.yaml`` does not stop the service: only the inbox job reports it.
 
 ``governance`` (Phase 11) produces, once a day and after the inbox, the evidence the governance
-rules are judged on, per registry strategy: a missing one-slot reference (CONFIRMED, PAPER or
-legacy VALIDATED), a parity check once new in-sample data exists (PAPER or VALIDATED; D-77:
-once a quarter) and a forward test every ``forward_every_days`` days (SUSPENDED). A refusal
-is a note; any other failure is not ok with a warning. The job changes no status.
+rules are judged on, per registry strategy: a one-slot reference when none of the current
+engine over the current pair allowlist exists (CONFIRMED, PAPER, legacy VALIDATED or
+SUSPENDED), a full-allowlist parity check for a SCREENED strategy that has none (so it can be
+confirmed), a parity check once new in-sample data exists (PAPER or VALIDATED; D-77: once a
+quarter) and a forward test every ``forward_every_days`` days (SUSPENDED). A refusal is a
+note; any other failure is not ok with a warning. The job changes no status.
 
 All jobs hold the store lock (``ResearchStore.lock``) while they run; a job that finds it
 held by a manual command returns "busy" (not ok, no alert): the scheduler logs it and runs the
@@ -55,6 +57,8 @@ from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import GovernanceEvidence
 from trading_system.domain.intelligence import StrategyDefinition
 from trading_system.domain.research import ParityCheck
+from trading_system.evidence.inputs import latest_full_parity
+from trading_system.governance.provenance import reference_mismatch
 from trading_system.governance.states import identity
 from trading_system.ops.alerts import Alert
 from trading_system.ops.config import OpsConfig
@@ -452,7 +456,12 @@ def unusable_inbox_job(path: Path) -> Callable[[datetime], JobResult] | None:
 
 
 _REFERENCE_STATUSES = frozenset(
-    {StrategyStatus.CONFIRMED, StrategyStatus.PAPER, StrategyStatus.VALIDATED}
+    {
+        StrategyStatus.CONFIRMED,
+        StrategyStatus.PAPER,
+        StrategyStatus.VALIDATED,
+        StrategyStatus.SUSPENDED,  # reinstatement needs it
+    }
 )
 _PARITY_STATUSES = frozenset({StrategyStatus.PAPER, StrategyStatus.VALIDATED})
 
@@ -473,10 +482,14 @@ def governance_job(
     forward: Callable[[str, datetime], GovernanceEvidence],
     parity: Callable[[str, datetime], ParityCheck],
     every_days: int,
+    *,
+    allowlist: Callable[[], Sequence[str]],
 ) -> Callable[[datetime], JobResult]:
     """The daily evidence pass over the registry ``keys``. Each piece of evidence is tried on
     its own: a refusal is a note, any other failure makes the run not ok with one warning, and
-    neither stops the rest. Writes no status."""
+    neither stops the rest. Writes no status. ``allowlist`` reads the full pair allowlist
+    (``config/freqtrade/pairs.json``): a reference over another pair set, or of another
+    engine, is computed again; ``parity`` checks exactly that allowlist."""
 
     def run(now: datetime) -> JobResult:
         done: list[str] = []
@@ -501,10 +514,17 @@ def governance_job(
             status, spec = row.status, identity(ledger, row)
 
             def make_reference() -> str | None:
-                if ledger.latest(GovernanceEvidence, kind="one_slot_reference", spec_hash=spec):
+                ref = ledger.latest(GovernanceEvidence, kind="one_slot_reference", spec_hash=spec)
+                if ref is not None and reference_mismatch(ref, allowlist()) is None:
                     return None
                 reference(key, now)
                 return f"{key} reference"
+
+            def make_full_parity() -> str | None:
+                if latest_full_parity(ledger, spec, allowlist()) is not None:
+                    return None
+                passed = parity(key, now).passed
+                return f"{key} parity ({'passed' if passed else 'failed'})"
 
             def make_parity() -> str | None:
                 check = ledger.latest(ParityCheck, spec_hash=spec)
@@ -523,6 +543,8 @@ def governance_job(
                 attempt(f"{key} reference", make_reference)
             if status in _PARITY_STATUSES:
                 attempt(f"{key} parity", make_parity)
+            if status is StrategyStatus.SCREENED:
+                attempt(f"{key} parity", make_full_parity)
             if status is StrategyStatus.SUSPENDED:
                 attempt(f"{key} forward test", make_forward)
 

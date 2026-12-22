@@ -24,6 +24,8 @@ from trading_system.domain.intelligence import FeatureSnapshot, StrategyDefiniti
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.trials import spec_hash
 from trading_system.governance.states import (
+    FORCED,
+    RELEASED,
     RuleStamp,
     TransitionRefused,
     apply_transition,
@@ -31,7 +33,7 @@ from trading_system.governance.states import (
     identity,
 )
 from trading_system.persistence.db import make_engine
-from trading_system.persistence.ledger import Ledger, StaleState
+from trading_system.persistence.ledger import OWNER_HELD, Ledger, StaleState
 
 ROOT = Path(__file__).resolve().parents[2]
 S = StrategyStatus
@@ -315,3 +317,38 @@ def test_simultaneous_transitions_leave_one_winner(
         t.join(timeout=30)
     assert sorted(outcomes) == ["status changed meanwhile", "won"]
     assert _counts(engine) == (2, 1, 1)
+
+
+def _force(ledger: Ledger, kind: str, row: StrategyDefinition, at: datetime) -> None:
+    ledger.record(SystemEvent(recorded_at=at, kind=kind, payload={"definition_id": str(row.id)}))
+
+
+def test_force_between_read_and_write_blocks_reinstatement(
+    ledger: Ledger, engine: Engine, config: ConfigVersion
+) -> None:
+    """The reinstating writer read the SUSPENDED row as not owner-forced; the owner forced it
+    before the write: the write itself refuses (final review F5)."""
+    paper = _row(ledger, config, S.PAPER)
+    suspended, _ = _apply(ledger, paper, S.SUSPENDED, now=T0 + SECOND)  # by the rules
+    read = ledger.latest(StrategyDefinition, strategy_key="trend-ema")  # the writer's read
+    assert read == suspended
+    _force(ledger, FORCED, suspended, T0 + 2 * SECOND)  # the owner, meanwhile
+    with pytest.raises(TransitionRefused) as refused:
+        _apply(ledger, read, S.PAPER, now=T0 + 3 * SECOND)
+    assert refused.value.reasons == [OWNER_HELD]
+    assert _counts(engine) == (2, 1, 2)
+    _force(ledger, RELEASED, suspended, T0 + 4 * SECOND)  # handed back to the rules
+    row, _ = _apply(ledger, read, S.PAPER, now=T0 + 5 * SECOND)
+    assert row.status is S.PAPER
+
+
+def test_owner_suspension_blocks_reinstatement_inside_the_write(
+    ledger: Ledger, config: ConfigVersion
+) -> None:
+    paper = _row(ledger, config, S.PAPER)
+    suspended, _ = _apply(ledger, paper, S.SUSPENDED, trigger="owner", now=T0 + SECOND)
+    with pytest.raises(TransitionRefused, match="held by the owner"):
+        _apply(ledger, suspended, S.PAPER, now=T0 + 2 * SECOND)
+    _force(ledger, FORCED, paper, T0 + 3 * SECOND)  # names another row: irrelevant
+    _force(ledger, RELEASED, suspended, T0 + 4 * SECOND)
+    assert _apply(ledger, suspended, S.PAPER, now=T0 + 5 * SECOND)[0].status is S.PAPER

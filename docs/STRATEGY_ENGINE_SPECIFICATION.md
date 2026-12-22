@@ -84,13 +84,13 @@ All long-only spot. Excluded permanently: martingale, unlimited averaging down, 
 |---|---|---|
 | `DRAFT`, legacy `BACKTESTED` | `SCREENED` | job: screening trial |
 | `SCREENED` | `CONFIRMED` | job: parity over the full allowlist |
-| `CONFIRMED` | `PAPER` | job or `strategy promote`: evidence gate and one-slot reference |
+| `CONFIRMED` | `PAPER` | job or `strategy promote`: evidence gate and one-slot reference; both need signed governance rules and a signed gate |
 | `PAPER`, legacy `VALIDATED` | `SUSPENDED` | job: suspension rules; or the owner |
-| `SUSPENDED` | `PAPER` | job: forward test (never while the owner holds it) |
+| `SUSPENDED` | `PAPER` | job: forward test at the current stress costs (never while the owner holds it) |
 | any but `RETIRED` | `RETIRED` | job (from `SUSPENDED`) or the owner |
 
 - **Legacy statuses (recommendation, D-72).** `BACKTESTED` counts as `DRAFT` and `VALIDATED` as `PAPER`. No transition enters them. `mark-backtested` and `clear-pause` are removed. A strategy file may still declare `DRAFT` or `BACKTESTED` only.
-- **Transition records (verified fact).** Each transition is one ledger transaction of the new `StrategyDefinition` row, a `StrategyTransition` (trigger `rules` or `owner`, rule, reason, spec hash, rules hash and whether signed, gate thresholds hash, evidence) and a system event. A write that lost a race is refused ("status changed meanwhile"). Entering `PAPER` is also refused, inside the same write, while another strategy is live or the kill switch is on. Owner rules are `owner.promote`, `owner.suspended` and `owner.retired`. **Open question (D-86):** the registry sync, which records new `DRAFT`/`BACKTESTED` rows for changed code, does not take that lock.
+- **Transition records (verified fact).** Each transition is one ledger transaction of the new `StrategyDefinition` row, a `StrategyTransition` (trigger `rules` or `owner`, rule, reason, spec hash, rules hash and whether signed, gate thresholds hash, evidence) and a system event. A write that lost a race is refused ("status changed meanwhile"). Entering `PAPER` is also refused, inside the same write, while another strategy is live or the kill switch is on, and leaving `SUSPENDED` for `PAPER` while the owner holds the suspension. Owner rules are `owner.promote`, `owner.suspended` and `owner.retired`. **Open question (D-86):** the registry sync, which records new `DRAFT`/`BACKTESTED` rows for changed code, does not take that lock; **verified fact (stopgap):** the pipeline treats a newest row of another code or config than it loaded as not eligible.
 - **Retired specs (verified fact).** A spec hash that was ever `RETIRED` never enters `SCREENED`, `CONFIRMED` or `PAPER` again, also if the same code returns.
 - **Identity (recommendation, D-73).** The registry spec hash (key, version, config hash, code hash). Grammar specs that are not in the registry are not governed (D-69).
 

@@ -8,11 +8,13 @@ the evidence gate (config/intelligence/gate.yaml) is signed by the owner and cal
 the current risk settings, the report (schema 2) belongs to exactly the current strategy
 version, config and code, the ledger holds a granted holdout access for that spec whose
 window is the report's holdout (every holdout trade inside it) and a one-slot reference for
-it, the perturbation runs are exactly those of the current parameters, and the gate,
-recomputed here from the report's raw per-trade R and the trial registry, passes. The
-report's own verdict is never trusted. The explicit owner command does not need the
-governance signature, but the kill switch refuses it. The holdout evidence stored with the
-promotion is what dry-run ranking uses; a changed strategy goes back to DRAFT and loses it."""
+it (computed by the current engine over the current pair allowlist), the perturbation runs are
+exactly those of the current parameters, and the gate, recomputed here from the report's raw
+per-trade R, the trial registry and the newest full-allowlist parity check, passes. The
+report's own verdict is never trusted. The owner's command also needs the governance rules
+signed (``governance sign``), as every move into PAPER does, and the kill switch off. The
+holdout evidence stored with the promotion is what dry-run ranking uses; a changed strategy
+goes back to DRAFT and loses it."""
 
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
@@ -43,7 +45,7 @@ from trading_system.evidence.inputs import (
     trades_r,
 )
 from trading_system.evidence.trials import selecting_trials, spec_hash
-from trading_system.governance import owner
+from trading_system.governance.provenance import reference_mismatch
 from trading_system.governance.states import RuleStamp, TransitionRefused, apply_transition
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
@@ -56,8 +58,7 @@ UNSIGNED = "gate not signed or not calibrated for the current risk settings"
 NO_HOLDOUT_ACCESS = "no granted holdout access for this spec in the ledger"
 NO_REFERENCE = "no one-slot reference for this spec (research governance reference)"
 KILL_SWITCH = "kill switch is on"
-# No rule set or gate thresholds known: what a change is stamped with when none is given.
-UNSTAMPED = RuleStamp(rules_sha256=None, rules_signed=False, gate_thresholds_sha256=None)
+GOVERNANCE_UNSIGNED = "governance rules are not signed (governance sign)"
 _REASON_MAX = 500  # StrategyTransition.reason
 
 
@@ -75,9 +76,13 @@ def check_promotion(
     ledger: Ledger,
     risk_max_drawdown: Decimal,
     risk_per_trade: Decimal,
+    *,
+    allowlist: Sequence[str],
 ) -> list[str]:
     """Every reason the report cannot promote ``current``; empty means it may. The gate is
-    re-evaluated from the report's raw trades and the ledger; ``gate_v2`` is ignored."""
+    re-evaluated from the report's raw trades and the ledger; ``gate_v2`` is ignored.
+    ``allowlist`` is the full pair allowlist: the reference must cover exactly it, and the
+    gate's parity item judges the newest check over exactly it."""
     if report.get("schema") != SCHEMA:
         return [LEGACY_REPORT]
     reasons: list[str] = []
@@ -103,8 +108,9 @@ def check_promotion(
         if not hold.get("evidence"):
             reasons.append("holdout evidence is missing")
     try:
-        if _reference(ledger, _spec_of(current, config_hash)) is None:
-            reasons.append(NO_REFERENCE)
+        _, missing = usable_reference(ledger, _spec_of(current, config_hash), allowlist)
+        if missing is not None:
+            reasons.append(missing)
     except ValueError as exc:  # a stored row that no longer validates: fail closed
         reasons.append(f"one-slot reference unusable: {type(exc).__name__}: {exc}")
     params = current.parameters.get("values")
@@ -118,7 +124,9 @@ def check_promotion(
             reasons.append(NO_HOLDOUT_ACCESS)
         else:
             reasons += _holdout_window_reasons(report, access)
-        inputs = gate_inputs_from(report, ledger, cfg, risk_max_drawdown, params=params)
+        inputs = gate_inputs_from(
+            report, ledger, cfg, risk_max_drawdown, params=params, allowlist=allowlist
+        )
         result = evaluate_gate(inputs, cfg, risk_max_drawdown)
     except NotImplementedError as exc:  # no system comparison yet (D-44): fail closed
         reasons.append(str(exc))
@@ -141,9 +149,19 @@ def _spec_of(current: StrategyDefinition, config_hash: str) -> str:
     return spec_hash(current.strategy_key, current.version, config_hash, current.code_hash)
 
 
-def _reference(ledger: Ledger, spec: str) -> GovernanceEvidence | None:
-    """The newest one-slot reference of exactly this spec."""
-    return ledger.latest(GovernanceEvidence, kind="one_slot_reference", spec_hash=spec)
+def usable_reference(
+    ledger: Ledger, spec: str, allowlist: Sequence[str]
+) -> tuple[GovernanceEvidence | None, str | None]:
+    """The newest one-slot reference of exactly this spec, if the current engine computed it
+    over exactly ``allowlist``; else None and why. A mismatching newest one counts as missing
+    (``research governance reference`` computes a new one)."""
+    ref = ledger.latest(GovernanceEvidence, kind="one_slot_reference", spec_hash=spec)
+    if ref is None:
+        return None, NO_REFERENCE
+    why = reference_mismatch(ref, allowlist)
+    if why is not None:
+        return None, f"{NO_REFERENCE}; the newest one was {why}"
+    return ref, None
 
 
 def _holdout_window_reasons(report: dict[str, Any], access: HoldoutAccess) -> list[str]:
@@ -276,9 +294,9 @@ def promotion_record(
     """The transition evidence and the ``strategy.promoted`` event payload of a promotion that
     ``check_promotion`` allowed. ``parity_id`` names the newest parity check over exactly the
     full pair ``allowlist`` (as ``confirm.parity`` uses it), never a narrowed one."""
-    reference = _reference(ledger, spec)
+    reference, missing = usable_reference(ledger, spec, allowlist)
     if reference is None:  # checked by check_promotion; the ledger is append-only
-        raise PromotionRefused([NO_REFERENCE])
+        raise PromotionRefused([missing or NO_REFERENCE])
     payload = promotion_payload(report, digest, report_name, row.strategy_key, cfg, reference.id)
     parity = latest_full_parity(ledger, spec, allowlist)
     trials = selecting_trials(ledger)
@@ -307,17 +325,29 @@ def promote(
     stamp: RuleStamp,
     allowlist: Sequence[str],
 ) -> StrategyDefinition:
-    """CONFIRMED -> PAPER, only through ``check_promotion`` and with the kill switch off.
-    ``allowlist`` is the full pair allowlist (``config/freqtrade/pairs.json``).
-    The write itself re-checks that no strategy is live and the kill switch is off
-    (``governance.states.apply_transition``)."""
+    """CONFIRMED -> PAPER, only through ``check_promotion``, with the governance rules signed
+    and the kill switch off. ``stamp`` is the rule state in force (``governance.rules.stamp``):
+    its ``rules_signed`` needs the file and the newest ``governance.signed`` event to agree
+    and that event's snapshot to be usable. Without the signature an unsigned edit could
+    loosen the suspension rules for the strategy entering PAPER. ``allowlist`` is the full
+    pair allowlist (``config/freqtrade/pairs.json``). The write itself re-checks that no
+    strategy is live and the kill switch is off (``governance.states.apply_transition``)."""
     why = _require_reason(reason)
     row = _current(ledger, key)
     report, digest = read_report(report_path)
     config_hash = _config_hash(ledger, row)
     refused = check_promotion(
-        report, row, config_hash, cfg, ledger, risk_max_drawdown, risk_per_trade
+        report,
+        row,
+        config_hash,
+        cfg,
+        ledger,
+        risk_max_drawdown,
+        risk_per_trade,
+        allowlist=allowlist,
     )
+    if not stamp.rules_signed:
+        refused.append(GOVERNANCE_UNSIGNED)
     if controls.emergency_stop_active(ledger):  # an unreadable ledger counts as on
         refused.append(KILL_SWITCH)
     if refused:
@@ -344,34 +374,6 @@ def promote(
         now=now,
         payload=payload,
     )
-
-
-def _demote(
-    ledger: Ledger,
-    key: str,
-    to: Literal["SUSPENDED", "RETIRED"],
-    reason: str,
-    now: datetime,
-    stamp: RuleStamp,
-) -> StrategyDefinition:
-    try:
-        owner.demote(ledger, key, to, reason, now, stamp)
-    except TransitionRefused as exc:
-        raise PromotionRefused(exc.reasons) from exc
-    return _current(ledger, key)
-
-
-def suspend(
-    ledger: Ledger, key: str, reason: str, now: datetime, *, stamp: RuleStamp = UNSTAMPED
-) -> StrategyDefinition:
-    """Forced demotion (``governance.owner.demote``); returns the current row."""
-    return _demote(ledger, key, "SUSPENDED", reason, now, stamp)
-
-
-def retire(
-    ledger: Ledger, key: str, reason: str, now: datetime, *, stamp: RuleStamp = UNSTAMPED
-) -> StrategyDefinition:
-    return _demote(ledger, key, "RETIRED", reason, now, stamp)
 
 
 def evidence_for(ledger: Ledger, definitions: list[StrategyDefinition]) -> Evidence:

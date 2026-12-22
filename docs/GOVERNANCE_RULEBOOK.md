@@ -72,8 +72,9 @@ Automatic when the evidence gate passes, recomputed from raw trades. All must ho
 - 0.2 — the power scenario plants a true edge of 0.2 R — 6.4: the gate must also accept a real edge (`gate.calibration.power_edge_r`)
 - 400 — every calibration scenario has 400 in-sample trades — 6.4: the power claim holds for this sample size (`gate.calibration.power_trades`)
 - 80 — the planted edge passes at least 80 times — 6.4: a gate that refuses everything proves nothing (`gate.calibration.min_power_passes`)
-- Every automatic promotion also needs: signed governance rules, a signed gate calibrated for the current risk values, and the kill switch off.
-- The owner's explicit `strategy promote` needs the signed gate, calibrated for the current risk values, and a reference (the one-slot reference), but not the governance signature. It is refused while the kill switch is on.
+- Every promotion into PAPER, automatic or the owner's explicit `strategy promote`, also needs: signed governance rules, a signed gate calibrated for the current risk values, and the kill switch off.
+- The gate's parity item judges the newest parity check over exactly the full pair allowlist; a check over fewer pairs never counts.
+- The one-slot reference must be computed by the current research engine over exactly the current pair allowlist; any other counts as missing.
 - The system comparison of spec 6.4 item 7 is not built (D-44): while any strategy is PAPER or VALIDATED, no further one is promoted.
 - A retired spec is never promoted again; a changed spec is a new hash and a new trial.
 
@@ -86,6 +87,8 @@ Automatic. Any one reason is enough.
 - 10000 — that quantile comes from 10000 resampled means — 6.5: enough samples for a stable low quantile (`governance.suspension.bootstrap_samples`)
 - 0 — the suspension resampling seed is 0 — 6.5: the same trades give the same decision (`governance.suspension.seed`)
 - Also suspended: on a data failure, on a parity check that fails after entry (same parity values as above), and without a usable one-slot reference.
+- Suspension compares with the newest one-slot reference, whatever engine or pair set computed it.
+- Every live or SUSPENDED strategy in the ledger is judged, also when it left the strategy registry or the registry cannot be read; only registry strategies move forward.
 
 ## SUSPENDED to PAPER
 
@@ -97,9 +100,10 @@ Automatic on forward evidence only.
 - 10000 — the forward bound uses 10000 bootstrap samples of whole calendar weeks — 6.5: the same method as the gate's bounds (`governance.reinstatement.bootstrap_samples`)
 - 0 — the forward bootstrap seed is 0 — 6.5: the same trades give the same decision (`governance.reinstatement.seed`)
 - 7 — the forward test is repeated every 7 days — 6.5: new data arrives slowly (`governance.reinstatement.forward_every_days`)
-- Stressed costs are the gate's fee and slippage multipliers above.
+- Stressed costs are the gate's fee and slippage multipliers above; a forward test made with other multipliers is not used.
+- The one-slot reference must be of the current engine over the current pair allowlist, as for promotion.
 - The forward test must pass the current rules and the last signed rules.
-- A suspension the owner forced is never reinstated automatically.
+- A suspension the owner forced is never reinstated automatically; the write into PAPER checks this again.
 
 ## To RETIRED
 
@@ -131,9 +135,11 @@ These reduce risk, so they need no signature.
 
 - Suspension and retirement run with the current governance.yaml and the last signed rules, and act if either fires: an unsigned edit cannot weaken the suspension and retirement values of governance.yaml.
 - The parity suspension `suspend.parity` uses the current gate.yaml parity values. They are protected only by the gate's own approval: an unapproved gate freezes promotion, but suspension keeps using the edited values.
-- Without usable rules, a PAPER strategy is suspended (fail closed).
-- Kill switch: `python -m trading_system risk emergency-stop on --reason ...` stops all new entries within one candle.
-- Forced demotion: the owner can suspend (`strategy suspend`, PAPER -> SUSPENDED) or retire (`strategy retire`) a strategy at any time.
+- Without usable rules, a PAPER strategy is suspended (fail closed). Retirement does not fire while the rules are unusable: a SUSPENDED strategy stays SUSPENDED (it opens no trades) until the rules are fixed.
+- Kill switch: `python -m trading_system governance kill-switch on --reason ...` (the same as `risk emergency-stop on`) stops all new entries within one candle.
+- Forced demotion: the owner can suspend (`governance demote --to SUSPENDED` or `strategy suspend`, PAPER -> SUSPENDED) or retire (`governance demote --to RETIRED` or `strategy retire`) a strategy at any time. Forcing an already SUSPENDED strategy records an owner hold: it is never reinstated automatically.
+- Release: `governance release` hands an owner-forced suspension back to the rules, which still need forward evidence and open promotion to reinstate it.
+- An owner-forced suspension still retires by the retirement rules (for example after `retirement.max_suspended_days` days suspended).
 
 ## Evidence
 

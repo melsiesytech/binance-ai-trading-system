@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import (
+    REFERENCE_ENGINE,
     GovernanceEvidence,
     StrategyTransition,
     trades_digest,
@@ -43,14 +44,12 @@ from trading_system.research.screener.data import (
 from trading_system.research.screener.engine import SimTrade, standalone
 from trading_system.research.screener.oneslot import one_slot
 from trading_system.research.screener.trials import (
-    SCREENER_VERSION,
     ScreenRefused,
     in_sample_end,
 )
 from trading_system.research.universe.select import pair_name
 from trading_system.strategies.base import StrategySpec
 
-REFERENCE_ENGINE = f"screener {SCREENER_VERSION}/governance 11.0"
 MIN_REFERENCE_TRADES = 20
 MAX_DATA_LAG = timedelta(days=1)
 """How far before ``end`` a checked pair's last stored candle may open, and the longest step

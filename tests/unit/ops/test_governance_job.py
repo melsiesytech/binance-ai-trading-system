@@ -62,7 +62,7 @@ def test_job_summary_lists_freeze_reasons_once(
     seen: list[Any] = []
 
     def fake(ledger: Any, keys: Any, paths: Any, now: datetime) -> gov.GovernanceRun:
-        seen.append((list(keys), paths, now))
+        seen.append((list(keys()), paths, now))  # the registry, read by run_once
         return result
 
     monkeypatch.setattr(gov, "run_once", fake)

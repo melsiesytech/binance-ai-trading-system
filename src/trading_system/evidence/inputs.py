@@ -271,10 +271,14 @@ def gate_inputs_from(
     risk_max_drawdown: Decimal,
     *,
     params: Mapping[str, float],
+    allowlist: Sequence[str] | None,
     system_comparison_pending: bool = False,
 ) -> GateInputs:
     """GateInputs from the report's raw data and the ledger's selecting trials. ``params``
     are the strategy's parameter values: the report's perturbations must be exactly theirs.
+    ``allowlist`` is the full pair allowlist: the parity item judges the newest check over
+    exactly it (``latest_full_parity``), as promotion records it; a check over a narrowed pair
+    set never counts. None (allowlist unknown) leaves parity "not run", which fails the gate.
 
     While any strategy is PAPER or VALIDATED this raises ``NotImplementedError`` (the system
     comparison is not built, D-44). Only ``validate`` passes ``system_comparison_pending=True``, to
@@ -331,5 +335,12 @@ def gate_inputs_from(
         baseline=None,
         missing_r_share=float(report["missing_r_share"]),
         extra_independent_trials=extra,
-        parity=latest_parity(ledger, candidate),
+        parity=_full_parity(ledger, candidate, allowlist),
     )
+
+
+def _full_parity(
+    ledger: Ledger, spec_hash: str, allowlist: Sequence[str] | None
+) -> ParityResult | None:
+    check = None if allowlist is None else latest_full_parity(ledger, spec_hash, allowlist)
+    return None if check is None else parity_result(check)

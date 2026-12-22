@@ -23,7 +23,9 @@ from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Order
 from trading_system.domain.governance import (
+    REFERENCE_ENGINE,
     GovernanceEvidence,
+    StrategyTransition,
     trades_digest,
 )
 from trading_system.domain.intelligence import StrategyDefinition
@@ -32,9 +34,9 @@ from trading_system.evidence import calibration as cal
 from trading_system.evidence.calibration import set_hash_line
 from trading_system.evidence.gate import load_gate
 from trading_system.evidence.trials import spec_hash
+from trading_system.governance import owner, signing
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
-from trading_system.governance import signing
 from trading_system.governance.replay import ReplayResult
 from trading_system.governance.states import TransitionRefused, apply_transition
 from trading_system.integrations.freqtrade.guard import load_allowlist
@@ -53,6 +55,8 @@ ALLOW = load_allowlist(ROOT / "config/freqtrade/pairs.json")
 PAPER_AT = T0 + timedelta(seconds=2)
 H = timedelta(hours=1)
 EVIDENCE = [{"strategy_key": KEY, "regime": "TREND_UP", "expectancy_r": 0.2, "trades": 30}]
+# what research records on a forward test: gate.yaml's in-sample stress multipliers
+STRESS = {"stress_fee_multiplier": 2.0, "stress_slippage_multiplier": 3.0}
 
 
 # --- fixtures and builders --------------------------------------------------------------
@@ -126,8 +130,15 @@ def evidence_row(
     key: str = KEY,
     version: str = ITEM.definition.version,
     recorded_at: datetime | None = None,
+    engine: str = REFERENCE_ENGINE,
+    pairs: list[str] | None = None,
+    costs: dict[str, Any] | None = None,
 ) -> GovernanceEvidence:
+    """Evidence as research records it: the current engine over the full allowlist, a forward
+    test with gate.yaml's stress multipliers."""
     trades = trade_rows(n, start)
+    if costs is None:
+        costs = dict(STRESS) if kind == "forward_test" else {}
     return GovernanceEvidence(
         recorded_at=recorded_at or start + timedelta(days=30),
         kind=kind,  # type: ignore[arg-type]
@@ -136,11 +147,11 @@ def evidence_row(
         version=version,
         data_from=start,
         data_to=start + timedelta(days=29),
-        costs={},
-        pairs=["BTC/USDT"],
+        costs=costs,
+        pairs=list(ALLOW if pairs is None else pairs),
         trades=trades,
         trades_sha256=trades_digest(trades),
-        engine_version="test",
+        engine_version=engine,
     )
 
 
@@ -747,7 +758,8 @@ def test_refused_suspension_when_already_suspended_meanwhile_is_quiet(
 
     def owner_first(ledger: Ledger, d: StrategyDefinition, to: Any, **kw: Any) -> Any:
         if to is StrategyStatus.SUSPENDED:
-            pr.suspend(ledger, KEY, "owner says stop", kw["now"] - timedelta(microseconds=1))
+            at = kw["now"] - timedelta(microseconds=1)
+            owner.demote(ledger, KEY, "SUSPENDED", "owner says stop", at, STAMP)
             raise TransitionRefused("status changed meanwhile")
         return real(ledger, d, to, **kw)
 
@@ -814,7 +826,7 @@ def test_real_forward_test_after_real_suspension_reinstates(
         half_spread=settings.half_spread,
         fundamentals=None,
         now=end + H,
-        multipliers={},
+        multipliers=STRESS,
     )
     stored = ledger.latest(GovernanceEvidence, kind="forward_test", spec_hash=SPEC)
     assert stored is not None and stored.id == forward.id
@@ -856,12 +868,175 @@ def test_owner_forced_suspension_never_reinstated(
 ) -> None:
     open_all(config_dir, ledger)
     paper(ledger)
-    pr.suspend(ledger, KEY, "owner says stop", T0 + 20 * H)
+    owner.demote(ledger, KEY, "SUSPENDED", "owner says stop", T0 + 20 * H, STAMP)
     since = suspended_at(ledger)
     ledger.record(evidence_row("forward_test", since, n=60))
     feed(monkeypatch, [])
     out = run(ledger, paths, since + timedelta(days=31))
     assert out.transitions == [] and any("owner" in n for n in out.notes)
+
+
+def test_force_during_the_reinstatement_check_names_the_owner(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review F10/F5: the owner forces the rule suspension while the job evaluates it:
+    no reinstatement, and the note says the owner holds it (not the check's own reason)."""
+    since = _reinstatable(ledger, paths, config_dir, monkeypatch)
+    real = gov.reinstatement_check
+
+    def owner_meanwhile(*args: Any) -> Any:
+        owner.demote(ledger, KEY, "SUSPENDED", "owner says stop", since + H, STAMP)
+        return real(*args)
+
+    monkeypatch.setattr(gov, "reinstatement_check", owner_meanwhile)
+    out = run(ledger, paths, since + timedelta(days=31))
+    assert out.transitions == [] and current(ledger).status is StrategyStatus.SUSPENDED
+    assert f"{KEY}: stays SUSPENDED (suspended by the owner)" in out.notes
+
+
+def test_force_after_the_last_read_is_refused_by_the_write(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review F5: a force recorded after the job's last read still wins: the write into
+    PAPER re-checks the hold inside its transaction."""
+    since = _reinstatable(ledger, paths, config_dir, monkeypatch)
+    monkeypatch.setattr(gov.owner, "owner_forced", lambda *_a: False)  # every read: not held
+    real = gov.apply_transition
+
+    def owner_first(ledger: Ledger, d: StrategyDefinition, to: Any, **kw: Any) -> Any:
+        if to is StrategyStatus.PAPER:
+            owner.demote(ledger, KEY, "SUSPENDED", "owner says stop", since + H, STAMP)
+        return real(ledger, d, to, **kw)
+
+    monkeypatch.setattr(gov, "apply_transition", owner_first)
+    out = run(ledger, paths, since + timedelta(days=31))
+    assert out.transitions == [] and current(ledger).status is StrategyStatus.SUSPENDED
+    assert any("held by the owner" in n for n in out.notes)
+
+
+@pytest.mark.parametrize(
+    ("costs", "why"),
+    [
+        ({"stress_fee_multiplier": 1.5, "stress_slippage_multiplier": 3.0}, "fee"),
+        ({"stress_fee_multiplier": 2.0}, "slippage"),
+    ],
+)
+def test_forward_test_at_other_stress_never_reinstates(
+    ledger: Ledger,
+    paths: gov.GovernancePaths,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    costs: dict[str, Any],
+    why: str,
+) -> None:
+    """Final review F3: the forward test must be at gate.yaml's current stress multipliers."""
+    open_all(config_dir, ledger)
+    paper(ledger)
+    suspend_by_rules(ledger, paths, monkeypatch, T0 + 20 * H)
+    since = suspended_at(ledger)
+    ledger.record(evidence_row("forward_test", since, n=60, costs=costs))
+    out = run(ledger, paths, since + timedelta(days=31))
+    assert out.transitions == [] and current(ledger).status is StrategyStatus.SUSPENDED
+    assert any(f"stress_{why}_multiplier" in n and "forward test" in n for n in out.notes)
+
+
+@pytest.mark.parametrize(
+    "provenance",
+    [{"engine": "screener 0.1/governance 11.0"}, {"pairs": ["BTC/USDT"]}],
+)
+def test_reference_of_another_provenance_never_reinstates_but_still_suspends(
+    ledger: Ledger,
+    paths: gov.GovernancePaths,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provenance: dict[str, Any],
+) -> None:
+    """Final review F3: a reference of another engine or pair set counts as missing for
+    reinstatement, but suspension keeps judging against the newest reference."""
+    open_all(config_dir, ledger)
+    paper(ledger, with_reference=False)
+    start = T0 - timedelta(days=200)
+    ledger.record(evidence_row("one_slot_reference", start, n=90, recorded_at=T0, **provenance))
+    suspend_by_rules(ledger, paths, monkeypatch, T0 + 20 * H)  # the floor still applies
+    since = suspended_at(ledger)
+    ledger.record(evidence_row("forward_test", since, n=60))
+    out = run(ledger, paths, since + timedelta(days=31))
+    assert out.transitions == [] and current(ledger).status is StrategyStatus.SUSPENDED
+    assert any("no usable one-slot reference" in n for n in out.notes)
+    newer = T0 + timedelta(microseconds=1)  # current provenance
+    ledger.record(evidence_row("one_slot_reference", start, n=90, recorded_at=newer))
+    out = run(ledger, paths, since + timedelta(days=32))
+    assert [t.rule for t in out.transitions] == ["reinstate.forward"]
+
+
+# --- which strategies the job evaluates (final review F2) --------------------------------
+
+
+def _paper_other(ledger: Ledger) -> StrategyDefinition:
+    """``OTHER`` is PAPER in the ledger (only one live strategy: ``KEY`` is not)."""
+    item = load_registry(ROOT / "config/strategies")[OTHER]
+    cv = ledger.record(item.config_version.model_copy(update={"recorded_at": T0}))
+    row = ledger.record(
+        item.definition.model_copy(
+            update={"recorded_at": T0, "config_version_id": cv.id, "status": StrategyStatus.PAPER}
+        )
+    )
+    return row
+
+
+def test_strategy_keys_adds_live_and_suspended_ledger_keys(ledger: Ledger) -> None:
+    other = _paper_other(ledger)
+    seed(ledger)  # KEY: CONFIRMED, not live
+    assert gov.strategy_keys(ledger, lambda: [KEY]) == ([KEY, OTHER], None)
+    keys, error = gov.strategy_keys(ledger, lambda: (_ for _ in ()).throw(OSError("gone")))
+    assert keys == [OTHER] and error is not None and "OSError" in error
+    assert other.status is StrategyStatus.PAPER
+
+
+def test_paper_strategy_removed_from_the_registry_is_still_suspended(
+    ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A PAPER row whose key left the registry is evaluated: with no evidence path it is
+    suspended (fail closed)."""
+    _paper_other(ledger)
+    feed(monkeypatch, [])
+    job = gov.governance_job(ledger, lambda: [KEY], paths)
+    result = job(T0 + H)
+    assert current(ledger, OTHER).status is StrategyStatus.SUSPENDED
+    assert [(a.level, a.key) for a in result.alerts] == [("critical", f"governance.{OTHER}")]
+    change = ledger.latest(StrategyTransition, strategy_key=OTHER)
+    assert change is not None and change.rule == "suspend.no_reference"
+
+
+def test_unreadable_registry_still_suspends_a_failing_paper_strategy(
+    ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = paper(ledger)
+    feed(monkeypatch, outcomes(row, 20, T0 + H))
+
+    def broken() -> list[str]:
+        raise ValueError("registry unreadable")
+
+    seen: dict[str, Any] = {}
+    job = gov.governance_job(
+        ledger, broken, paths, observe=lambda key, state, _now: seen.update({key: state})
+    )
+    result = job(T0 + 2 * H)
+    assert current(ledger).status is StrategyStatus.SUSPENDED
+    assert seen[gov.REGISTRY_CONDITION].level == "critical"
+    assert "registry unreadable" in seen[gov.REGISTRY_CONDITION].detail
+    assert not result.ok
+
+
+def test_ledger_only_keys_get_no_forward_step(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SUSPENDED strategy no longer in the registry is never reinstated: the bot would not
+    load it."""
+    since = _reinstatable(ledger, paths, config_dir, monkeypatch)
+    out = gov.run_once(ledger, [OTHER], paths, since + timedelta(days=31))
+    assert out.transitions == [] and current(ledger).status is StrategyStatus.SUSPENDED
+    assert any(f"{KEY}: not in the registry" in n for n in out.notes)
 
 
 def test_reinstated_strategy_counts_trades_since_reinstatement(
@@ -1184,3 +1359,31 @@ def test_simultaneous_entries_into_paper_leave_one_live(ledger: Ledger) -> None:
     ]
     live = [k for k in (KEY, OTHER) if current(ledger, k).status is StrategyStatus.PAPER]
     assert len(live) == 1
+
+
+def test_owner_promote_cli_needs_the_governance_signature(
+    ledger_url: str,
+    ledger: Ledger,
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Final review F1: `strategy promote` needs the signed gate AND the signed governance
+    rules (tmp copies signed here; the real files stay unsigned)."""
+    from trading_system.__main__ import main
+    from trading_system.integrations.freqtrade import launch
+
+    seed(ledger)
+    monkeypatch.setattr(launch, "CONFIG_DIR", config_dir)
+    monkeypatch.setenv("DATABASE_URL", ledger_url)
+    monkeypatch.chdir(tmp_path)
+    args = ["strategy", "promote", KEY, "--report", str(write_report(tmp_path)), "--reason", "ok"]
+    sign_gate(config_dir)
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["refused"] == [pr.GOVERNANCE_UNSIGNED]
+    sign_rules(config_dir, ledger)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "PAPER"
+    change = ledger.latest(StrategyTransition, strategy_key=KEY)
+    assert change is not None and change.rule == "owner.promote" and change.rules_signed
