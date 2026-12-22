@@ -103,3 +103,10 @@ The status is now `PAPER`; where older text above says `VALIDATED`, that is the 
 - **Forward test (recommendation, D-78).** Standalone trades on signals after the suspension at the gate's stress costs; open winners are dropped, open losers kept. It is not a trial and not a holdout access. **Verified fact (code):** reinstatement uses it only if its recorded stress multipliers are the current `gate.yaml` ones.
 - **Verified fact (measured).** The two-year replay of the suspension rule misses both targets with the shipped values (D-82), and the gate calibration fails (D-42). **Open questions:** both need an owner decision; until then nothing is promoted.
 - **Deferred (D-44).** The system comparison is not built.
+
+## Regime cells and models (Phase 12)
+
+- **Verified fact (code and tests).** Every trade row of a `validate` report (`trades_r`) now carries `regime` (trend label) and `volatility`; the report schema stays 2. A trade with an R but no recorded risk decision has regime `UNKNOWN`, which makes the whole report unusable for cells (fail closed).
+- **Verified fact.** Promotion computes regime cells from the report's stressed in-sample rows, with the gate's in-sample confidence and bootstrap and the `regime_cells` values of `governance.yaml` (D-88), and stores them in the promotion event. A report without regime and volatility on its rows (written before Phase 12) is refused: "report has no regime cells". `evidence cells --report FILE` shows them without changing anything.
+- **Verified fact.** The gate is unchanged (`GATE_CODE_VERSION` 10.0, `gate.yaml` untouched). Models never apply in research backtests, `validate` or parity.
+- **Recommendation (D-92).** Model evidence is a purged, embargoed walk-forward over the in-sample range only; the holdout is never read for models. **Verified fact (measured, synthetic):** the adoption test misses its null target (20 of 100, at most 5 wanted). **Open question:** owner decision needed; it is not evidence about any real model.

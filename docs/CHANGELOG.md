@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-22 — Phase 12: regime axis, regime cells and model filter (branch `feat/phase-12-regime-selection`, not merged)
+- **Owner decision (2026-12-22, D-85 closed):** suspension and retirement may run while the rules are unsigned (risk-reducing only); promotion stays frozen until signed.
+- Verified fact (code and tests). Regime ruleset 1.1.0: `vol_rank` over 720 candles and `LOW_VOLATILITY` / `HIGH_VOLATILITY` as a separate axis; recorded on `RegimeClassification.volatility`; grammar and registry refuse the labels as entry regimes; `evaluate regime` reports both axes.
+- Regime cells with a Holm-corrected differentiation test; `validate` rows carry `regime` and `volatility`; promotion stores the cells and refuses reports without them; dry-run `expected_edge` is the cell's lower bound. New command `evidence cells --report`.
+- Migration 0009: volatility column, `model_artefacts`, `model_adoptions`, `model_transitions` (append-only).
+- New packages `trading_system.models` (JSON artefacts, verified read-only loading) and `trading_system.research.ml` (ridge and LightGBM ladder, purged and embargoed walk-forward; `research models train`; daily `research` job at 08:00 UTC). New compose volume `models` (writable only by `research`). LightGBM in the `research` extra; the trading-image check refuses training libraries.
+- Rule set 12.0 (`regime_cells`, `models`), adoption calibration (`governance adoption-calibration`), model lifecycle in the hourly governance job, `governance models` and `model-retire`; rulebook regenerated. An `ACTIVE` model can only veto a candidate in dry-run and blocks entries when it fails (D-95). Library and daily report show cells, models and filter counts.
+- CI `pip-audit` ignores CVE-2026-92786 (lightgbm 4.7.0, no fixed release; D-93).
+- Documents: this entry, architecture, AI intelligence, strategy engine, validation spec, runbook (new §12; §11 updated), project status, decisions D-07, D-28, D-30 updated, D-85 closed, D-87 to D-96 added.
+- Verified fact (measured, synthetic): the adoption test misses its null target (20 of 100, at most 5) and meets power (100 of 100). **Open questions (owner):** D-92, D-89, D-90, with D-42 and D-82; no rule set can be signed, nothing is promoted and no model leaves `RESEARCH`.
+- Not verified: Docker images, the `models` volume and runbook §12 on a real stack (no Docker daemon here), real data, the owner's PC. No change to `config/risk/*`, `config/freqtrade/*`, the risk engine, `gate.yaml`, signatures, strategy statuses or `dry_run`. No live trading, no API keys.
+
 ## 2026-12-22 — Phase 11: autonomous governance (branch `feat/phase-11-governance`, not merged)
 - Verified fact (code and tests). Status state machine `DRAFT` → `SCREENED` → `CONFIRMED` → `PAPER`, `SUSPENDED`, `RETIRED`, with a `strategy_transitions` evidence row per change and a `governance_evidence` table of raw trades (migration 0008). `VALIDATED` and `BACKTESTED` are read as legacy.
 - New package `trading_system.governance`: rule set `config/intelligence/governance.yaml` (ships unsigned), decision rules, two-year replay, generated `GOVERNANCE_RULEBOOK.md`, owner signing, strategy library.

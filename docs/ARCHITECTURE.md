@@ -132,3 +132,20 @@ Idempotent proposal keys; fail closed on stale data, missing candles, inconsiste
 **Data handover (verified fact, code).** The trading image has no research code, so the research image hands its two computed inputs over through the ledger: `governance_evidence` rows (migration 0008) hold raw per-trade R with a hash of the trades, never a statistic, and `ops` recomputes every statistic from them. Parity results go through `parity_checks`. Every governance status change is one transaction of three rows: the new strategy row, a `strategy_transitions` evidence row and a system event.
 
 **Config mounts (recommendation, D-84).** `ops` mounts `config/intelligence` read-only; the commands that write rule files or the rulebook run as one-off containers with it and `docs` mounted read-write. The `research` and `freqtrade` images hold the copy of `config/` they were built with.
+
+## Regime and models (Phase 12)
+
+| # | Component | Responsibility | Where |
+|---|---|---|---|
+| 23 | Volatility axis and regime cells | `vol_label` beside the trend label; the cell differentiation test (pure). | `trading_system.intelligence.regime`, `trading_system.evidence.regime_cells` |
+| 24 | Models (trading side) | Artefact format, verified read-only loading, numpy-only evaluation, model inputs, registry queries. Imports no training library. | `trading_system.models` |
+| 25 | Model training | Labelled in-sample trades, purged walk-forward, ridge and LightGBM ladder. Research image only; writes no status. | `trading_system.research.ml` |
+| 26 | Model governance | Adoption test, lifecycle under the signed rules, owner retire. | `trading_system.governance.adoption`, `.models` |
+
+**Data flow (verified fact, code and tests).**
+
+1. `research` (job at 08:00 UTC, or `research models train`) reads the store, writes JSON artefacts to the `models` volume and `ModelVersion`, `ModelArtefact` and `ModelAdoption` rows to the ledger (migration 0009).
+2. `ops` (hourly governance job) recomputes the adoption test from the raw folds, checks the artefact (volume mounted read-only) and records `ModelTransition` rows with system events.
+3. `freqtrade` (`PipelineProposalSource`, dry-run only) reads the `ACTIVE` model, checks the artefact's sha256 on every use and may veto the winning candidate before the risk engine; it records `model.filter` events.
+
+**Boundaries (verified fact, tests).** `lightgbm` is imported only under `research.ml` and is in the `research` extra only; only `research` and `__main__.py` import `research.ml`; the trading-image check refuses `lightgbm`, `xgboost`, `catboost` and `torch`. **Recommendation (D-93):** artefacts are data (canonical JSON), never pickle or code.

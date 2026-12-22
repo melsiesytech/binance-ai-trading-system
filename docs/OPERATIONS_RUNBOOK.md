@@ -1,6 +1,6 @@
 # Operations Runbook — paper trading on your own computer (Windows)
 
-**Scope:** Phases 2 to 11. Freqtrade runs in **dry-run (paper) mode only**, through `ConductorStrategy`, which opens a paper trade only for a strategy in status `PAPER` (promoted by you or by the governance job, §11) and only after the risk engine approves it; until then it makes zero trades. No exchange keys are used or needed. Commands are for **PowerShell**, run from the project folder.
+**Scope:** Phases 2 to 12. Freqtrade runs in **dry-run (paper) mode only**, through `ConductorStrategy`, which opens a paper trade only for a strategy in status `PAPER` (promoted by you or by the governance job, §11) and only after the risk engine approves it; until then it makes zero trades. No exchange keys are used or needed. Commands are for **PowerShell**, run from the project folder.
 
 If a step does not show the "Success looks like" result, stop and send the output back in the project thread.
 
@@ -413,9 +413,9 @@ docker compose exec research python -m trading_system research inbox check /freq
 
 Governance changes strategy statuses by written rules: `DRAFT` → `SCREENED` → `CONFIRMED` → `PAPER`, plus `SUSPENDED` and `RETIRED`. There is no live status. The rules are in `config\intelligence\governance.yaml` and explained in `docs\GOVERNANCE_RULEBOOK.md`. It never creates, sizes or approves a trade and never changes a risk limit, the allowlist or `dry_run`.
 
-**Today nothing is promoted (verified fact).** The gate cannot be signed, because its calibration fails (D-42), and the governance rules cannot be signed either, because the replay misses its targets (D-82). Both need an owner decision. Until then every strategy stays `DRAFT` and the bot makes no trades.
+**Today nothing is promoted (verified fact).** The gate cannot be signed, because its calibration fails (D-42), and the governance rules cannot be signed either, because the replay misses its targets (D-82). Both need an owner decision, and since Phase 12 the model adoption calibration misses a target too (D-92, §12). Until then every strategy stays `DRAFT` and the bot makes no trades.
 
-**Before the upgrade (D-85).** Run `strategy status` first. Suspension and retirement run unsigned, so a legacy `VALIDATED` row (treated as `PAPER`) would be suspended, and a legacy `SUSPENDED` row could be retired, by the first hourly run after the upgrade. With every strategy `DRAFT` (as shipped) nothing changes. If any other status shows, tell Claude Code before you start the new `ops` service.
+**Before the upgrade (owner decision 2026-12-22, D-85: suspension and retirement may run while the rules are unsigned; promotion stays frozen).** Run `strategy status` first. Because they run unsigned, a legacy `VALIDATED` row (treated as `PAPER`) would be suspended, and a legacy `SUSPENDED` row could be retired, by the first hourly run after the upgrade. With every strategy `DRAFT` (as shipped) nothing changes. If any other status shows, tell Claude Code before you start the new `ops` service.
 
 **The hourly job (verified fact, code and tests).** The `ops` service runs it every 60 minutes, for each registry strategy and for every strategy whose newest ledger row is `PAPER`, legacy `VALIDATED` or `SUSPENDED` (also when it left the registry, or when the registry cannot be read: then the alert `governance.registry`):
 1. A `PAPER` strategy is suspended if a suspension rule fires. This works signed or unsigned, and with the kill switch on. A strategy with no evidence (for example one no longer in the registry) is suspended.
@@ -466,7 +466,7 @@ docker compose exec ops python -m trading_system governance release trend-pullba
 
 ### The signing path (owner only, in this order)
 
-**It cannot be completed today:** step 1 fails (D-42) and step 2 fails (D-82). Do not work around a failing step. The stack must be up (§8). Commands that write rule files or the rulebook run one-off with `config\intelligence\` and `docs\` mounted read-write (D-84).
+**It cannot be completed today:** step 1 fails (D-42), step 2 fails (D-82) and the model adoption calibration fails (D-92, §12 step 3), which step 5 also refuses. Do not work around a failing step. The stack must be up (§8). Commands that write rule files or the rulebook run one-off with `config\intelligence\` and `docs\` mounted read-write (D-84).
 
 1. **Calibrate the gate** (§7 step 2):
    ```powershell
@@ -478,7 +478,7 @@ docker compose exec ops python -m trading_system governance release trend-pullba
    ```powershell
    docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --calibration /freqtrade/reports/evidence/<file>.json
    ```
-   **Success looks like:** JSON with `"evidence_complete": true` and both `gate_calibration` and `governance_replay` `"passing"`. The command also succeeds with incomplete evidence, so check these values.
+   **Success looks like:** JSON with `"evidence_complete": true` and `gate_calibration`, `governance_replay` and `model_adoption_calibration` all `"passing"` (verified fact: the last one is `"failing"` today, D-92). The command also succeeds with incomplete evidence, so check these values.
 4. **Read `docs\GOVERNANCE_RULEBOOK.md`.** **Success looks like:** you agree with every rule and value, and the Evidence section shows no missing or failing item.
 5. **Sign the governance rules:**
    ```powershell
@@ -502,6 +502,64 @@ After signing, the committed rulebook was generated with the calibration file, s
 docker compose run --rm -v "${PWD}\docs:/freqtrade/docs:ro" ops governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --check --calibration /freqtrade/reports/evidence/<file>.json
 ```
 **Success looks like:** `"current": true`, exit 0.
+
+## 12. Regime and models (Phase 12)
+
+Phase 12 adds a volatility label beside the trend label (`LOW_VOLATILITY` / `HIGH_VOLATILITY`), per-cell evidence for ranking, and a model track whose only use is to **veto** a candidate trade in dry-run. Nothing here places or sizes an order, changes a risk limit, the allowlist or `dry_run`, or shows that anything is profitable.
+
+**Dormant today (verified fact, code and tests).** Until the rules (§11) and the gate are signed, no model leaves `RESEARCH` and no strategy trades, so the filter and the regime cells do nothing. They cannot be signed today (D-42, D-82, D-92). Retiring is the exception: it runs signed or unsigned.
+
+**Upgrade first.** Do the `strategy status` check of §11, then:
+```powershell
+docker compose build
+docker compose up -d
+docker compose ps
+```
+**Success looks like:** `migrate` shows `Exited (0)` (it applies migration 0009); `freqtrade`, `ops` and `research` show `running`. Compose creates a new volume, `models`: only `research` writes it; `freqtrade` and `ops` mount it read-only (assumption: not run here, no Docker daemon). Rule set 12.0 voids any earlier signature (verified fact: none exists).
+
+**1. Do the regime labels separate anything?** Run it in the `research` container. That container has no downloaded Freqtrade data of its own (verified fact from `docker-compose.yml`: it mounts no `ftdata`), so download it there first; public data, no keys. The files are lost when the container is recreated.
+```powershell
+docker compose exec research freqtrade download-data --config /freqtrade/config/freqtrade/config.json --userdir /freqtrade/user_data --timeframes 1h --days 1100
+docker compose exec research python -m trading_system evaluate regime --datadir /freqtrade/user_data/data/binance
+```
+**Success looks like:** the download ends without errors, and the second command prints `{"report": "reports/evaluation/regime-....json"}`. The file holds `by_label` and `separation` for the trend labels and the same under `volatility`. It changes nothing. (Assumption: not run here.)
+
+**2. See the regime cells a promotion would store.** Use a `validate` report written since Phase 12 (§3):
+```powershell
+docker compose exec ops python -m trading_system evidence cells --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDDTHHMMSS.json
+```
+**Success looks like:** one JSON line with `cells` (trend, volatility, trades, mean R, p-values, `group` and `lower_bound_r`), `alpha` and `tested`. It reads no ledger and changes nothing. A report from before Phase 12 prints `{"error": "report has no regime cells ..."}` (exit 1): run `validate` again. Promotion refuses such a report.
+
+**3. Calibrate the model adoption test** (synthetic trades; changes nothing):
+```powershell
+docker compose exec ops python -m trading_system governance adoption-calibration --out /freqtrade/reports/governance
+```
+**Success looks like:** `"passed": true` and exit 0, with a report in `reports\governance\`. Today (verified fact, measured) it prints `"passed": false`, `"null_adoptions": 20` (target at most 5), `"power_adoptions": 100` (target at least 80) and exits 1. This is a known result, not a fault on your computer (D-92).
+
+**4. Train one model ladder** (needs the archive and universe of §9, and the holdout anchor from `validate`, §3):
+```powershell
+docker compose exec research python -m trading_system research models train --strategy trend-pullback
+```
+**Success looks like:** `{"ladder_id": ..., "trades": n, "folds": 4, "models": {"linear": "linear-filter-trend-pullback@1.0.0", "gbt": "gbt-filter-trend-pullback@1.0.0"}}`, exit 0. The models are `RESEARCH`; training changes no status. `{"refused": ...}` (exit 1) names the reason, for example fewer than 100 trades with model inputs, or a ladder already recorded for this in-sample window (one per window; do not look for a way round it). The range always ends at the current in-sample end, so the holdout is never read.
+
+The `research` service also does this by itself every day at 08:00 UTC, but only for `CONFIRMED`, `PAPER` or `VALIDATED` strategies without a ladder for the current window: today none, so it records nothing. The settings it uses (`config\research\models.yaml`, `governance.yaml`) are those built into the image.
+
+**5. Look, and retire (owner).**
+```powershell
+docker compose exec ops python -m trading_system governance models
+docker compose exec ops python -m trading_system governance model-retire --name gbt-filter-trend-pullback --version 1.0.0 --reason "why"
+```
+**Success looks like:** `models` prints a JSON list with `name`, `version`, `rung`, `strategy`, `spec8`, `status`, `adopted` and `raised_folds` (changes nothing). `model-retire` prints `{"retired": "gbt-filter-trend-pullback@1.0.0"}`, or `{"refused": [...]}` (exit 1). It works signed or unsigned. Replacing an `ACTIVE` model is only done this way: retire it, and a `VALIDATED` successor may be activated by a later hourly run. A newer ladder retires a `VALIDATED` model that waited behind an `ACTIVE` one.
+
+**What happens by itself once everything is signed (verified fact, code and tests).** The hourly governance job (§11) moves a model at most one step per run: `RESEARCH` → `CANDIDATE` (the adoption test, recomputed) → `VALIDATED` (artefact verified) → `ACTIVE` (strategy `PAPER`, no other active filter). It retires a model whose strategy is retired, revised or no longer live, whose artefact is bad, or that a newer ladder supersedes. While promotion is frozen it adds one note, `models: N held while frozen: ...`.
+
+**When an active model fails.** If an `ACTIVE` model's artefact is missing or altered, or one of its inputs is missing, the bot makes **no entry** for that strategy (not a rules-only entry). The daily report counts this under "blocked (model failed)", and the next governance run retires a model with a bad artefact with a critical alert; after that the rules alone decide again. If this happens, check `reports\daily\` and `governance models`.
+
+**Optional check (D-93).** To see whether the trading image ships scikit-learn as a Freqtrade dependency:
+```powershell
+docker compose run --rm --no-deps --entrypoint python freqtrade -c "import importlib.util; print(importlib.util.find_spec('sklearn') is not None)"
+```
+**Success looks like:** `True` or `False`; send the line back. Either is acceptable: this system's code never imports it.
 
 ## Safety notes
 
