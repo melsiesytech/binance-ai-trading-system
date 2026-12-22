@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from trading_system.evidence.stats import TradeR
@@ -17,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[3]
 T0 = datetime(2026, 1, 5, tzinfo=UTC)  # a Monday
 # Measured with the shipped values (deterministic): the null target of 5 is missed. Nothing is
 # tuned to meet it (ruling R1); it is an owner question and blocks signing, as D-82 does.
-MEASURED = (12, 96, False, ["null adoptions 12 > 5"])
+MEASURED = (20, 100, False, ["null adoptions 20 > 5"])
 
 
 @pytest.fixture(scope="module")
@@ -134,64 +135,57 @@ def _with_runs(rules: GovernanceRules, **changes: Any) -> GovernanceRules:
     return rules.model_copy(update={"models": models})
 
 
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {},
-        # uneven R values, weeks that a model empties, folds below the trade minimum
-        {
-            "win_r": Decimal("1.7"),
-            "loss_r": Decimal("-0.9"),
-            "trades_per_fold": 40,
-            "keep_share": Decimal("0.1"),
-        },
-    ],
-)
-def test_calibration_matches_the_loop_definition(
-    rules: GovernanceRules, changes: dict[str, Any]
-) -> None:
-    small = _with_runs(rules, runs=4, seed=3, **changes)
-    rule = small.models
-    assert rule is not None
-    counts = []
-    for power in (False, True):
-        adopted = 0
-        for run in range(rule.calibration.runs):
-            folds = ad.synthetic_folds(rule.calibration, rule.folds, run, power=power)
-            raised = 0
-            for number, (baseline, kept) in enumerate(folds, start=1):
-                model = [t for t, keep in zip(baseline, kept, strict=True) if keep]
-                expected = ad.fold_raised(number, model, baseline, rule)
-                raised += expected.raised
-            adopted += raised >= rule.min_folds_improved
-        counts.append(adopted)
-    result = ad.calibrate_adoption(small)
-    assert [result.null_adoptions, result.power_adoptions] == counts
-
-
-def test_fast_bounds_equal_the_loop_definition(rules: GovernanceRules) -> None:
-    uneven = _with_runs(rules, win_r=Decimal("1.7"), loss_r=Decimal("-0.9"), trades_per_fold=40)
-    rule = uneven.models
-    assert rule is not None
-    bounds = ad.WeeklyBounds(rule)
-    for number, (baseline, kept) in enumerate(
-        ad.synthetic_folds(rule.calibration, rule.folds, 0, power=True), start=1
-    ):
-        model = [t for t, keep in zip(baseline, kept, strict=True) if keep]
-        expected = ad.fold_raised(number, model, baseline, rule)
-        assert bounds(number, baseline, kept) == expected.bound
-
-
 def test_synthetic_folds(rule: ModelRule) -> None:
     target = rule.calibration
     folds = ad.synthetic_folds(target, rule.folds, 1, power=True)
-    assert len(folds) == 4
-    closes = [t.closed for baseline, _ in folds for t in baseline]
+    assert [f["fold"] for f in folds] == [1, 2, 3, 4]
+    rows = [row for fold in folds for row in fold["trades"]]
+    closes = [datetime.fromisoformat(row["closed"]) for row in rows]
     assert closes == sorted(closes) and len(set(closes)) == 600
-    for baseline, kept in folds:
-        assert len(baseline) == len(kept) == 150
-        assert {t.r for t in baseline} == {2.0, -1.0}
-        assert baseline[-1].closed - baseline[0].closed < timedelta(weeks=13)
+    for fold in folds:
+        assert len(fold["trades"]) == 150
+        assert {row["r"] for row in fold["trades"]} == {2.0, -1.0}
+        assert all(set(row["kept"]) == {"linear", "gbt"} for row in fold["trades"])
+    # the rungs are separate models: they do not keep the same trades
+    assert any(row["kept"]["linear"] != row["kept"]["gbt"] for row in rows)
+
+
+@pytest.mark.parametrize("power", [False, True])
+def test_synthetic_rung_streams(rule: ModelRule, power: bool) -> None:
+    """Outcomes come from stream [seed, run, scenario, 0], each rung's picks from its own."""
+    target = rule.calibration
+    folds = ad.synthetic_folds(target, 1, 3, power=power)
+    rows = folds[0]["trades"]
+    good = np.arange(150) % 2 == 0
+    edge = np.where(good, 0.3, -0.3) if power else np.zeros(150)
+    keep = np.where(good, 0.8, 1.0 - 0.8) if power else np.full(150, 0.5)
+    stream = [np.random.default_rng([0, 3, int(power), i]) for i in range(3)]
+    wins = stream[0].random(150) < (edge + 1.0) / 3.0
+    assert [row["r"] for row in rows] == np.where(wins, 2.0, -1.0).tolist()
+    for index, rung in ((1, "linear"), (2, "gbt")):
+        picks = (stream[index].random(150) < keep).tolist()
+        assert [row["kept"][rung] for row in rows] == picks
+
+
+def test_calibration_counts_ladder_decisions(
+    rules: GovernanceRules, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run counts as adopted when the decision adoption really takes leaves the rules."""
+    small = _with_runs(rules, runs=4, seed=3)
+    seen: list[tuple[int, str]] = []
+    real = ad.ladder_decision
+
+    def spy(folds: Sequence[Mapping[str, Any]], rule: ModelRule) -> ad.AdoptionResult:
+        result = real(folds, rule)
+        assert set(result.folds) == {"linear", "gbt"}
+        seen.append((len(folds), result.adopted))
+        return result
+
+    monkeypatch.setattr(ad, "ladder_decision", spy)
+    result = ad.calibrate_adoption(small)
+    assert [folds for folds, _ in seen] == [4] * 8
+    counts = [sum(a != "rules" for _, a in part) for part in (seen[:4], seen[4:])]
+    assert [result.null_adoptions, result.power_adoptions] == counts
 
 
 def test_calibration_deterministic(rules: GovernanceRules) -> None:

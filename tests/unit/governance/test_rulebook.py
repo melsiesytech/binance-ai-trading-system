@@ -320,7 +320,7 @@ def test_shipped_rules_adoption_evidence_fails(
     rules: GovernanceRules, adopted: ad.AdoptionCalibration
 ) -> None:
     item = rb.adoption_evidence(adopted, rules)
-    assert item.status == "failing" and "null adoptions 12 > 5" in item.lines
+    assert item.status == "failing" and "null adoptions 20 > 5" in item.lines
 
 
 def test_rulebook_without_model_sections(rules: GovernanceRules, gate: GateConfig) -> None:

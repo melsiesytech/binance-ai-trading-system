@@ -149,7 +149,7 @@ A model is a trade filter. It moves RESEARCH -> CANDIDATE -> VALIDATED -> ACTIVE
 - 2000 — each bound uses 2000 bootstrap samples of whole calendar weeks — 6.6: the same method as the gate's bounds (`governance.models.bootstrap_samples`)
 - 0 — the adoption bootstrap seed is 0 — 6.6: the same trades give the same decision (`governance.models.seed`)
 - 1 — at most 1 model ladder per strategy and in-sample window counts — 6.6, recommendation: training again until a fold looks better is mining (`governance.models.max_ladders_per_window`)
-- 100 — the adoption test itself is calibrated with 100 simulated runs per scenario — 6.6: the same calibration rule as the gate (`governance.models.calibration.runs`)
+- 100 — the adoption test itself (the whole ladder, one independent model per rung) is calibrated with 100 simulated runs per scenario — 6.6: the same calibration rule as the gate (`governance.models.calibration.runs`)
 - 0 — the adoption calibration seed is 0 — 6.6: the calibration is reproducible (`governance.models.calibration.seed`)
 - 150 — each simulated fold has 150 trades — 6.6, assumption: the sample the claim holds for (`governance.models.calibration.trades_per_fold`)
 - 13 — each simulated fold covers 13 weeks — 6.6, assumption: about a quarter (`governance.models.calibration.weeks_per_fold`)
@@ -197,9 +197,9 @@ A calibration counts only for risk max_drawdown 0.05 and risk_per_trade 0.0025.
 
 ### model_adoption_calibration: failing
 
-- models without skill adopted: 12 of 100
-- models that find the planted edge adopted: 96 of 100
-- null adoptions 12 > 5
+- models without skill adopted: 20 of 100
+- models that find the planted edge adopted: 100 of 100
+- null adoptions 20 > 5
 
 ## What signing authorises
 

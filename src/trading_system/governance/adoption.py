@@ -15,10 +15,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import numpy.typing as npt
 
 from trading_system.domain.models import RUNGS
-from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound, week_key
+from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
 from trading_system.governance.rules import AdoptionCalibrationTargets, GovernanceRules, ModelRule
 
 _T0 = datetime(2000, 1, 3, tzinfo=UTC)  # a Monday, so a fold covers whole calendar weeks
@@ -41,15 +40,6 @@ class AdoptionResult:
     reasons: list[str]
 
 
-def _raised(kept: int, bound: float | None, baseline: float | None, rule: ModelRule) -> bool:
-    return (
-        kept >= rule.min_fold_trades
-        and bound is not None
-        and baseline is not None
-        and bound > baseline
-    )
-
-
 def fold_raised(
     fold: int, model: Sequence[TradeR], baseline: Sequence[TradeR], rule: ModelRule
 ) -> FoldResult:
@@ -67,7 +57,12 @@ def fold_raised(
             return None
 
     ours, theirs = bound(model), bound(baseline)
-    raised = _raised(len(model), ours, theirs, rule)
+    raised = (
+        len(model) >= rule.min_fold_trades
+        and ours is not None
+        and theirs is not None
+        and ours > theirs
+    )
     return FoldResult(fold, len(model), len(baseline), ours, theirs, raised)
 
 
@@ -134,96 +129,64 @@ def missed_targets(
 
 def synthetic_folds(
     target: AdoptionCalibrationTargets, folds: int, run: int, *, power: bool
-) -> list[tuple[list[TradeR], npt.NDArray[np.bool_]]]:
-    """One run: per fold, every trade (the rules keep them all) and which the model keeps.
+) -> list[dict[str, Any]]:
+    """One run, shaped as ``ModelAdoption.folds`` rows that ``ladder_decision`` reads: per
+    fold every trade, and which of them each rung above the rules keeps.
 
-    Null: no trade has an edge and the model keeps at random. Power: every second trade has
-    ``+planted_edge_r`` and the others ``-planted_edge_r``; the model tells them apart with
-    probability ``planted_accuracy``."""
+    Each rung is an independent model. Null: no trade has an edge and a model keeps at
+    random. Power: every second trade has ``+planted_edge_r`` and the others
+    ``-planted_edge_r``; a model tells them apart with probability ``planted_accuracy``."""
     n = target.trades_per_fold
     win, loss = float(target.win_r), float(target.loss_r)
     good = np.arange(n) % 2 == 0
     if power:
         planted = float(target.planted_edge_r)
         edge = np.where(good, planted, -planted)
-        keep_share = float(target.planted_accuracy)
-        keep = np.where(good, keep_share, 1.0 - keep_share)
+        accuracy = float(target.planted_accuracy)
+        keep = np.where(good, accuracy, 1.0 - accuracy)
     else:
         edge = np.zeros(n)
         keep = np.full(n, float(target.keep_share))
     width = timedelta(weeks=target.weeks_per_fold)
-    rng = np.random.default_rng([target.seed, run, int(power)])
+    # one stream per rung index: 0 (the rules) draws the outcomes, the others the picks
+    streams = [
+        np.random.default_rng([target.seed, run, int(power), index]) for index in range(len(RUNGS))
+    ]
     out = []
     for fold in range(folds):
-        rs = np.where(rng.random(n) < (edge - loss) / (win - loss), win, loss)
-        kept = rng.random(n) < keep
+        rs = np.where(streams[0].random(n) < (edge - loss) / (win - loss), win, loss).tolist()
+        kept = {
+            rung: (streams[index].random(n) < keep).tolist()
+            for index, rung in enumerate(RUNGS[1:], start=1)
+        }
         start = _T0 + width * fold
-        trades = [TradeR("BTC/USDT", start + width * i / n, r) for i, r in enumerate(rs.tolist())]
-        out.append((trades, kept))
+        trades = [
+            {
+                "pair": "BTC/USDT",
+                "closed": (start + width * i / n).isoformat(),
+                "r": r,
+                "kept": {rung: picks[i] for rung, picks in kept.items()},
+            }
+            for i, r in enumerate(rs)
+        ]
+        out.append({"fold": fold + 1, "trades": trades})
     return out
 
 
-class WeeklyBounds:
-    """``expectancy_lower_bound`` as ``fold_raised`` calls it, for synthetic folds. Every run
-    has the same close times, so the weeks of a fold and the resampled week picks are worked
-    out once. Equal to the loop definition to the last bit."""
-
-    def __init__(self, rule: ModelRule) -> None:
-        self._rule = rule
-        self._weeks: dict[int, list[slice]] = {}
-        self._picks: dict[tuple[int, int], npt.NDArray[np.int64]] = {}
-
-    def _slices(self, fold: int, trades: Sequence[TradeR]) -> list[slice]:
-        if fold not in self._weeks:
-            keys = [week_key(t.closed) for t in trades]  # in time order
-            starts = [i for i, k in enumerate(keys) if i == 0 or k != keys[i - 1]]
-            ends = [*starts[1:], len(keys)]
-            self._weeks[fold] = [slice(a, b) for a, b in zip(starts, ends, strict=True)]
-        return self._weeks[fold]
-
-    def __call__(
-        self, fold: int, trades: Sequence[TradeR], kept: npt.NDArray[np.bool_]
-    ) -> float | None:
-        rs = np.array([t.r for t in trades])
-        weeks = [rs[s][kept[s]].tolist() for s in self._slices(fold, trades)]
-        weeks = [w for w in weeks if w]
-        k = len(weeks)
-        if k < 2:
-            return None
-        rule = self._rule
-        if (fold, k) not in self._picks:
-            rng = np.random.default_rng([rule.seed, fold])
-            self._picks[fold, k] = rng.integers(0, k, size=(rule.bootstrap_samples, k))
-        picks = self._picks[fold, k]
-        sums = np.array([sum(w) for w in weeks], dtype=float)
-        counts = np.array([len(w) for w in weeks], dtype=float)
-        means = sums[picks].sum(axis=1) / counts[picks].sum(axis=1)
-        return float(np.quantile(means, 1.0 - float(rule.lower_bound_confidence)))
-
-
 def calibrate_adoption(rules: GovernanceRules) -> AdoptionCalibration:
-    """How often the adoption test adopts a model with no skill (null) and one that finds a
-    planted edge (power). Deterministic; raises ``ValueError`` without a models section."""
+    """How often the whole ladder adopts some model when none has skill (null) and when each
+    finds a planted edge (power), decided by ``ladder_decision`` as adoption is.
+    Deterministic; raises ``ValueError`` without a models section."""
     rule = rules.models
     if rule is None:
         raise ValueError("governance rules have no models section")
     target = rule.calibration
-    bounds = WeeklyBounds(rule)
     adoptions = []
     for power in (False, True):
         adopted = 0
         for run in range(target.runs):
-            raised = 0
             folds = synthetic_folds(target, rule.folds, run, power=power)
-            for number, (trades, kept) in enumerate(folds, start=1):
-                every = np.ones(len(trades), dtype=bool)
-                raised += _raised(
-                    int(kept.sum()),
-                    bounds(number, trades, kept),
-                    bounds(number, trades, every),
-                    rule,
-                )
-            adopted += raised >= rule.min_folds_improved
+            adopted += ladder_decision(folds, rule).adopted != RUNGS[0]
         adoptions.append(adopted)
     null, found = adoptions
     failed = missed_targets(target, null, found)

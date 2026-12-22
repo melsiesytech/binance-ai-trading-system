@@ -16,7 +16,13 @@ from trading_system.domain.events import SystemEvent
 from trading_system.evidence.calibration import set_hash_line
 from trading_system.evidence.gate import load_gate
 from trading_system.governance import rulebook as rb
-from trading_system.governance.rules import SIGNED, GovernanceRules, load_rules, signed_payload
+from trading_system.governance.rules import (
+    SECTIONS_MISSING,
+    SIGNED,
+    GovernanceRules,
+    load_rules,
+    signed_payload,
+)
 from trading_system.persistence.ledger import Ledger
 
 STALE = "rulebook is not current: regenerate it with governance rulebook"
@@ -65,6 +71,8 @@ def sign_rules(
             if item.status != "passing"
         ]
         reasons += failing or ["rulebook evidence is incomplete or failing"]
+    if rules.regime_cells is None or rules.models is None:
+        reasons.append(SECTIONS_MISSING)
     # what is signed must be what the rulebook describes, also if a file changed meanwhile
     gate_sha = gate.thresholds_sha256()
     if (

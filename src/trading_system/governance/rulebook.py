@@ -440,7 +440,8 @@ RULES: tuple[RuleText, ...] = (
     ),
     _g(
         "models.calibration.runs",
-        "the adoption test itself is calibrated with {value} simulated runs per scenario",
+        "the adoption test itself (the whole ladder, one independent model per rung) is "
+        "calibrated with {value} simulated runs per scenario",
         "6.6: the same calibration rule as the gate",
     ),
     _g(
@@ -796,7 +797,7 @@ def render(
             node = values[rule.source]
             for part in rule.path.split("."):
                 node = None if node is None else node[part]
-            if node is None:  # a section the rules lack: signing is refused by its evidence
+            if node is None:  # a section the rules lack: sign_rules refuses such a file
                 continue
             words = rule.words.format(value=node)
             lines.append(f"- {node} — {words} — {rule.rationale} (`{label}`)")

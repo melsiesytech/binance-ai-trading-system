@@ -13,6 +13,7 @@ from functools import cache
 from pathlib import Path
 
 import pytest
+import yaml
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.events import SystemEvent
@@ -164,6 +165,26 @@ def test_sign_refused_when_replay_fails(config_dir: Path, ledger: Ledger, tmp_pa
         EVIDENCE + "governance_replay: failing",
         EVIDENCE + "model_adoption_calibration: failing",
     ]
+
+
+@pytest.mark.parametrize("section", ["regime_cells", "models"])
+def test_sign_refused_without_new_section(
+    config_dir: Path,
+    ledger: Ledger,
+    passing: tuple[Path, Path],
+    tmp_path: Path,
+    section: str,
+) -> None:
+    _, calibration = passing
+    path = config_dir / "intelligence/governance.yaml"
+    data = yaml.safe_load(path.read_text())
+    del data[section]
+    path.write_text(yaml.safe_dump(data))
+    book = _book(config_dir, calibration, tmp_path / "RULEBOOK.md")  # current again
+    reasons = _refused(config_dir, book, calibration, ledger)
+    assert gr.SECTIONS_MISSING in reasons
+    if section == "regime_cells":  # no evidence item covers it: the only reason
+        assert reasons == [gr.SECTIONS_MISSING]
 
 
 @pytest.mark.parametrize("name", FILES)
