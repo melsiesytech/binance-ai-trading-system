@@ -132,12 +132,14 @@ class Ledger:
 
         ``newest_check`` is (model, filters, id): refuse with ``StaleState`` unless the
         newest row of ``model`` matching ``filters`` was ``id`` before this write. The
-        filters must name a ``strategy_key``, which is the PostgreSQL advisory lock that
-        serialises concurrent writers. Proposals and feature snapshots have checks of their
-        own and go through ``record``."""
+        filters must name a ``strategy_key`` (``ValueError`` otherwise), which is the
+        PostgreSQL advisory lock that serialises concurrent writers. Proposals and
+        feature snapshots have checks of their own and go through ``record``."""
         for item in items:
             if isinstance(item, TradeProposal | FeatureSnapshot):
                 raise TypeError(f"{type(item).__name__} must be written with record()")
+        if newest_check is not None and "strategy_key" not in newest_check[1]:
+            raise ValueError("newest_check filters must name a strategy_key")
         checked = [type(i).model_validate(i.model_dump()) for i in items]
         rows = [(_table(type(i)), to_row(i)) for i in checked]
         with self._engine.begin() as conn:

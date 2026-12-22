@@ -195,6 +195,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    held = [
+        table
+        for table in ("strategy_transitions", "governance_evidence")
+        if op.get_bind().execute(sa.text(f"SELECT 1 FROM {table} LIMIT 1")).first()  # noqa: S608
+    ]
+    if held:
+        raise RuntimeError(
+            f"cannot downgrade below 0008: {', '.join(held)} would be dropped with rows in it, "
+            "and ledger rows are never changed or removed"
+        )
     used = [
         row[0]
         for row in op.get_bind().execute(

@@ -4,7 +4,7 @@ TEST_DATABASE_URL points at PostgreSQL (CI `postgres` job), on PostgreSQL as wel
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -41,6 +41,12 @@ def wipe_database(url: str) -> None:
                 conn.execute(text("DROP FUNCTION IF EXISTS ledger_append_only()"))
     finally:
         engine.dispose()
+
+
+@pytest.fixture
+def wipe() -> Callable[[str], None]:
+    """``wipe_database`` for test modules: ``conftest`` is not a unique module name."""
+    return wipe_database
 
 
 @pytest.fixture(

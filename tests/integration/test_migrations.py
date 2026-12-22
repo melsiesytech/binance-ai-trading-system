@@ -216,3 +216,24 @@ def test_migration_0008_upgrade_downgrade(ledger_url: str) -> None:
         assert "strategy_transitions" in _tables(ledger_url)
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("table", ["strategy_transitions", "governance_evidence"])
+def test_migration_0008_downgrade_refused_with_governance_rows(ledger_url: str, table: str) -> None:
+    engine = make_engine(ledger_url)
+    try:
+        ledger = Ledger(engine)
+        chain = build_chain()
+        # legacy statuses only: the governance row alone must stop the downgrade
+        for record in chain.records()[:-2]:
+            ledger.record(record)
+        row = chain.transition if table == "strategy_transitions" else chain.governance_evidence
+        ledger.record(row)
+        with pytest.raises(
+            RuntimeError, match=f"cannot downgrade.*{table}.*never changed or removed"
+        ):
+            command.downgrade(alembic_config(ledger_url), "0007")
+        assert ledger.get(type(row), row.id) == row
+        assert {"strategy_transitions", "governance_evidence"} <= set(_tables(ledger_url))
+    finally:
+        engine.dispose()

@@ -124,6 +124,12 @@ def test_transition_record_validates_rule_pattern() -> None:
         _transition(trigger="model")
 
 
+def test_transition_record_refuses_no_change() -> None:
+    for status in S:
+        with pytest.raises(ValidationError, match="from_status"):
+            _transition(from_status=status, to_status=status)
+
+
 TRADES: list[dict[str, Any]] = [
     {"pair": "BTC/USDT", "closed": "2026-01-02T00:00:00+00:00", "r": 1.5},
     {"pair": "ETH/USDT", "closed": "2026-01-03T05:00:00Z", "r": -1.0},
@@ -191,6 +197,22 @@ def test_evidence_trade_outside_range_refused() -> None:
 def test_evidence_malformed_trade_refused(bad: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         _evidence([bad])
+
+
+@pytest.mark.parametrize("pair", ["BTC/EUR", "btc/usdt", "BTC/USDT:USDT", ""])
+def test_evidence_pairs_are_spot_usdt(pair: str) -> None:
+    with pytest.raises(ValidationError, match="spot"):
+        _evidence(pairs=["BTC/USDT", "ETH/USDT", pair])
+
+
+def test_evidence_trade_pair_must_be_listed() -> None:
+    with pytest.raises(ValidationError, match="not in pairs"):
+        _evidence(pairs=["BTC/USDT"])
+
+
+def test_evidence_engine_version_not_empty() -> None:
+    with pytest.raises(ValidationError, match="engine_version"):
+        _evidence(engine_version="")
 
 
 def test_evidence_trade_rs_round_trip() -> None:

@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import Engine, text
+from pydantic_core import PydanticSerializationError
+from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import IntegrityError
 
 from trading_system.config.risk import load_risk_config
@@ -150,7 +151,8 @@ def test_apply_transition_writes_the_three_rows(
     [
         ({"event_kind": "Not A Kind"}, ValidationError),
         ({"reason": ""}, ValidationError),
-        ({"event_payload": {"x": object()}}, Exception),  # fails inside the transaction
+        # accepted by SystemEvent; fails in record_all, serialising the third row
+        ({"event_payload": {"x": object()}}, PydanticSerializationError),
     ],
 )
 def test_apply_transition_writes_three_rows_atomically(
@@ -163,6 +165,54 @@ def test_apply_transition_writes_three_rows_atomically(
     current = _row(ledger, config, S.DRAFT)
     with pytest.raises(error):
         _apply(ledger, current, S.SCREENED, **bad)
+    assert _counts(engine) == (1, 0, 0)
+
+
+def test_apply_transition_last_insert_failure_persists_nothing(
+    ledger: Ledger, engine: Engine, config: ConfigVersion
+) -> None:
+    current = _row(ledger, config, S.DRAFT)
+    inserted: list[str] = []
+
+    def fail_on_event(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+        if not statement.startswith("INSERT INTO "):
+            return
+        table = statement.split()[2]
+        if table == "system_events":
+            raise RuntimeError("third insert failed")
+        inserted.append(table)
+
+    event.listen(engine, "before_cursor_execute", fail_on_event)
+    try:
+        with pytest.raises(RuntimeError, match="third insert failed"):
+            _apply(ledger, current, S.SCREENED)
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_on_event)
+    assert inserted == ["strategy_definitions", "strategy_transitions"]
+    assert _counts(engine) == (1, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["strategy", "version", "from", "to", "definition_id", "transition_id", "rule", "reason"],
+)
+def test_event_payload_cannot_overwrite_core_keys(
+    ledger: Ledger, engine: Engine, config: ConfigVersion, key: str
+) -> None:
+    current = _row(ledger, config, S.DRAFT)
+    with pytest.raises(ValueError, match=f"event_payload.*{key}"):
+        _apply(ledger, current, S.SCREENED, event_payload={key: "forged", "report": "r.json"})
+    assert _counts(engine) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("filters", [{}, {"status": StrategyStatus.DRAFT}])
+def test_record_all_newest_check_needs_strategy_key(
+    ledger: Ledger, engine: Engine, config: ConfigVersion, filters: dict[str, Any]
+) -> None:
+    row = _row(ledger, config, S.DRAFT)
+    event_row = SystemEvent(recorded_at=T0, kind="ops.test")
+    with pytest.raises(ValueError, match="strategy_key"):
+        ledger.record_all([event_row], newest_check=(StrategyDefinition, filters, row.id))
     assert _counts(engine) == (1, 0, 0)
 
 

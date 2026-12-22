@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -16,7 +16,7 @@ from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.intelligence import StrategyDefinition, transition
 from trading_system.monitoring.health import check_health
-from trading_system.persistence.db import downgrade_base, make_engine, run_migrations
+from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
 from trading_system.persistence.roles import ensure_app_role
 
@@ -26,11 +26,11 @@ ROLE, PASSWORD = "trading_app_test", "app-pw-test"
 
 
 @pytest.fixture
-def app_url() -> Iterator[str]:
+def app_url(wipe: Callable[[str], None]) -> Iterator[str]:
     if not PG_URL:
         pytest.skip("TEST_DATABASE_URL not set")
     assert "test" in (make_url(PG_URL).database or ""), "tests wipe this database"
-    downgrade_base(PG_URL)
+    wipe(PG_URL)
     run_migrations(PG_URL)
     owner = make_engine(PG_URL)
     ensure_app_role(owner, ROLE, PASSWORD)
@@ -39,7 +39,7 @@ def app_url() -> Iterator[str]:
     yield (
         make_url(PG_URL).set(username=ROLE, password=PASSWORD).render_as_string(hide_password=False)
     )
-    downgrade_base(PG_URL)
+    wipe(PG_URL)
 
 
 def test_app_role_can_insert_governance_rows(app_url: str) -> None:

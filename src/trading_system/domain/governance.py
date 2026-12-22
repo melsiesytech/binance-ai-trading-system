@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from pydantic import Field, model_validator
 
 from trading_system.domain.enums import StrategyStatus
-from trading_system.domain.types import PAIR_RE, Record, UtcDatetime
+from trading_system.domain.types import Pair, Record, UtcDatetime
 from trading_system.domain.versions import SemVer, Sha256Hex, Slug
 
 if TYPE_CHECKING:
@@ -47,6 +47,12 @@ class StrategyTransition(Record):
     rules_signed: bool
     gate_thresholds_sha256: Sha256Hex | None
     evidence: dict[str, Any]
+
+    @model_validator(mode="after")
+    def _changes_status(self) -> StrategyTransition:
+        if self.from_status == self.to_status:
+            raise ValueError(f"from_status and to_status are both {self.to_status.value}")
+        return self
 
 
 def trades_digest(trades: Sequence[Mapping[str, Any]]) -> str:
@@ -76,10 +82,10 @@ class GovernanceEvidence(Record):
     data_from: UtcDatetime
     data_to: UtcDatetime
     costs: dict[str, Any]
-    pairs: list[str]
+    pairs: list[Pair]
     trades: list[dict[str, Any]]
     trades_sha256: Sha256Hex
-    engine_version: str
+    engine_version: Annotated[str, Field(min_length=1)]
 
     @model_validator(mode="after")
     def _consistent(self) -> GovernanceEvidence:
@@ -89,8 +95,8 @@ class GovernanceEvidence(Record):
             if set(trade) != _TRADE_KEYS:
                 raise ValueError(f"a trade has exactly pair, closed and r: {trade}")
             pair, r = trade["pair"], trade["r"]
-            if not isinstance(pair, str) or not PAIR_RE.match(pair):
-                raise ValueError(f"{pair!r} is not a spot BASE/USDT pair")
+            if pair not in self.pairs:  # every entry of pairs is a spot BASE/USDT pair
+                raise ValueError(f"trade pair {pair!r} is not in pairs")
             if not isinstance(r, float) or not math.isfinite(r):
                 raise ValueError(f"trade R must be a finite float: {r!r}")
             if not self.data_from <= _closed_at(trade["closed"]) <= self.data_to:

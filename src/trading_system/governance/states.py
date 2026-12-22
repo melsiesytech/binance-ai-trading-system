@@ -42,6 +42,9 @@ class TransitionRefused(ValueError):
 
 def identity(ledger: Ledger, d: StrategyDefinition) -> str:
     """The spec hash of a strategy row, as ``validate`` and ``research parity`` compute it."""
+    # Transitions out of FORWARD_STATUSES (suspension, retirement) need the identity too.
+    # The refusal below cannot block them for a stored row: the foreign key on
+    # config_version_id guarantees that the config version exists.
     config = ledger.get(ConfigVersion, d.config_version_id)
     if config is None:
         raise TransitionRefused(
@@ -99,21 +102,21 @@ def apply_transition(
         gate_thresholds_sha256=stamp.gate_thresholds_sha256,
         evidence=dict(evidence),
     )
-    event = SystemEvent(
-        recorded_at=now,
-        kind=event_kind,
-        payload={
-            "strategy": current.strategy_key,
-            "version": current.version,
-            "from": current.status.value,
-            "to": to.value,
-            "definition_id": str(row.id),
-            "transition_id": str(record.id),
-            "rule": rule,
-            "reason": reason,
-            **(event_payload or {}),
-        },
-    )
+    core = {
+        "strategy": current.strategy_key,
+        "version": current.version,
+        "from": current.status.value,
+        "to": to.value,
+        "definition_id": str(row.id),
+        "transition_id": str(record.id),
+        "rule": rule,
+        "reason": reason,
+    }
+    extra = dict(event_payload or {})
+    overlap = sorted(core.keys() & extra.keys())
+    if overlap:
+        raise ValueError(f"event_payload must not overwrite core event keys: {', '.join(overlap)}")
+    event = SystemEvent(recorded_at=now, kind=event_kind, payload={**core, **extra})
     try:
         ledger.record_all(
             [row, record, event],
