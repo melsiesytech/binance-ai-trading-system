@@ -339,6 +339,22 @@ def test_promotion_needs_reference(tmp_path: Path) -> None:
     assert reasons == ["no one-slot reference for this spec (research governance reference)"]
 
 
+def test_unusable_reference_is_refused_not_crashed(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    latest = ledger.latest
+
+    def corrupt(model: Any, **filters: Any) -> Any:
+        if model is GovernanceEvidence:
+            raise ValueError("trades_sha256 does not match the trades")
+        return latest(model, **filters)
+
+    monkeypatch.setattr(ledger, "latest", corrupt)
+    assert refusals(report(), ledger) == [
+        "one-slot reference unusable: ValueError: trades_sha256 does not match the trades"
+    ]
+
+
 def test_promotion_still_refused_today(ledger: Ledger) -> None:
     assert refusals(report(), ledger, SHIPPED) == [UNSIGNED]
 

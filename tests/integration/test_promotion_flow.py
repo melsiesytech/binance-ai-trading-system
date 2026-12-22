@@ -5,6 +5,7 @@ trades), then dry-run ranking uses exactly the holdout evidence stored with the 
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -405,6 +406,53 @@ def test_cli_strategy_commands(
     engine.dispose()
     assert change is not None and change.gate_thresholds_sha256 == CFG.thresholds_sha256()
     assert change.rules_sha256 is not None and not change.rules_signed
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("gate.yaml", None),
+        ("gate.yaml", "{nope"),
+        ("gate.yaml", "- 1"),
+        ("governance.yaml", "{nope"),
+        ("governance.yaml", "- 1"),
+    ],
+)
+def test_suspend_and_retire_work_with_unusable_files(
+    ledger_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    name: str,
+    content: str | None,
+) -> None:
+    """Risk-reducing commands always work; only the unusable file's hash stays empty."""
+    from trading_system.__main__ import main
+    from trading_system.integrations.freqtrade import launch
+
+    config = tmp_path / "config"
+    shutil.copytree(ROOT / "config", config)
+    path = config / "intelligence" / name
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content)
+    monkeypatch.setattr(launch, "CONFIG_DIR", config)
+    engine = make_engine(ledger_url)
+    ledger = Ledger(engine)
+    ledger.record(transition(seed(ledger), StrategyStatus.PAPER, T0 + 3 * US))
+    monkeypatch.setenv("DATABASE_URL", ledger_url)
+    monkeypatch.chdir(tmp_path)
+
+    for command, status in (("suspend", "SUSPENDED"), ("retire", "RETIRED")):
+        assert main(["strategy", command, "trend-pullback", "--reason", "x"]) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == status
+        change = ledger.latest(StrategyTransition, strategy_key="trend-pullback")
+        assert change is not None and change.rule == f"owner.{command}"
+        assert (change.gate_thresholds_sha256 is None) == (name == "gate.yaml")
+        assert (change.rules_sha256 is None) == (name == "governance.yaml")
+        assert not change.rules_signed
+    engine.dispose()
 
 
 def test_mark_backtested_command_gone(capsys: Any) -> None:
