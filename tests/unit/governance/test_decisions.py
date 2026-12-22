@@ -266,3 +266,12 @@ def test_risk_rule_sets() -> None:
 
 def test_risk_rule_sets_empty_when_snapshot_unusable() -> None:
     assert gd.risk_rule_sets(_state(RULES, None, unusable=True)) == []
+
+
+@pytest.mark.parametrize(
+    ("fire", "owner_forced", "allowed"),
+    [(True, False, True), (True, True, False), (False, False, False), (False, True, False)],
+)
+def test_may_reinstate(fire: bool, owner_forced: bool, allowed: bool) -> None:
+    check = gd.Check(fire, "reinstate.forward", "forward test")
+    assert gd.may_reinstate(check, owner_forced=owner_forced) is allowed

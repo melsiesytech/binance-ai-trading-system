@@ -27,6 +27,7 @@ from trading_system.governance.rules import GovernanceRules
 
 _Floats = npt.NDArray[np.float64]
 _T0 = datetime(2000, 1, 3, tzinfo=UTC)  # any Monday: the timelines only use differences
+_REFERENCE_STREAM = 2**32 - 1  # the reference's rng stream; no run index reaches it
 _TIE = 1e-9  # closer than this, the mean is recomputed exactly as the decision rule does
 
 
@@ -111,11 +112,6 @@ def _evidence(
     )
 
 
-def reinstates(check: decisions.Check, owner_forced: bool) -> bool:
-    """A passing forward test reinstates, unless the owner forced the suspension."""
-    return check.fire and not owner_forced
-
-
 def _retirement_checks(rules: GovernanceRules) -> dict[str, bool]:
     count = rules.reinstatement.min_forward_trades
     winners = [float(rules.replay.win_r)] * count
@@ -141,15 +137,18 @@ def _retirement_checks(rules: GovernanceRules) -> dict[str, bool]:
 
     return {
         "ninety_days": (
-            not reinstates(failing, False)
+            not decisions.may_reinstate(failing, owner_forced=False)
             and not retired(1, _T0, _T0 + timedelta(days=89, hours=23))
             and retired(1, _T0, _T0 + timedelta(days=90))
         ),
         "second_suspension": (
-            not retired(1, _T0, _T0) and reinstates(passing, False) and retired(2, again, again)
+            not retired(1, _T0, _T0)
+            and decisions.may_reinstate(passing, owner_forced=False)
+            and retired(2, again, again)
         ),
         "forward_not_holdout": refused,
-        "owner_forced_sticky": passing.fire and not reinstates(passing, True),
+        "owner_forced_sticky": passing.fire
+        and not decisions.may_reinstate(passing, owner_forced=True),
     }
 
 
@@ -168,7 +167,8 @@ def replay(
     onset = target.decay_after_trades
     decaying = np.where(np.arange(trades) < onset, edge, decayed)
 
-    reference = _series(np.random.default_rng(seed).random(trades), edge, win, loss).tolist()
+    draws = np.random.default_rng([seed, _REFERENCE_STREAM]).random(trades)
+    reference = _series(draws, edge, win, loss).tolist()
     floors = _floors(rules, reference, trades)
     first_n = rules.suspension.min_dry_run_trades
 

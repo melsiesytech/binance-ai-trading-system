@@ -50,20 +50,21 @@ def test_replay_is_deterministic() -> None:
 
 
 def test_shipped_rules_replay_result_is_pinned(shipped: gp.ReplayResult) -> None:
-    """The shipped rules miss the D-82 detection target; D-82 is an open owner decision.
+    """The shipped rules miss both D-82 targets; D-82 is an open owner decision.
 
     This pins the measured deterministic result (runs=100, seed=0); it is not a pass.
     """
     assert shipped.rules_sha256 == RULES.rules_sha256()
     assert (shipped.runs, shipped.seed) == (100, 0)
-    assert shipped.detections == 29, shipped.to_json()
-    assert shipped.false_suspensions == 6, shipped.to_json()
+    assert shipped.detections == 61, shipped.to_json()
+    assert shipped.false_suspensions == 58, shipped.to_json()
     assert shipped.passed is False
-    assert shipped.failed == ["detections 29 < 80"]
+    assert shipped.failed == ["detections 61 < 80", "false suspensions 58 > 10"]
     assert shipped.retirement_checks == dict.fromkeys(CHECKS, True)
 
 
-def test_no_edge_change_rarely_suspends() -> None:
+def test_no_edge_change_result_is_pinned() -> None:
+    """Without any decay the stable runs are suspended as often: above the D-82 limit of 10."""
     result = gp.replay(
         RULES.model_copy(
             update={
@@ -73,7 +74,8 @@ def test_no_edge_change_rarely_suspends() -> None:
             }
         )
     )
-    assert result.false_suspensions <= 10, result.to_json()
+    assert result.false_suspensions == 58, result.to_json()
+    assert "false suspensions 58 > 10" in result.failed
     # the "decaying" path is then the stable one
     assert result.detections + result.early_suspensions <= result.false_suspensions
     assert f"detections {result.detections} < 80" in result.failed
@@ -102,7 +104,11 @@ def test_broken_rules_fail_their_retirement_check(blocks: dict[str, Any], broken
 
 def test_failed_lists_misses() -> None:
     rules = RULES.model_copy(
-        update={"replay": RULES.replay.model_copy(update={"min_detections": 101})}
+        update={
+            "replay": RULES.replay.model_copy(
+                update={"min_detections": 101, "max_false_suspensions": 100}
+            )
+        }
     )
     result = gp.replay(rules)
     assert result.passed is False
@@ -135,6 +141,40 @@ def test_reference_shared_across_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(calls[0][0]) == 312 and set(calls[0][0]) == {2.0, -1.0}
 
 
+def test_reference_is_not_run_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    references: list[list[float]] = []
+
+    def spy(reference_r: Sequence[float], *args: Any) -> float:
+        references.append(list(reference_r))
+        return -10.0  # no suspensions; only the reference is wanted
+
+    monkeypatch.setattr(gd, "reference_percentile", spy)
+    gp.replay(RULES, runs=1, seed=0)
+    edge = float(RULES.replay.reference_edge_r)
+    uniforms = np.random.default_rng([0, 0]).random(312)  # run 0's stable path
+    assert references[0] != np.where(uniforms < (edge + 1) / 3, 2.0, -1.0).tolist()
+
+
+def test_owner_forced_sticky_uses_the_shared_predicate(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(check: gd.Check, *, owner_forced: bool) -> bool:
+        return check.fire  # reinstates an owner-forced suspension
+
+    monkeypatch.setattr(gd, "may_reinstate", broken)
+    result = gp.replay(_rules(), runs=1)
+    assert result.retirement_checks["owner_forced_sticky"] is False
+    assert "retirement check owner_forced_sticky failed" in result.failed
+
+
+def test_forward_not_holdout_fails_if_old_trades_are_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # evidence without validation accepts trades closed before the suspension
+    monkeypatch.setattr(gp, "GovernanceEvidence", gp.GovernanceEvidence.model_construct)
+    result = gp.replay(_rules(), runs=1)
+    assert result.retirement_checks["forward_not_holdout"] is False
+    assert "retirement check forward_not_holdout failed" in result.failed
+
+
 @pytest.mark.parametrize(("win", "loss", "seed"), [("2", "-1", 0), ("1.7", "-0.9", 5)])
 def test_matches_loop_definition(win: str, loss: str, seed: int) -> None:
     """The vectorised replay equals the ops job's check applied after every trade."""
@@ -151,7 +191,7 @@ def test_matches_loop_definition(win: str, loss: str, seed: int) -> None:
 
     stable_edges = [float(target.reference_edge_r)] * trades
     decay_edges = stable_edges[:onset] + [float(target.decayed_edge_r)] * (trades - onset)
-    reference = series(np.random.default_rng(seed).random(trades), stable_edges)
+    reference = series(np.random.default_rng([seed, 2**32 - 1]).random(trades), stable_edges)
 
     def first(path: list[float]) -> int | None:
         for n in range(1, trades + 1):

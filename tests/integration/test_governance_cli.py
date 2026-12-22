@@ -127,8 +127,9 @@ def test_replay_cli_exits_zero_on_pass(
 ) -> None:
     path = config_dir / "intelligence/governance.yaml"  # the tmp copy: an easy target
     text = path.read_text()
-    assert "min_detections: 80" in text
-    path.write_text(text.replace("min_detections: 80", "min_detections: 1"))
+    assert "min_detections: 80" in text and "max_false_suspensions: 10" in text
+    text = text.replace("min_detections: 80", "min_detections: 1")
+    path.write_text(text.replace("max_false_suspensions: 10", "max_false_suspensions: 100"))
     assert main(["governance", "replay", "--out", str(tmp_path / "r")]) == 0
     assert json.loads(capsys.readouterr().out)["passed"] is True
 
@@ -150,3 +151,19 @@ def test_replay_cli_unusable_rules(
     assert main(["governance", "replay", "--out", str(tmp_path / "r")]) == 1
     assert "error" in json.loads(capsys.readouterr().out)
     assert not (tmp_path / "r").exists()
+
+
+def test_replay_cli_unwritable_out(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "file"
+    out.write_text("not a directory")
+    assert main(["governance", "replay", "--out", str(out), "--runs", "1"]) == 1
+    assert "FileExistsError" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("seed", ["x", "1.5", "-1"])
+def test_replay_cli_bad_seed(seed: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["governance", "replay", "--out", "unused", f"--seed={seed}"])
+    assert f"expected a non-negative integer, got '{seed}'" in capsys.readouterr().err

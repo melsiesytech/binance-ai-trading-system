@@ -211,6 +211,11 @@ def reinstatement_check(
     )
 
 
+def may_reinstate(check: Check, *, owner_forced: bool) -> bool:
+    """A passing forward test reinstates, unless the owner forced the suspension."""
+    return check.fire and not owner_forced
+
+
 def retirement_check(
     suspensions: int,
     suspended_since: datetime,

@@ -275,7 +275,11 @@ def _governance_replay(args: argparse.Namespace) -> int:
         print(json.dumps({"error": f"governance rules unusable: {type(exc).__name__}: {exc}"}))
         return 1
     result = replay(rules, runs=args.runs, seed=args.seed)
-    write_replay(result, args.out)
+    try:
+        write_replay(result, args.out)
+    except OSError as exc:
+        print(json.dumps({"error": f"cannot write the report: {type(exc).__name__}: {exc}"}))
+        return 1
     print(json.dumps(result.to_json()))
     return 0 if result.passed else 1
 
@@ -1080,9 +1084,12 @@ def _positive_int(value: str) -> int:
 
 
 def _non_negative_int(value: str) -> int:
-    number = int(value)
+    try:
+        number = int(value)
+    except ValueError:
+        number = -1
     if number < 0:
-        raise argparse.ArgumentTypeError("must be 0 or more")
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}")
     return number
 
 
