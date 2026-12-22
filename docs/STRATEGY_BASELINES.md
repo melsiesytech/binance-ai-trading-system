@@ -11,7 +11,7 @@
 - Stops are placed in Freqtrade (`custom_stoploss`) and are never blocked by the risk engine. Every trade also has a time stop. No averaging down, no adding to a position, no martingale. **[owner rule]**
 - Exit decisions come only from the strategy that opened the trade (`enter_tag`). **[spec]**
 - Costs assumed in research: 0.1% fee per side, 0.05% slippage per side plus half the spread (`docs/BACKTESTING_AND_VALIDATION.md`). **[assumption, to calibrate with dry-run fills]**
-- Each parameter has an allowed range for the sensitivity test (±20% must not collapse results). Tuning happens on in-sample data only; the most recent 6 months stay locked as holdout. **[spec]**
+- Each parameter has an allowed range for the sensitivity test (±20% must not collapse results). Tuning happens on in-sample data only; the most recent 12 months (D-42) stay locked as holdout. **[spec]**
 
 ## 1. Trend pullback (`trend-pullback`)
 

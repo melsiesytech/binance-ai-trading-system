@@ -6,10 +6,10 @@ The state machine is an owner decision (spec 6.5). Every value is a recommendati
 
 ```
 rulebook_version: 1
-governance_code_version: 12.1
-rules_sha256: 7761ea31b6ff4585fe6cba0e1e43061b4bff8f0aa7e0a9ce0b7b2aef62352be5
-gate_thresholds_sha256: f7c241c33a9b385d47a941ee11839de27b4a1f6763b81259d5873579e81c9318
-gate_code_version: 10.0
+governance_code_version: 13.0
+rules_sha256: 167b2efd8a310b1af76625cb3c5daa0d615da6788937ea8ec9f15f9190d7c8b6
+gate_thresholds_sha256: b7b34b862468337f24eb76f9b2b5dff8af74b0d5198bb74add00ba6ab493b54b
+gate_code_version: 13.0
 calibration_file: none
 calibration_sha256_of_file: none
 evidence_complete: false
@@ -34,7 +34,7 @@ Automatic on a parity check, recomputed from its counts.
 
 Automatic when the evidence gate passes, recomputed from raw trades. All must hold.
 
-- 300 — at least 300 in-sample trades, otherwise the verdict is INSUFFICIENT — 6.4 item 1: a short sample cannot show an edge (`gate.sample.min_in_sample_trades`)
+- 600 — at least 600 in-sample trades, otherwise the verdict is INSUFFICIENT — owner decision D-42 (2026-12-22): a 0.2 R edge cannot be told from luck on fewer (`gate.sample.min_in_sample_trades`)
 - 30 — at least 30 holdout trades, otherwise INSUFFICIENT — 6.4 item 1: the holdout must be large enough to disagree (`gate.sample.min_holdout_trades`)
 - 0.05 — at most a share of 0.05 of the trades may lack R, otherwise INSUFFICIENT — 6.4 item 1: trades without R would silently drop out of every statistic (`gate.sample.max_missing_r_share`)
 - 10000 — every gate lower bound uses 10000 bootstrap samples of whole calendar weeks — 6.4 item 2: trades taken together on correlated pairs stay together (`gate.bootstrap.samples`)
@@ -49,29 +49,29 @@ Automatic when the evidence gate passes, recomputed from raw trades. All must ho
 - 0.2 — the Probability of Backtest Overfitting within the family is at most 0.2 — 6.4 item 3: picking the in-sample winner must not be picking noise (`gate.deflation.max_pbo`)
 - 16 — PBO is computed by CSCV over 16 splits — 6.4 item 3: fixed so that PBO cannot be tuned per candidate (`gate.deflation.cscv_splits`)
 - 0.5 — trials are counted as effectively distinct by clustering their returns with a cut at 0.5 — 6.3: near-copies must not count as independent trials (`gate.deflation.cluster_cut`)
-- 0 — the holdout mean at stressed costs is above 0 R — 6.4 item 4: unseen data must agree in sign (`gate.holdout.min_expectancy_r`)
-- 0.80 — the holdout lower bound is one-sided at confidence 0.80 — 6.4 item 4: a smaller sample gets a lower confidence, not no bound (`gate.holdout.lower_bound_confidence`)
-- 0 — that bound is above 0 R — 6.4 item 4: the holdout edge after costs must be positive (`gate.holdout.min_lower_bound_r`)
+- 0 — the holdout mean at stressed costs is above 0 R — owner decision D-42 (2026-12-22): unseen data must agree in sign; a lower bound on so few trades refused most real edges (`gate.holdout.min_expectancy_r`)
 - 1 — each spec may look at the holdout 1 time — 6.4 item 4: a second look turns the holdout into training data (`gate.holdout.max_accesses_per_spec`)
 - 10 — at most 10 holdout looks per window across all families — 6.4 item 4: the window cannot be mined (`gate.holdout.max_accesses_per_window`)
-- 182 — the holdout is the most recent 182 days — 6.4 item 4: recent data is the closest to what paper trading will see (`gate.holdout.span_days`)
+- 364 — the holdout is the most recent 364 days — 6.4 item 4: recent data is the closest to what paper trading will see (`gate.holdout.span_days`)
 - 91 — the holdout window rolls forward every 91 days — 6.4 item 4: data that leaves the holdout becomes in-sample data (`gate.holdout.roll_days`)
-- 3 — walk-forward windows are 3 months long — 6.4 item 5: the edge is checked period by period (`gate.robustness.window_months`)
+- 3 — walk-forward windows are 3 months long; a leftover shorter than that joins the window before it — 6.4 item 5: the edge is checked period by period (`gate.robustness.window_months`)
 - 0.60 — at least a share of 0.60 of the windows is positive — 6.4 item 5: one lucky period must not carry the result (`gate.robustness.min_positive_window_share`)
 - 0.20 — each parameter, and each pair of parameters, is moved by plus and minus 0.20 (relative) — 6.4 item 5: an edge that needs exact parameters is fitted (`gate.robustness.perturbation`)
 - 0 — every perturbed run keeps a lower bound of at least 0 R — 6.4 item 5: neighbouring parameters must not lose (`gate.robustness.min_perturbed_lower_bound_r`)
 - 0.10 — no single trade is more than a share of 0.10 of net in-sample R — 6.4 item 5: one outlier is not an edge (`gate.robustness.max_trade_share`)
-- 0.30 — no single pair is more than a share of 0.30 of net in-sample R — 6.4 item 5: one pair's history is not an edge (`gate.robustness.max_pair_share`)
-- 0.8 — the one-slot system run's drawdown is at most 0.8 times the risk drawdown limit — 6.4 item 7: the system needs margin to its drawdown breaker (`gate.one_slot.max_drawdown_share_of_risk_limit`)
+- 0.80 — without the pair that earned the most, the in-sample lower bound at stressed costs is one-sided at confidence 0.80 — owner decision D-42 (2026-12-22): one pair's history is not an edge (`gate.robustness.best_pair_out_confidence`)
+- 0 — that bound is above 0 R; a strategy that trades one pair fails — owner decision D-42 (2026-12-22): the other pairs must earn on their own (`gate.robustness.min_best_pair_out_bound_r`)
+- 0.8 — in the one-slot system run, the drawdown of a typical 12 months (median of the rolling 12-month windows) is at most 0.8 times the risk drawdown limit — owner decision D-42 (2026-12-22): the system needs margin to its drawdown breaker; the drawdown of a whole history grows with its length (`gate.one_slot.max_drawdown_share_of_risk_limit`)
 - 0.80 — the one-slot expectancy lower bound is one-sided at confidence 0.80 — 6.4 item 7: what would actually be traded must show the edge (`gate.one_slot.lower_bound_confidence`)
 - 0 — that bound is above 0 R — 6.4 item 7: one trade at a time, the edge must still be positive (`gate.one_slot.min_lower_bound_r`)
-- 100 — the gate itself is calibrated with 100 simulated runs per scenario — 6.4: thresholds are signed only after they are tested (`gate.calibration.runs`)
-- 5 — a zero-edge strategy, alone or best of many, passes at most 5 times — 6.4: the gate must refuse luck (`gate.calibration.max_null_passes`)
-- 5 — a zero-edge strategy with bursty, dependent trades passes at most 5 times — 6.4: crypto trades cluster, and clusters look like skill (`gate.calibration.max_null_clustered_passes`)
+- 1000 — the gate itself is calibrated with 1000 simulated runs per scenario — 6.4: thresholds are signed only after they are tested (`gate.calibration.runs`)
+- 50 — a zero-edge strategy, alone or best of many, passes at most 50 times — 6.4: the gate must refuse luck (`gate.calibration.max_null_passes`)
+- 50 — a zero-edge strategy with bursty, dependent trades passes at most 50 times — 6.4: crypto trades cluster, and clusters look like skill (`gate.calibration.max_null_clustered_passes`)
 - 50 — the best-of scenario picks the best of 50 zero-edge variants — 6.4: research tries many variants (`gate.calibration.null_best_of`)
 - 0.2 — the power scenario plants a true edge of 0.2 R — 6.4: the gate must also accept a real edge (`gate.calibration.power_edge_r`)
-- 400 — every calibration scenario has 400 in-sample trades — 6.4: the power claim holds for this sample size (`gate.calibration.power_trades`)
-- 80 — the planted edge passes at least 80 times — 6.4: a gate that refuses everything proves nothing (`gate.calibration.min_power_passes`)
+- 600 — every calibration scenario has 600 in-sample trades — 6.4: the power claim holds for this sample size (`gate.calibration.power_trades`)
+- 133 — the simulated strategies close 133 trades a year, in-sample and in the holdout — owner decision D-42 (2026-12-22): the rate sets the length of the history and the size of the holdout; a slower strategy needs a longer history (`gate.calibration.trades_per_year`)
+- 800 — the planted edge passes at least 800 times — 6.4: a gate that refuses everything proves nothing (`gate.calibration.min_power_passes`)
 - Every promotion into PAPER, automatic or the owner's explicit `strategy promote`, also needs: signed governance rules, a signed gate calibrated for the current risk values, and the kill switch off.
 - The gate's parity item judges the newest parity check over exactly the full pair allowlist; a check over fewer pairs never counts.
 - The one-slot reference must be computed by the current research engine over exactly the current pair allowlist; any other counts as missing.
@@ -147,7 +147,8 @@ A model is a trade filter. It moves RESEARCH -> CANDIDATE -> VALIDATED -> ACTIVE
 - 3 — a model is adopted only if it raises the out-of-sample expectancy lower bound in at least 3 folds — 6.6: provisional, one good period is not evidence (`governance.models.min_folds_improved`)
 - 168 — 168 hours are left out between each training range and its test fold — 6.6: purged and embargoed splits, so that training does not see the test (`governance.models.embargo_hours`)
 - 30 — a fold counts only if the model keeps at least 30 trades in it — 6.6, recommendation: a model that keeps almost nothing is not judged on the rest (`governance.models.min_fold_trades`)
-- 0.80 — the out-of-sample lower bound is one-sided at confidence 0.80 — 6.6: as the gate's holdout bound (`governance.models.lower_bound_confidence`)
+- 0.80 — the out-of-sample lower bound of a fold is one-sided at confidence 0.80 — 6.6: a fold is a small sample, so the claim per fold is modest (`governance.models.lower_bound_confidence`)
+- 0.99 — over all folds together, the kept trades also beat the trades they are compared with at one-sided confidence 0.99 — 6.6, owner decision D-92: folds alone adopted 20 of 100 models without skill (`governance.models.pooled_confidence`)
 - 2000 — each bound uses 2000 bootstrap samples of whole calendar weeks — 6.6: the same method as the gate's bounds (`governance.models.bootstrap_samples`)
 - 0 — the adoption bootstrap seed is 0 — 6.6: the same trades give the same decision (`governance.models.seed`)
 - 1 — at most 1 model ladder per strategy and in-sample window counts — 6.6, recommendation: training again until a fold looks better is mining (`governance.models.max_ladders_per_window`)
@@ -197,11 +198,10 @@ A calibration counts only for risk max_drawdown 0.05 and risk_per_trade 0.0025.
 - retirement check forward_not_holdout: pass
 - retirement check owner_forced_sticky: pass
 
-### model_adoption_calibration: failing
+### model_adoption_calibration: passing
 
-- models without skill adopted: 20 of 100
-- models that find the planted edge adopted: 100 of 100
-- null adoptions 20 > 5
+- models without skill adopted: 1 of 100
+- models that find the planted edge adopted: 93 of 100
 
 ## What signing authorises
 
