@@ -233,6 +233,28 @@ def test_screen_run_cli_refuses_range_into_holdout(
     assert "not before the in-sample end" in json.loads(capsys.readouterr().out)["error"]
 
 
+def test_screen_run_cli_refuses_calendar_features(
+    ledger_url: str, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _screen_world(tmp_path, ledger_url, monkeypatch)
+    data = library()["vol-breakout"].model_dump(mode="json")
+    data["market_state"]["conditions"] = [{"feature": "st_event_window", "op": "==", "value": 0}]
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(data))
+    code = cli.main(
+        ["research", "screen", "run", "--spec", str(spec), "--from", "2025-01-06",
+         "--root", str(root), "--now", "2025-09-01T12:00:00+00:00"]
+    )  # fmt: skip
+    assert code == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert "calendar features need an events feed (D-57): st_event_window" in error
+    engine = make_engine(ledger_url)
+    try:
+        assert Ledger(engine).recorded_since(ResearchTrial, EPOCH, engine="screener") == []
+    finally:
+        engine.dispose()
+
+
 def test_screen_run_cli_refuses_without_anchor(
     ledger_url: str, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -243,6 +265,30 @@ def test_screen_run_cli_refuses_without_anchor(
     code = cli.main(["research", "screen", "run", "--spec", str(spec), "--root", str(tmp_path)])
     assert code == 1
     assert "no holdout anchor recorded yet" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_parity_cli_refuses_without_anchor(
+    ledger_url: str, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.domain.research import ParityCheck
+
+    monkeypatch.setenv("DATABASE_URL", ledger_url)
+    monkeypatch.chdir(tmp_path)
+    spec = tmp_path / "spec.json"
+    spec.write_text(library()["vol-breakout"].model_dump_json())
+    code = cli.main(
+        ["research", "parity", "--spec", str(spec), "--from", "20250101", "--to", "20250301",
+         "--root", str(tmp_path / "md"), "--out", str(tmp_path / "reports"),
+         "--now", "2025-09-01T12:00:00+00:00"]
+    )  # fmt: skip
+    assert code == 1
+    assert "no holdout anchor recorded yet" in json.loads(capsys.readouterr().out)["error"]
+    engine = make_engine(ledger_url)
+    try:
+        assert Ledger(engine).recorded_since(ParityCheck, EPOCH) == []
+    finally:
+        engine.dispose()
+    assert not (tmp_path / "reports").exists()
 
 
 def test_evidence_trials_family_option_accepts_a_strategy_key(
@@ -259,6 +305,18 @@ def test_evidence_trials_family_option_accepts_a_strategy_key(
     for name in ("vol-breakout", fam):  # the strategy key maps to its family; a family to itself
         assert cli.main(["evidence", "trials", "--family", name]) == 0
         assert [r["id"] for r in json.loads(capsys.readouterr().out)] == [str(trial.id)]
+
+
+def test_evidence_trials_family_option_without_library_exits_1(
+    ledger_url: str, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trading_system.strategies.grammar.model as model
+
+    monkeypatch.setenv("DATABASE_URL", ledger_url)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(model, "LIBRARY_DIR", tmp_path / "missing")
+    assert cli.main(["evidence", "trials", "--family", "vol-breakout"]) == 1
+    assert "FileNotFoundError" in json.loads(capsys.readouterr().out)["error"]
 
 
 def test_screen_run_cli_rejects_non_positive_points(tmp_path: Path) -> None:

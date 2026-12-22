@@ -1,17 +1,22 @@
-FROM freqtradeorg/freqtrade:2026.11
+# Stage 1 only prunes the source tree. The research engine (Phase 10) ships only in
+# Dockerfile.research: it is removed here, so no layer of the final image holds its code, and
+# the final install holds none of its dependencies (checked by scripts/check_trading_image.py
+# in CI).
+FROM freqtradeorg/freqtrade:2026.11 AS source
+USER root
+WORKDIR /src
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN rm -rf src/trading_system/research
 
+FROM freqtradeorg/freqtrade:2026.11
 # Our package is installed alongside Freqtrade. Freqtrade's own dependency versions are
 # frozen as constraints, so our install can never silently upgrade or downgrade them;
 # an incompatibility fails the build instead.
 USER ftuser
 WORKDIR /freqtrade/trading_system_src
-COPY --chown=ftuser:ftuser pyproject.toml README.md ./
-COPY --chown=ftuser:ftuser src ./src
-# The research engine (Phase 10) ships only in Dockerfile.research: it is removed before the
-# install, so this image holds neither its code nor its dependencies (checked by
-# scripts/check_trading_image.py in CI).
-RUN rm -rf src/trading_system/research \
-    && pip freeze --exclude-editable > /tmp/freqtrade-constraints.txt \
+COPY --from=source --chown=ftuser:ftuser /src ./
+RUN pip freeze --exclude-editable > /tmp/freqtrade-constraints.txt \
     && pip install --no-cache-dir --user --constraint /tmp/freqtrade-constraints.txt . \
     && rm /tmp/freqtrade-constraints.txt
 

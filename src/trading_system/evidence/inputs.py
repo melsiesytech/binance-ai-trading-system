@@ -216,24 +216,32 @@ def _real(value: Any) -> float | None:
 
 def latest_parity(ledger: Ledger, spec_hash: str) -> ParityResult | None:
     """The newest ``ParityCheck`` with exactly this spec hash, rebuilt from its metrics (the
-    unmatched trade lists live in the report file, so they come back empty). The stored
-    ``passed`` flag is not used: the gate recomputes the verdict from the measured values.
-    None when there is no check, or the newest one was refused before it measured anything
-    (no counts in its metrics): the gate then reports "not run" and fails."""
+    unmatched trade lists live in the report file, so they come back empty). Neither the
+    stored ``passed`` flag nor the stored match share is used: the share is recomputed as
+    ``matched / max(screener_trades, freqtrade_trades)`` (0 when both are 0) and the gate
+    recomputes the verdict. Counts that are not whole numbers ≥ 0, or more matches than the
+    smaller side has trades, raise ``ValueError``. None when there is no check, or the newest
+    one was refused before it measured anything (no counts in its metrics): the gate then
+    reports "not run" and fails."""
     check = ledger.latest(ParityCheck, spec_hash=spec_hash)
     if check is None:
         return None
     m = check.metrics
-    if any(name not in m for name in (*_PARITY_COUNTS, "match_share")):
+    if any(name not in m for name in _PARITY_COUNTS):
         return None
     counts = [m[name] for name in _PARITY_COUNTS]
     if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in counts):
         raise ValueError(f"parity check {check.id} has malformed counts: {counts}")
-    share = _real(m["match_share"])
-    if share is None:
-        raise ValueError(f"parity check {check.id} has no match share")
+    screener, freqtrade, matched = counts
+    if matched > min(screener, freqtrade):
+        raise ValueError(
+            f"parity check {check.id}: matched {matched} exceeds the smaller trade count "
+            f"(screener {screener}, Freqtrade {freqtrade})"
+        )
+    larger = max(screener, freqtrade)
+    share = matched / larger if larger else 0.0
     e_s, e_f, diff = (_real(m.get(name)) for name in _PARITY_REALS)
-    return ParityResult(counts[0], counts[1], counts[2], share, e_s, e_f, diff, [], [])
+    return ParityResult(screener, freqtrade, matched, share, e_s, e_f, diff, [], [])
 
 
 def gate_inputs_from(

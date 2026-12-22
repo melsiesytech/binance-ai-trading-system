@@ -54,6 +54,10 @@ _CALENDAR = ("st_macro_window", "st_event_window")
 _CAPTURE = ("st_cap_spread_bps", "st_cap_depth_usdt")
 _UNIVERSE = ("st_xs_mom_rank_168", "st_breadth_h4_ema50", "st_avg_corr_168")
 _RESEARCH_ONLY = frozenset((*_TAKER, *_CALENDAR, *_CAPTURE, *_UNIVERSE))
+CALENDAR_COLUMNS = frozenset(_CALENDAR)
+"""Calendar state columns: they need an events feed, which the screener commands do not
+load yet (D-57), so a spec reading them cannot be screened."""
+CALENDAR_NEEDS_EVENTS = "calendar features need an events feed (D-57)"
 
 
 @dataclass
@@ -224,7 +228,8 @@ def load_bases(
         raise ValueError(f"as_of {known} must be after start {t0}: nothing would be known")
     confirmable, research = _split(state_columns)
     if any(c in research for c in _CALENDAR) and events is None:
-        raise ValueError("calendar state columns need events")
+        calendar = sorted(c for c in research if c in CALENDAR_COLUMNS)
+        raise ValueError(f"{CALENDAR_NEEDS_EVENTS}: {', '.join(calendar)}")
     first = t0 - WARMUP_CANDLES * _H
     names = list(dict.fromkeys(symbols))
     wanted = names if REFERENCE_SYMBOL in names else [*names, REFERENCE_SYMBOL]

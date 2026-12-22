@@ -24,6 +24,7 @@ from trading_system.persistence.ledger import Ledger
 from trading_system.research.inbox import (
     InboxConfig,
     InboxRejected,
+    NotScreenable,
     Pulled,
     check_tree,
     load_inbox_config,
@@ -628,13 +629,49 @@ def test_missing_feature_is_rejected_and_others_continue(tmp_path: Path, ledger:
     assert not any(t.startswith("b-") for t in report.screened)
 
 
-def test_value_error_from_screen_is_rejected(tmp_path: Path, ledger: Ledger) -> None:
+def test_not_screenable_from_screen_is_rejected(tmp_path: Path, ledger: Ledger) -> None:
     repo = make_repo(tmp_path / "origin")
     hypothesis(repo, "a")
     commit(repo)
     cfg, pulled = pulled_from(tmp_path, repo)
-    report = process(ledger, pulled, cfg, Screen({"a": ValueError("param out of bounds")}), NOW)
+    report = process(ledger, pulled, cfg, Screen({"a": NotScreenable("param out of bounds")}), NOW)
     assert report.rejected == 1 and "out of bounds" in records(ledger)[0].reasons[0]
+
+
+@pytest.mark.parametrize(
+    "error", [ValueError("research.yaml unusable"), OSError("store unreadable"), KeyError("x")]
+)
+def test_other_errors_from_screen_end_the_pass(
+    tmp_path: Path, ledger: Ledger, error: Exception
+) -> None:
+    repo = make_repo(tmp_path / "origin")
+    for name in ("a", "b", "c"):
+        hypothesis(repo, name)
+    commit(repo)
+    cfg, pulled = pulled_from(tmp_path, repo)
+    screen = Screen({"b": error})
+    report = process(ledger, pulled, cfg, screen, NOW, preflight=lambda: None)
+    assert report.refused is not None and type(error).__name__ in report.refused
+    assert "unusable" not in report.refused and "unreadable" not in report.refused  # no text
+    assert [r.path for r in records(ledger)] == ["hypotheses/a"]  # b is not rejected
+    assert [d.key for d, _ in screen.calls] == ["a", "b"]  # c is never screened
+    later = process(ledger, pulled, cfg, Screen(), NOW)  # the next pull retries b and c
+    assert [r.path for r in later.records] == ["hypotheses/b", "hypotheses/c"]
+    assert later.accepted == 2
+
+
+def test_unusable_preflight_setup_ends_the_pass_with_nothing_recorded(
+    tmp_path: Path, ledger: Ledger
+) -> None:
+    cfg, pulled = multi(tmp_path)
+
+    def broken() -> None:
+        raise ValueError("research.yaml is not valid YAML")
+
+    screen = Screen()
+    report = process(ledger, pulled, cfg, screen, NOW, preflight=broken)
+    assert report.refused == "ValueError: research.yaml is not valid YAML"
+    assert report.records == [] and records(ledger) == [] and screen.calls == []
 
 
 def test_screen_refused_stops_the_pass_and_records_nothing(tmp_path: Path, ledger: Ledger) -> None:
@@ -991,3 +1028,15 @@ def test_write_results_best_variant(tmp_path: Path, ledger: Ledger) -> None:
         {"x": 2.0},
         {"x": 3.0},
     ]
+
+
+def test_missing_grammar_library_records_nothing(
+    tmp_path: Path, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trading_system.strategies.grammar.model as model
+
+    cfg, pulled = multi(tmp_path)
+    monkeypatch.setattr(model, "LIBRARY_DIR", tmp_path / "no-library")
+    with pytest.raises(FileNotFoundError):  # no shipped keys to check against: fail closed
+        process(ledger, pulled, cfg, Screen(), NOW, preflight=lambda: None)
+    assert records(ledger) == []

@@ -5,7 +5,9 @@ The backtest is ``run_backtest`` (ConductorStrategy in research mode, every prop
 the risk gate) at ``BASE_FEE`` per side and no slippage, the costs ``PARITY_COSTS`` gives the
 screener. R is ``TradeResult.r_multiple``: net profit ÷ (amount × (proposal entry − stop)),
 the screener's definition. A run whose numbers cannot be trusted raises
-``ResearchRunBroken`` (``run_backtest``); it is never compared.
+``ResearchRunBroken`` (``run_backtest``); it is never compared. Freqtrade's own
+``OperationalException`` (a bad config, missing data, ...) is raised as ``ResearchRunBroken``
+with its message, so the CLI reports it as its JSON error line.
 """
 
 from __future__ import annotations
@@ -17,7 +19,11 @@ from typing import Any
 import pandas as pd
 
 from trading_system.evidence.parity import ParityTrade
-from trading_system.integrations.freqtrade.validation import BASE_FEE, run_backtest
+from trading_system.integrations.freqtrade.validation import (
+    BASE_FEE,
+    ResearchRunBroken,
+    run_backtest,
+)
 
 COLUMNS = ("date", "open", "high", "low", "close", "volume")
 
@@ -64,12 +70,17 @@ def freqtrade_parity_trades(
     params: Mapping[str, float] | None = None,
 ) -> list[ParityTrade]:
     """The research backtest's trades over ``timerange`` (``YYYYMMDD-YYYYMMDD``)."""
-    run = run_backtest(
-        base_config,
-        strategy_key,
-        timerange,
-        params=dict(params) if params else None,
-        fee=BASE_FEE,
-        grammar=grammar,
-    )
+    from freqtrade.exceptions import OperationalException
+
+    try:
+        run = run_backtest(
+            base_config,
+            strategy_key,
+            timerange,
+            params=dict(params) if params else None,
+            fee=BASE_FEE,
+            grammar=grammar,
+        )
+    except OperationalException as exc:
+        raise ResearchRunBroken(f"Freqtrade refused the backtest {timerange}: {exc}") from exc
     return [ParityTrade(t.pair, t.opened, t.closed, t.r_multiple) for t in run.trades]

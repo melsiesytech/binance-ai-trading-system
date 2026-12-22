@@ -19,18 +19,21 @@ The runner records one ``HypothesisRecord`` per folder whose content (``content_
 has not judged before (accepted, rejected or duplicate); an unchanged folder is skipped
 before the per-pull budget is counted and is never screened again, whatever its earlier
 verdict: to retry, the author changes the folder. A spec hash that was accepted before is a
-duplicate and is not screened again. A hypothesis the screener cannot evaluate (a feature the
-store lacks, a bad parameter) is recorded as rejected with the reason and never as a
-zero-trade trial; the others go on. A refused screen (no holdout anchor, range into the
-holdout, no universe members) is checked once before anything of the pass is recorded and
-then records nothing; a refusal that still comes mid-pass ends the pass with the folders
-judged so far kept (``InboxReport.refused``), so the next pull retries the rest.
+duplicate and is not screened again. Only an error caused by the hypothesis itself
+(``NotScreenable``: a feature the store lacks, a calendar feature without an events feed, a
+parameter outside a block argument's bounds) records it as rejected with the reason, never as
+a zero-trade trial; the others go on. Everything pass-wide (no holdout anchor, range into the
+holdout, no universe members, an unusable research or regime config) is checked and loaded
+once before anything of the pass is recorded and then records nothing; a refusal or any other
+error that still comes mid-pass ends the pass with the folders judged so far kept
+(``InboxReport.refused``), so the next pull retries the rest.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -48,16 +51,24 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from trading_system.domain.research import HypothesisRecord, ResearchTrial
 from trading_system.domain.versions import SemVer
-from trading_system.intelligence.regime.rules import load_regime_config
-from trading_system.intelligence.settings import load_research_settings
+from trading_system.intelligence.regime.rules import RegimeConfig, load_regime_config
+from trading_system.intelligence.settings import ResearchSettings, load_research_settings
 from trading_system.persistence.ledger import Ledger
 from trading_system.research.data.store import ResearchStore
 from trading_system.research.screener.costs import research_costs
-from trading_system.research.screener.data import load_bases
+from trading_system.research.screener.data import (
+    CALENDAR_COLUMNS,
+    CALENDAR_NEEDS_EVENTS,
+    load_bases,
+)
 from trading_system.research.screener.run import param_grid
 from trading_system.research.screener.trials import ScreenRefused, in_sample_end, screen
 from trading_system.research.universe import select as uni
-from trading_system.strategies.grammar.compile import compile_spec
+from trading_system.strategies.grammar.compile import (
+    MissingFeatureError,
+    compile_spec,
+    registry_item,
+)
 from trading_system.strategies.grammar.model import (
     GrammarSpec,
     canonical_json,
@@ -79,7 +90,15 @@ Git = Callable[[Sequence[str], Path | None], str]
 ScreenFn = Callable[[GrammarSpec, list[dict[str, float]]], list[str]]
 """Screens the variants of a spec and returns the ids of their trials."""
 Preflight = Callable[[], None]
-"""Raises ``ScreenRefused`` when nothing could be screened now (checked once per pass)."""
+"""Raises ``ScreenRefused`` when nothing could be screened now, or any other error when the
+pass-wide setup is unusable (checked once per pass, before anything is recorded)."""
+
+_log = logging.getLogger(__name__)
+
+
+class NotScreenable(ValueError):  # noqa: N818 - a verdict on the hypothesis, not a failure
+    """The hypothesis itself cannot be screened: it is recorded as rejected with the reason.
+    Any other error from a screen ends the pass instead (nothing more is recorded)."""
 
 
 class InboxConfig(BaseModel):
@@ -504,6 +523,9 @@ def process(
         except ScreenRefused as exc:
             report.refused = str(exc)
             return report
+        except Exception as exc:  # noqa: BLE001 - pass-wide setup (configs, ledger, store)
+            report.refused = f"{type(exc).__name__}: {exc}"
+            return report
 
     for path, item, digest in pending:
         if isinstance(item, str):
@@ -520,14 +542,20 @@ def process(
             record(path, "duplicate", [note], extra)
             continue
         try:
+            # param_grid raises only for the pass-wide grid settings: that ends the pass
             variants = param_grid(item.spec, cfg.grid_points, cfg.max_variants)
             ids = screen_fn(item.spec, variants)
         except ScreenRefused as exc:
             report.refused = str(exc)
             break
-        except ValueError as exc:  # MissingFeatureError, a parameter out of bounds, ...
+        except (NotScreenable, MissingFeatureError) as exc:  # caused by this hypothesis
             record(path, "rejected", [f"not screenable: {exc}"[:REASON_MAX]], extra)
             continue
+        except Exception as exc:  # noqa: BLE001 - anything else is not the hypothesis's fault
+            # The message may quote inbox text (a key): it goes to the log, not to an alert.
+            _log.warning("inbox pass stopped at %s", path, exc_info=True)
+            report.refused = f"screening stopped by {type(exc).__name__}; the next pull retries"
+            break
         record(path, "accepted", [], extra)
         report.screened += ids
         report.trials[path] = ids
@@ -662,19 +690,100 @@ def _screen_range(
     return first, end, symbols
 
 
-def build_preflight(
-    ledger: Ledger,
-    store: ResearchStore,
-    start: date,
-    *,
-    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> Preflight:
-    """The screener's refusals checked once, before ``process`` records anything."""
+@dataclass(frozen=True)
+class _PassSetup:
+    """What every screen of one pass shares, loaded once."""
 
-    def check() -> None:
-        _screen_range(ledger, store, start, clock())
+    now: datetime
+    first: datetime
+    end: datetime
+    symbols: list[str]
+    settings: ResearchSettings
+    regime_cfg: RegimeConfig
 
-    return check
+
+class InboxScreener:
+    """The screener as ``process`` uses it (a ``ScreenFn``): the in-sample range from
+    ``start`` to the holdout window in force, over the stored universe members, every variant
+    registered as a trial.
+
+    ``preflight`` (a ``Preflight``) checks the refusals (no holdout anchor, a range into the
+    holdout, an empty universe: ``ScreenRefused``) and loads the research settings and the
+    regime config once for the pass; an unusable file raises there, before anything is
+    recorded. The screens of the pass then reuse that setup. Without a preflight each screen
+    sets itself up. Only errors caused by the spec become ``NotScreenable``."""
+
+    def __init__(
+        self,
+        ledger: Ledger,
+        store: ResearchStore,
+        config_dir: Path,
+        reports_dir: Path,
+        start: date,
+        *,
+        jobs: int = 1,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._ledger = ledger
+        self._store = store
+        self._config_dir = config_dir
+        self._reports_dir = reports_dir
+        self._start = start
+        self._jobs = jobs
+        self._clock = clock
+        self._setup: _PassSetup | None = None
+
+    def _load(self) -> _PassSetup:
+        now = self._clock()
+        first, end, symbols = _screen_range(self._ledger, self._store, self._start, now)
+        intelligence = self._config_dir / "intelligence"
+        settings = load_research_settings(intelligence / "research.yaml")
+        regime_cfg = load_regime_config(intelligence / "regime.yaml")
+        return _PassSetup(now, first, end, symbols, settings, regime_cfg)
+
+    def preflight(self) -> None:
+        self._setup = None  # a failed preflight leaves no stale setup behind
+        self._setup = self._load()
+
+    def __call__(self, doc: GrammarSpec, variants: list[dict[str, float]]) -> list[str]:
+        setup = self._setup if self._setup is not None else self._load()
+        try:
+            features = compile_spec(doc).features
+            for variant in variants:  # the grammar's parameter checks, before any data is read
+                registry_item(doc, variant, setup.now)
+        except ValueError as exc:
+            raise NotScreenable(str(exc)) from exc
+        state = sorted(c for c in features if c.startswith("st_"))
+        calendar = [c for c in state if c in CALENDAR_COLUMNS]
+        if calendar:
+            raise NotScreenable(f"{CALENDAR_NEEDS_EVENTS}: {', '.join(calendar)}")
+        try:
+            bases = load_bases(
+                self._store,
+                setup.symbols,
+                setup.first,
+                setup.end,
+                setup.end,
+                setup.regime_cfg,
+                state,
+            )
+            screened = screen(
+                self._ledger,
+                bases,
+                doc,
+                variants,
+                start=setup.first,
+                end=setup.end,
+                costs=research_costs(setup.settings),
+                settings=setup.settings,
+                regime_cfg=setup.regime_cfg,
+                reports_dir=self._reports_dir,
+                now=setup.now,
+                jobs=self._jobs,
+            )
+        except MissingFeatureError as exc:
+            raise NotScreenable(str(exc)) from exc
+        return [str(v.trial.id) for v in screened]
 
 
 def build_screen_fn(
@@ -686,33 +795,6 @@ def build_screen_fn(
     *,
     jobs: int = 1,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> ScreenFn:
-    """The screener as ``process`` uses it: the in-sample range from ``start`` to the holdout
-    window in force, over the stored universe members, every variant registered as a trial.
-    No holdout anchor, a range into the holdout or an empty universe raise ``ScreenRefused``
-    (nothing is recorded; the pass is retried)."""
-
-    def screen_spec(doc: GrammarSpec, variants: list[dict[str, float]]) -> list[str]:
-        now = clock()
-        first, end, symbols = _screen_range(ledger, store, start, now)
-        settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
-        regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
-        state = sorted(c for c in compile_spec(doc).features if c.startswith("st_"))
-        bases = load_bases(store, symbols, first, end, end, regime_cfg, state)
-        screened = screen(
-            ledger,
-            bases,
-            doc,
-            variants,
-            start=first,
-            end=end,
-            costs=research_costs(settings),
-            settings=settings,
-            regime_cfg=regime_cfg,
-            reports_dir=reports_dir,
-            now=now,
-            jobs=jobs,
-        )
-        return [str(v.trial.id) for v in screened]
-
-    return screen_spec
+) -> InboxScreener:
+    """The screener for ``process``; pass its ``preflight`` to ``process`` as well."""
+    return InboxScreener(ledger, store, config_dir, reports_dir, start, jobs=jobs, clock=clock)

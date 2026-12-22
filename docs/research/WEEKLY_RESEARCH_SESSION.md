@@ -51,8 +51,11 @@ question**.
   default, max of each; at most 81 variants) in the in-sample range, and every variant is a
   trial in the registry under a family the runner assigns (same entry trigger block and same
   set of filter blocks). Screening never reaches the holdout window.
-- (verified fact) A spec that needs a feature the store lacks, or a parameter outside its
-  block bounds, is recorded as rejected with the reason.
+- (verified fact) A spec that needs a feature the store lacks, a calendar feature
+  (`st_macro_window`, `st_event_window`: no events feed yet, D-57) or a parameter outside its
+  block bounds, is recorded as rejected with the reason. Market-state conditions do not
+  change the family. Any other error (for example an unusable runner config) rejects
+  nothing: the pull stops and the next pull retries.
 - (verified fact) The runner clones the inbox shallow (depth 1) and never as a local clone;
   a URL with credentials, a query or a fragment is refused, and git errors never show it.
 - (verified fact) When screening is refused (no holdout anchor yet, no universe members), the

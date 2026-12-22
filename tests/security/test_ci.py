@@ -151,3 +151,7 @@ def test_research_smoke_checks_runtime_and_deps() -> None:
     assert "git --version" in text
     assert "research data report --interval 1h --root /tmp/md --out /tmp/r" in text
     assert "research screen bench --help" in text
+    # no LLM SDK: the trading image check's own list and function, fed in on stdin
+    llm = next(line for line in text.splitlines() if "_llm_problems()" in line)
+    assert "sys.exit(1 if p" in llm
+    assert '< "$(dirname "$0")/check_trading_image.py"' in text

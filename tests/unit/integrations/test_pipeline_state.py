@@ -52,19 +52,44 @@ def test_analyse_refuses_research_only_features() -> None:
         _analyse({"trend-pullback": item}, synthetic_1h(500, 1))
 
 
-def test_analyse_without_state_specs_unchanged() -> None:
+def _positional_state(
+    out: pd.DataFrame, df_1h: pd.DataFrame, registry: Any, reference_1h: Any
+) -> pd.DataFrame:
+    """A baseline without ``_with_state``'s merge: the state columns assigned by position
+    (the synthetic frames have unique, ascending dates, so both must agree exactly)."""
+    wanted = sorted(
+        {c for item in registry.values() for c in getattr(item.spec, "features", ()) or ()
+         if str(c).startswith("st_")} - set(out.columns)
+    )  # fmt: skip
+    if wanted:
+        state = build_state(df_1h, reference_1h=reference_1h, columns=wanted)
+        out = out.copy()
+        for column in wanted:
+            out[column] = state[column].to_numpy()
+    return out
+
+
+def test_analyse_without_state_specs_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     df = synthetic_1h(3000, 4)
     out = _analyse(dict(REGISTRY), df)
     assert not [c for c in out.columns if str(c).startswith("st_")]
     # the shipped (baseline) specs read no st_ feature, so nothing is merged
     for item in REGISTRY.values():
         assert not [c for c in getattr(item.spec, "features", ()) if c.startswith("st_")]
+    monkeypatch.setattr(pl, "_with_state", lambda out, *_a: out)
+    baseline = _analyse(dict(REGISTRY), df)
+    pd.testing.assert_frame_equal(out, baseline, check_exact=True)
+    assert {pl.COL_SELECTED, pl.COL_STOP, pl.COL_TARGET} <= set(out.columns)
+    assert (out[pl.COL_SELECTED] != "").any()  # the comparison covers real selections
 
 
-def test_analyse_state_merge_keeps_frame_shape() -> None:
+def test_analyse_state_merge_keeps_frame_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     df = synthetic_1h(1500, 2)
-    plain = _analyse(dict(REGISTRY), df)
     both: dict[str, Any] = dict(REGISTRY) | {"x": dataclasses.replace(_item("st_vol_state"))}
     out = _analyse(both, df)
-    assert len(out) == len(plain)
-    pd.testing.assert_series_equal(out["date"], plain["date"])
+    monkeypatch.setattr(pl, "_with_state", _positional_state)
+    baseline = _analyse(both, df)
+    pd.testing.assert_frame_equal(out, baseline, check_exact=True)
+    assert "st_vol_state" in out.columns and len(out) == len(df)
+    for column in (pl.COL_SELECTED, pl.COL_STOP, pl.COL_TARGET):
+        pd.testing.assert_series_equal(out[column], baseline[column], check_exact=True)

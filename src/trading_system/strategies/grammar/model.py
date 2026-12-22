@@ -209,15 +209,21 @@ def canonical_json(doc: GrammarSpec) -> bytes:
 
 
 def family_key(doc: GrammarSpec) -> str:
-    """Same entry-trigger block type and same set of filter block types (and state features
-    in conditions); parameters and confirmations do not matter."""
-    parts = {f.block for f in doc.filters} | {
-        f"state:{c.feature}" for c in doc.market_state.conditions
-    }
-    return f"trigger={doc.entry.trigger.block}|filters={','.join(sorted(parts))}"
+    """The spec's definition, verbatim: the entry-trigger block type and the sorted set of
+    unique filter block types. Parameters, confirmations, market-state conditions, the stop
+    and the exits do not matter."""
+    filters = sorted({f.block for f in doc.filters})
+    return f"trigger={doc.entry.trigger.block}|filters={','.join(filters)}"
 
 
 def library() -> dict[str, GrammarSpec]:
-    """The shipped specs in ``config/strategies/grammar``, by key."""
-    specs = [load_spec(p) for p in sorted(LIBRARY_DIR.glob("*.json"))]
+    """The shipped specs in ``config/strategies/grammar``, by key. A missing folder or one
+    without a spec file raises ``FileNotFoundError`` (fail closed: an empty library would
+    silently change families and let an inbox spec take a shipped key)."""
+    if not LIBRARY_DIR.is_dir():
+        raise FileNotFoundError(f"grammar library folder {LIBRARY_DIR} is missing")
+    paths = sorted(LIBRARY_DIR.glob("*.json"))
+    if not paths:
+        raise FileNotFoundError(f"grammar library folder {LIBRARY_DIR} has no spec files")
+    specs = [load_spec(p) for p in paths]
     return {s.key: s for s in specs}

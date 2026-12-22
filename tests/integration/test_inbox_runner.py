@@ -24,7 +24,7 @@ from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
 from trading_system.research.config import load_research_data_config
 from trading_system.research.data.store import ResearchStore
-from trading_system.research.inbox import build_preflight, build_screen_fn, process, pull
+from trading_system.research.inbox import NotScreenable, build_screen_fn, process, pull
 from trading_system.research.screener.trials import ScreenRefused
 from trading_system.research.service import INBOX_KEY, inbox_job, research_jobs
 from trading_system.strategies.grammar.model import family_key, library
@@ -177,10 +177,9 @@ def test_screen_refusal_is_not_ok_and_retried(tmp_path: Path, ledger: Ledger) ->
     screen = build_screen_fn(
         ledger, store, ROOT / "config", tmp_path / "reports", START.date(), clock=lambda: NOW
     )
-    preflight = build_preflight(ledger, store, START.date(), clock=lambda: NOW)
     result = inbox_job(
         config(tmp_path, str(repo)), store, ledger, screen, tmp_path / "out", NOW,
-        preflight=preflight,
+        preflight=screen.preflight,
     )  # fmt: skip
     assert not result.ok and "holdout anchor" in result.summary
     assert result.alerts[0].level == "warning"
@@ -344,13 +343,17 @@ def test_cli_pull_refusal_mid_pass_writes_results_and_exits_1(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(inbox, "load_inbox_config", lambda _p: config(tmp_path, str(repo)))
 
-    def fake_screen_fn(*_a: Any, **_k: Any) -> Any:
-        def screen(doc: Any, variants: list[dict[str, float]]) -> list[str]:
+    class FakeScreener:
+        def preflight(self) -> None:
+            return None
+
+        def __call__(self, doc: Any, variants: list[dict[str, float]]) -> list[str]:
             if doc.key == "inbox-b":
                 raise ScreenRefused("range ends after the in-sample end")
             return ["t-1"]
 
-        return screen
+    def fake_screen_fn(*_a: Any, **_k: Any) -> Any:
+        return FakeScreener()
 
     monkeypatch.setattr(inbox, "build_screen_fn", fake_screen_fn)
     out = tmp_path / "res"
@@ -399,3 +402,83 @@ def test_screen_fn_refuses_without_universe_members(
     )
     with pytest.raises(ScreenRefused, match="no universe members"):
         screen(library()["vol-breakout"], [])
+
+
+def _config_copy(tmp_path: Path) -> Path:
+    import shutil
+
+    dest = tmp_path / "config"
+    shutil.copytree(ROOT / "config", dest)
+    return dest
+
+
+def test_corrupt_research_settings_end_the_pass_and_reject_nothing(
+    tmp_path: Path, ledger: Ledger, store: ResearchStore
+) -> None:
+    repo = make_repo(tmp_path / "origin")
+    for name in ("a", "b"):
+        hypothesis(repo, name, vol_breakout(f"inbox-{name}"))
+    commit(repo)
+    cfg_dir = _config_copy(tmp_path)
+    (cfg_dir / "intelligence" / "research.yaml").write_text("half_spread: [unclosed\n")
+    screen = build_screen_fn(ledger, store, cfg_dir, tmp_path / "reports", START.date(),
+                             clock=lambda: NOW)  # fmt: skip
+    out = tmp_path / "out"
+    cfg = config(tmp_path, str(repo))
+    result = inbox_job(cfg, store, ledger, screen, out, NOW, preflight=screen.preflight)
+    assert not result.ok and result.alerts[0].level == "warning"
+    assert ledger.recorded_since(HypothesisRecord, EPOCH) == []  # no "not screenable"
+    assert ledger.recorded_since(ResearchTrial, EPOCH) == [] and not out.exists()
+    # the same config broken without a preflight: still no rejection, the pass ends
+    report = process(ledger, pull(cfg), cfg, screen, NOW)
+    assert report.refused is not None and report.records == []
+    # repaired: the next pull judges both
+    (cfg_dir / "intelligence" / "research.yaml").write_text(
+        (ROOT / "config" / "intelligence" / "research.yaml").read_text()
+    )
+    again = inbox_job(cfg, store, ledger, screen, out, NOW, preflight=screen.preflight)
+    assert again.ok and "2 accepted" in again.summary and "0 rejected" in again.summary
+
+
+def test_calendar_spec_is_rejected_and_the_others_screened(
+    tmp_path: Path, ledger: Ledger, store: ResearchStore
+) -> None:
+    repo = make_repo(tmp_path / "origin")
+    cal = vol_breakout("inbox-cal")
+    cal["market_state"]["conditions"] = [{"feature": "st_macro_window", "op": "==", "value": 0}]
+    hypothesis(repo, "a-cal", cal)
+    hypothesis(repo, "b-plain", vol_breakout("inbox-plain"))
+    commit(repo)
+    cfg = config(tmp_path, str(repo), max_variants=3)
+    screen = build_screen_fn(ledger, store, ROOT / "config", tmp_path / "reports", START.date(),
+                             clock=lambda: NOW)  # fmt: skip
+    report = process(ledger, pull(cfg), cfg, screen, NOW, screen.preflight)
+    rows = {r.path: r for r in ledger.recorded_since(HypothesisRecord, EPOCH)}
+    assert rows["hypotheses/a-cal"].status == "rejected"
+    assert "calendar features need an events feed (D-57)" in rows["hypotheses/a-cal"].reasons[0]
+    assert rows["hypotheses/b-plain"].status == "accepted" and len(report.screened) == 3
+
+
+def test_out_of_bounds_parameter_is_not_screenable(
+    tmp_path: Path, ledger: Ledger, store: ResearchStore
+) -> None:
+    screen = build_screen_fn(ledger, store, ROOT / "config", tmp_path, START.date(),
+                             clock=lambda: NOW)  # fmt: skip
+    with pytest.raises(NotScreenable, match="outside the bounds"):
+        screen(library()["vol-breakout"], [{"donchian": 10_000.0}])
+    assert ledger.recorded_since(ResearchTrial, EPOCH) == []
+
+
+def test_missing_feature_in_the_screen_is_not_screenable(
+    tmp_path: Path, ledger: Ledger, store: ResearchStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.strategies.grammar.compile import MissingFeatureError
+
+    def lacks(*_a: Any, **_k: Any) -> Any:
+        raise MissingFeatureError("frame lacks st_x")
+
+    monkeypatch.setattr(inbox, "screen", lacks)
+    screen = build_screen_fn(ledger, store, ROOT / "config", tmp_path, START.date(),
+                             clock=lambda: NOW)  # fmt: skip
+    with pytest.raises(NotScreenable, match="st_x"):
+        screen(library()["vol-breakout"], [{}])

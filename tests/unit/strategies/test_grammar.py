@@ -237,6 +237,18 @@ def test_family_key_ignores_params_and_confirmations() -> None:
     assert family_key(base) == "trigger=donchian_breakout|filters="
 
 
+def test_family_key_ignores_market_state_conditions() -> None:
+    """Spec, verbatim: family = entry-trigger block type + set of filter block types."""
+    tp = LIBRARY["trend-pullback"]
+    raw = _raw()
+    raw["market_state"]["conditions"] = [
+        {"feature": "st_ret_24", "op": ">", "value": 0},
+        {"feature": "st_taker_buy_share_24", "op": ">", "value": 0.5},
+    ]
+    assert family_key(GrammarSpec.model_validate(raw)) == family_key(tp)
+    assert "state:" not in family_key(GrammarSpec.model_validate(raw))
+
+
 def test_family_key_changes_with_trigger_or_filter_set() -> None:
     tp = LIBRARY["trend-pullback"]
     assert family_key(tp) == "trigger=rsi_cross_up|filters=h4_uptrend"
@@ -244,10 +256,8 @@ def test_family_key_changes_with_trigger_or_filter_set() -> None:
     raw["filters"].append({"block": "atr_pct_rank_between", "args": {"lo": 0.1, "hi": 0.9}})
     assert family_key(GrammarSpec.model_validate(raw)) != family_key(tp)
     raw = _raw()
-    raw["market_state"]["conditions"] = [{"feature": "st_ret_24", "op": ">", "value": 0}]
-    assert family_key(GrammarSpec.model_validate(raw)) == (
-        "trigger=rsi_cross_up|filters=h4_uptrend,state:st_ret_24"
-    )
+    raw["filters"].append(dict(raw["filters"][0]))  # a repeated filter type: a set, once
+    assert family_key(GrammarSpec.model_validate(raw)) == family_key(tp)
     raw = _raw()
     raw["entry"]["trigger"] = {"block": "donchian_breakout", "args": {"lookback": 20}}
     assert family_key(GrammarSpec.model_validate(raw)) != family_key(tp)
@@ -406,3 +416,31 @@ def test_library_dir_in_both_layouts(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("TRADING_SYSTEM_CONFIG_DIR", str(tmp_path / "absent"))
     repo = Path(__file__).resolve().parents[3]
     assert model._library_dir() == repo / "config" / "strategies" / "grammar"
+
+
+def test_library_fails_closed_without_spec_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trading_system.strategies.grammar.model as model
+
+    monkeypatch.setattr(model, "LIBRARY_DIR", tmp_path / "missing")
+    with pytest.raises(FileNotFoundError, match="is missing"):
+        library()
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "empty" / "notes.md").write_text("no spec here")
+    monkeypatch.setattr(model, "LIBRARY_DIR", tmp_path / "empty")
+    with pytest.raises(FileNotFoundError, match="no spec files"):
+        library()
+
+
+def test_family_of_fails_closed_without_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trading_system.strategies.grammar.model as model
+    from trading_system.evidence.trials import family_of
+
+    assert family_of("trend-pullback") == "trigger=rsi_cross_up|filters=h4_uptrend"
+    assert family_of("not-in-library") == "not-in-library"
+    monkeypatch.setattr(model, "LIBRARY_DIR", tmp_path / "missing")
+    with pytest.raises(FileNotFoundError):
+        family_of("trend-pullback")  # never silently the key

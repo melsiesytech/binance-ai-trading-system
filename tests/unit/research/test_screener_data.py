@@ -169,7 +169,7 @@ def test_research_only_columns_only_when_requested(tmp_path: Path) -> None:
 
 def test_calendar_columns_need_events(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    with pytest.raises(ValueError, match="events"):
+    with pytest.raises(ValueError, match=r"need an events feed \(D-57\): st_macro_window"):
         _load(store, state_columns=["st_macro_window"])
     starts = START + 30 * H
     events = pd.DataFrame(

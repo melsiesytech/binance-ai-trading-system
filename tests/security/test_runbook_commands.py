@@ -78,7 +78,10 @@ def test_phase10_research_commands_run_in_the_research_container() -> None:
         "inbox pull",
     ):
         assert f"{prefix} {command}" in text, command
-    assert "docker compose run --rm --no-deps app research data report" in text
+    assert "docker compose run --rm --no-deps app research data report --interval 1h" in text
+    # D-66 undecided: the research service mounts no local repository, so only https
+    step = text[text.index("**7. The hypothesis inbox") :]
+    assert "an absolute path" not in step and "`https://` address" in step
     elsewhere = re.findall(
         r"docker compose (?:exec|run)[^\n`]*?[ \t](?:ops|freqtrade)[ \t]+"
         r"(?:(?:python )?-m trading_system[ \t]+)?research\b.*",

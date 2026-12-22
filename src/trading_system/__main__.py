@@ -21,7 +21,7 @@ from trading_system.persistence.ledger import Ledger
 
 if TYPE_CHECKING:
     from trading_system.config.risk import RiskConfig
-    from trading_system.evidence.gate import GateConfig
+    from trading_system.evidence.gate import GateConfig, ParityGate
 
 
 def _health() -> int:
@@ -339,7 +339,11 @@ def _evidence(args: argparse.Namespace) -> int:
     try:
         if args.evidence_command == "trials":
             # a strategy key maps to its family, a family key maps to itself
-            family = None if args.family is None else family_of(args.family)
+            try:
+                family = None if args.family is None else family_of(args.family)
+            except OSError as exc:  # no grammar library: never fall back to the bare key
+                print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+                return 1
             rows = selecting_trials(ledger, family)
             print(json.dumps([t.model_dump(mode="json") for t in rows]))
             return 0
@@ -769,6 +773,21 @@ def _aware(value: datetime | None, name: str) -> datetime | None:
     return value
 
 
+def _past_now(value: datetime | None) -> datetime:
+    """The clock of a holdout-guarded command (``screen run``, ``screen bench``, ``parity``,
+    ``inbox pull``). The hidden ``--now`` (tests) may only move the clock back: a later value
+    would move the in-sample end into the holdout window, and a value without a timezone is
+    ambiguous. Both raise ``ValueError`` (fail closed)."""
+    real = datetime.now(UTC)
+    if value is None:
+        return real
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("--now must include a timezone, e.g. +00:00")
+    if value > real:
+        raise ValueError("--now is in the future: it would reach into the holdout window")
+    return value
+
+
 def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) -> int:
     """``universe select`` under the store lock: exits 1 ("busy") while the research service
     or another command holds it."""
@@ -1039,6 +1058,12 @@ def _research(args: argparse.Namespace) -> int:
         return _research_run(config_dir)
     if args.research_command == "inbox" and args.inbox_command == "check":
         return _research_inbox_check(args, config_dir)
+    if args.research_command in ("screen", "parity", "inbox"):  # inbox check returned above
+        try:  # before anything is read: a later --now would reach the holdout window
+            args.now = _past_now(args.now)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}))
+            return 1
     if args.root is None:  # the configured market-data root, as capture and ops health use
         args.root = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.root
     store = ResearchStore(args.root)
@@ -1111,13 +1136,13 @@ def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path)
         return 1
     ledger, engine = opened
     try:
-        now = args.now or datetime.now(UTC)
-        screen_fn = inbox.build_screen_fn(
+        now = args.now
+        screener = inbox.build_screen_fn(
             ledger, store, config_dir, args.reports, first, jobs=args.jobs, clock=lambda: now
         )
-        preflight = inbox.build_preflight(ledger, store, first, clock=lambda: now)
         with store.lock():
-            report = inbox.process(ledger, inbox.pull(cfg), cfg, screen_fn, now, preflight)
+            pulled = inbox.pull(cfg)
+            report = inbox.process(ledger, pulled, cfg, screener, now, screener.preflight)
             # written also after a refusal: the folders judged before it are in the ledger
             written = inbox.write_results(report, ledger, args.reports / "research")
     except (
@@ -1196,7 +1221,7 @@ def _research_screen_run(args: argparse.Namespace, store: Any, config_dir: Path)
         return 1
     ledger, engine = opened
     try:
-        now = args.now or datetime.now(UTC)
+        now = args.now
         end = in_sample_end(ledger, now)  # before any data is read
         cfg = load_research_data_config(config_dir / "research" / "data.yaml").universe
         first = args.start if args.start is not None else cfg.history_from
@@ -1261,7 +1286,7 @@ def _research_screen_bench(args: argparse.Namespace, store: Any, config_dir: Pat
         return 1
     ledger, engine = opened
     try:
-        end = in_sample_end(ledger, args.now or datetime.now(UTC))
+        end = in_sample_end(ledger, args.now)
     except ScreenRefused as exc:
         print(json.dumps({"error": str(exc)}))
         return 1
@@ -1442,7 +1467,7 @@ def _research_parity(args: argparse.Namespace, store: Any, config_dir: Path) -> 
         return 1
     ledger, engine = opened
     try:
-        now = args.now or datetime.now(UTC)
+        now = args.now
         start, end = args.start, args.to
         if start >= end:
             raise ValueError(f"--from {start:%Y%m%d} must be before --to {end:%Y%m%d}")
@@ -1466,7 +1491,7 @@ def _research_parity(args: argparse.Namespace, store: Any, config_dir: Path) -> 
         engine.dispose()
 
 
-def _parity_thresholds(gate: Any) -> dict[str, Any]:
+def _parity_thresholds(gate: ParityGate) -> dict[str, Any]:
     """The gate's ``parity`` section (config/intelligence/gate.yaml), as recorded."""
     return {
         "min_trade_match": str(gate.min_trade_match),
@@ -1481,7 +1506,7 @@ def _parity_refused(
     target: _ParityTarget,
     span: tuple[datetime, datetime],
     now: datetime,
-    gate: Any,
+    gate: ParityGate,
 ) -> int:
     from trading_system.research.screener.trials import SCREENER_VERSION
 
@@ -1511,7 +1536,7 @@ def _parity_run(
     target: _ParityTarget,
     span: tuple[datetime, datetime],
     now: datetime,
-    gate: Any,
+    gate: ParityGate,
 ) -> int:
     import contextlib
     import tempfile
@@ -1649,12 +1674,17 @@ def _research_run(config_dir: Path) -> int:
     if run_inbox is None:
         inbox_cfg = inbox.load_inbox_config(inbox_path)
         start = cfg.universe.history_from
-        screen_fn = inbox.build_screen_fn(ledger, store, config_dir, reports, start)
-        preflight = inbox.build_preflight(ledger, store, start)
+        screener = inbox.build_screen_fn(ledger, store, config_dir, reports, start)
 
         def scheduled_inbox(now: datetime) -> Any:
             return inbox_job(
-                inbox_cfg, store, ledger, screen_fn, reports / "research", now, preflight=preflight
+                inbox_cfg,
+                store,
+                ledger,
+                screener,
+                reports / "research",
+                now,
+                preflight=screener.preflight,
             )
 
         run_inbox = scheduled_inbox

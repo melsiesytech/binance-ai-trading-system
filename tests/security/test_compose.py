@@ -250,12 +250,20 @@ def _instructions(name: str) -> str:
 
 
 def test_trading_dockerfile_removes_research_package() -> None:
+    """Multi-stage: the source stage copies ``src`` and removes the research package; the
+    final stage copies only that pruned tree, so no layer of the image holds research code."""
     text = _instructions("Dockerfile")
-    assert text.index("COPY --chown=ftuser:ftuser src ./src") < text.index(
-        "rm -rf src/trading_system/research "
-    )
-    run = next(line for line in text.splitlines() if "pip install" in line)
-    assert run.index("rm -rf src/trading_system/research") < run.index("pip install")
+    stages = re.split(r"^FROM ", text, flags=re.M)[1:]
+    assert len(stages) == 2
+    source, final = stages
+    assert source.startswith("freqtradeorg/freqtrade:2026.11 AS source")
+    assert source.index("COPY src ./src") < source.index("RUN rm -rf src/trading_system/research")
+    assert final.startswith("freqtradeorg/freqtrade:2026.11\n")
+    copies = [line for line in final.splitlines() if line.startswith("COPY")]
+    assert not any(re.search(r"\bsrc\b", line) and "--from=source" not in line for line in copies)
+    assert "COPY --from=source --chown=ftuser:ftuser /src ./" in copies
+    assert final.index("COPY --from=source") < final.index("pip install")
+    assert "USER ftuser" in final
     assert "[research]" not in text and "apt-get" not in text
 
 

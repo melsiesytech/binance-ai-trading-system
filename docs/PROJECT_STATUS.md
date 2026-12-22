@@ -124,7 +124,7 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Verified fact (as of 2026-12-21):** CI is blocked by GitHub Actions billing (no job started), so CI has not run on this work and **both Docker images are unverified**.
 - **Acceptance pending on the owner's PC** (runbook §10): image split, strategy statuses, screener throughput (target ≥ 1,000 variants per hour, not yet measured), parity on real data, trials, the parity row, the inbox.
 - **Gate:** unsigned (D-42); no strategy can be promoted. Nothing here shows that any strategy is profitable.
-- **Open questions:** D-57 (research-only features), D-66 (private inbox access and result return), D-68 (risk refusals in parity); D-42 to D-45 and D-55 from earlier phases.
+- **Open questions:** D-57 (research-only features), D-66 (private inbox access and result return), D-68 (risk refusals in parity), D-69 to D-71 (spec hash alignment before Phase 11, inbox duplicate detection, inbox clone size); D-42 to D-45 and D-55 from earlier phases.
 
 ## Next milestone
 Merge of Phase 10 after the final branch review and CI, then the owner's acceptance (runbook §10). Still open: the first full 1h download on the owner's PC (runbook §9), capture throughput (D-55), D-42 (the gate must pass calibration and be signed before any promotion). The live-readiness assessment (Phase 13) stays separate, blocked on D-09/D-10 and needs explicit owner authorisation. **Owner decision:** D-54 is decided (keep the 10% cost rule, accept fewer than 30 pairs).

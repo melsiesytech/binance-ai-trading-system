@@ -34,7 +34,12 @@ def build_state(
 ) -> pd.DataFrame:
     """``df_1h`` with the requested ``pair``/``reference`` state columns added (``None`` = all
     of those scopes). An unknown column or one whose scope is not confirmable raises
-    ``ValueError``. ``reference_1h`` (BTC/USDT 1h) feeds the reference scope."""
+    ``ValueError``. ``reference_1h`` (BTC/USDT 1h) feeds the reference scope.
+
+    Always a copy with the same rows as ``df_1h``. ``columns=[]`` adds nothing (an unchanged
+    copy). An input shorter than a feature's window (an empty one included) is not an error:
+    that column is present and NaN where it is not warm yet (all NaN when nothing is), and
+    a NaN condition never enters (fail closed)."""
     if columns is None:
         wanted = [c for c, f in FEATURES.items() if f.scope in CONFIRMABLE_SCOPES]
     else:

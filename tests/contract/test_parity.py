@@ -321,3 +321,33 @@ def test_parity_refuses_bad_pairs_and_short_warmup(
     assert cli.main([*base, "--from", "20250211"]) == 1
     assert "warm-up" in json.loads(capsys.readouterr().out)["error"]
     assert _checks(url) == []
+
+
+@pytest.mark.contract
+def test_parity_reports_freqtrade_operational_errors(
+    offline_backtest_config: dict[str, Any],
+    market: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
+    from freqtrade.exceptions import OperationalException
+
+    def refuse(*_a: Any, **_k: Any) -> Any:
+        raise OperationalException("No data found. Terminating.")
+
+    monkeypatch.setattr("trading_system.integrations.freqtrade.parity.run_backtest", refuse)
+    now = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    root, url = _cli_world(tmp_path, market, monkeypatch, now)
+    code = cli.main(
+        ["research", "parity", "--strategy", "trend-pullback",
+         "--from", f"{START:%Y%m%d}", "--to", f"{END:%Y%m%d}", "--pairs", "BTC/USDT,ETH/USDT",
+         "--root", str(root), "--config", str(tmp_path / "config.json"),
+         "--user-data-dir", str(offline_backtest_config["user_data_dir"]),
+         "--out", str(tmp_path / "reports"), "--now", now.isoformat()]
+    )  # fmt: skip
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert code == 1
+    assert out["error"].startswith("ResearchRunBroken: Freqtrade refused the backtest")
+    assert "No data found" in out["error"]
+    assert _checks(url) == [] and not (tmp_path / "reports").exists()

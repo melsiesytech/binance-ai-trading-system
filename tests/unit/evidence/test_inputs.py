@@ -390,6 +390,30 @@ def test_latest_parity_takes_the_newest_check(ledger: Ledger) -> None:
     assert got is not None and got.matched == 20
 
 
+def test_latest_parity_recomputes_the_match_share(ledger: Ledger) -> None:
+    spec = report_spec_hash(_report())
+    _parity_check(ledger, spec, matched=10, match_share=1.0)  # the stored share is not read
+    got = latest_parity(ledger, spec)
+    assert got is not None and got.match_share == 10 / 41
+    _parity_check(ledger, spec, at=T0 + timedelta(hours=1), screener_trades=0,
+                  freqtrade_trades=0, matched=0, match_share=1.0)  # fmt: skip
+    got = latest_parity(ledger, spec)
+    assert got is not None and got.match_share == 0.0
+    _parity_check(ledger, spec, at=T0 + timedelta(hours=2), match_share="garbage")
+    got = latest_parity(ledger, spec)
+    assert got is not None and got.match_share == 39 / 41
+
+
+@pytest.mark.parametrize("matched", [41, 100])
+def test_latest_parity_refuses_more_matches_than_the_smaller_side(
+    ledger: Ledger, matched: int
+) -> None:
+    spec = report_spec_hash(_report())
+    _parity_check(ledger, spec, matched=matched)  # 40 screener trades, 41 Freqtrade trades
+    with pytest.raises(ValueError, match="matched"):
+        latest_parity(ledger, spec)
+
+
 def test_latest_parity_of_a_refused_check_is_none(ledger: Ledger) -> None:
     spec = report_spec_hash(_report())
     ledger.record(
