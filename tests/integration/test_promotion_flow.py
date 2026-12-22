@@ -125,8 +125,12 @@ def record_reference(
     pairs: list[str] | None = None,
     at: datetime = T0,
 ) -> GovernanceEvidence:
-    """A one-slot reference of the current engine over the full allowlist unless overridden."""
-    trades = [{"pair": "BTC/USDT", "closed": T0.isoformat(), "r": 1.0}]
+    """A one-slot reference of the current engine over the full allowlist unless overridden:
+    30 trades of +2, +2, -1 R (enough for the suspension rule's ``min_reference_trades``)."""
+    trades = [
+        {"pair": "BTC/USDT", "closed": T0.isoformat(), "r": -1.0 if i % 3 == 2 else 2.0}
+        for i in range(30)
+    ]
     return ledger.record(
         GovernanceEvidence(
             recorded_at=at,

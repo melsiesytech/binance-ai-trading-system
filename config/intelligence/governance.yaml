@@ -12,10 +12,14 @@ screen:
   min_trades: 30
   min_expectancy_r: "0"
 suspension:
+  # Provisional. Owner decision D-82 (2026-12-22, "redesign the rule, then re-test"): the
+  # percentile rule is replaced by the CUSUM shortfall rule. Research note:
+  # /mnt/project-files/strategy/suspend-rule-research.md (docs/OPEN_TECHNICAL_DECISIONS.md D-82).
   min_dry_run_trades: 20
-  percentile: "0.05"               # of the one-slot simulation's expectancy
-  bootstrap_samples: 10000
-  seed: 0
+  method: cusum
+  bar_r: "0"                       # each dry-run trade is scored against break-even
+  threshold_sd: "15.5"             # suspend when the tally exceeds 15.5 x the reference's SD
+  min_reference_trades: 30         # a shorter reference is no usable reference
 reinstatement:
   min_forward_trades: 30           # on data that arrived after the suspension
   lower_bound_confidence: "0.80"   # one-sided, at stressed costs

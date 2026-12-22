@@ -137,9 +137,8 @@ def _refused(config_dir: Path, book: Path, calibration: Path | None, ledger: Led
 
 def test_sign_refused_today(config_dir: Path, ledger: Ledger, tmp_path: Path) -> None:
     book = _book(config_dir, None, tmp_path / "RULEBOOK.md")
-    assert _refused(config_dir, book, None, ledger) == [
+    assert _refused(config_dir, book, None, ledger) == [  # the replay passes since D-82
         EVIDENCE + "gate_calibration: missing",
-        EVIDENCE + "governance_replay: failing",
         EVIDENCE + "model_adoption_calibration: failing",
     ]
 
@@ -155,10 +154,17 @@ def test_sign_refused_when_rulebook_stale(
 
 def test_sign_lists_every_reason(config_dir: Path, ledger: Ledger, tmp_path: Path) -> None:
     reasons = _refused(config_dir, tmp_path / "absent.md", None, ledger)
-    assert reasons[0] == STALE and len(reasons) == 4
+    assert reasons[0] == STALE and len(reasons) == 3
 
 
-def test_sign_refused_when_replay_fails(config_dir: Path, ledger: Ledger, tmp_path: Path) -> None:
+def _failing(rules: gr.GovernanceRules) -> ReplayResult:
+    return replace(_real(rules), detections=79, passed=False, failed=["detections 79 < 80"])
+
+
+def test_sign_refused_when_replay_fails(
+    config_dir: Path, ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rb, "replay", _failing)
     calibration = _calibrate(config_dir, tmp_path / "reports")
     book = _book(config_dir, calibration, tmp_path / "RULEBOOK.md")
     assert _refused(config_dir, book, calibration, ledger) == [

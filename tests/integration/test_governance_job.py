@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import statistics
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from sqlalchemy import insert
 from test_promotion_flow import CELLS, ITEM, SPEC, STAMP, T0, seed, write_report
 
@@ -238,8 +240,10 @@ def paper(ledger: Ledger, *, with_reference: bool = True) -> StrategyDefinition:
 
 
 def outcomes(
-    row: StrategyDefinition, n: int, start: datetime, r: float = -1.0
+    row: StrategyDefinition, n: int, start: datetime, r: float = -2.0
 ) -> list[TradeOutcome]:
+    """``n`` closed trades of ``r`` each. 20 of the default -2 R give a shortfall tally of
+    40 R, above the threshold for the test reference (15.5 x its SD 1.42 R = 22.04 R)."""
     return [
         TradeOutcome(
             score=1.0,
@@ -279,7 +283,7 @@ def suspended_at(ledger: Ledger, key: str = KEY) -> datetime:
 def suspend_by_rules(
     ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch, at: datetime
 ) -> StrategyDefinition:
-    """The PAPER row loses 20 trades in a row and the job suspends it at ``at``."""
+    """The PAPER row loses 20 trades of -2 R in a row and the job suspends it at ``at``."""
     row = current(ledger)
     feed(monkeypatch, outcomes(row, 20, at - 10 * H))
     result = run(ledger, paths, at)
@@ -446,7 +450,7 @@ def test_kill_switch_freezes_promotion_not_suspension(
 # --- suspension ---------------------------------------------------------------------------
 
 
-def test_suspends_below_p5_unsigned(
+def test_suspends_above_shortfall_threshold_unsigned(
     ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     row = paper(ledger)
@@ -464,8 +468,13 @@ def test_suspends_below_p5_unsigned(
         "rules",
     )
     assert t.rules_signed is False
-    assert t.evidence["n"] == 20 and t.evidence["mean_r"] == -1.0
-    assert t.evidence["p5_r"] > -1.0
+    assert t.evidence["n"] == 20 and t.evidence["mean_r"] == -2.0
+    assert "p5_r" not in t.evidence
+    sigma = statistics.stdev(r.r for r in ref.trade_rs())
+    assert t.evidence["sigma_ref"] == pytest.approx(sigma)
+    assert t.evidence["cusum_r"] == 40.0
+    assert t.evidence["threshold_r"] == pytest.approx(15.5 * sigma)
+    assert 22.0 < t.evidence["threshold_r"] < 22.1
     assert t.evidence["reference_id"] == str(ref.id) and t.evidence["reference_trades"] == 90
     assert t.evidence["parity_check_id"] is None
     assert [c["rule"] for c in t.evidence["checks"]] == ["suspend.expectancy"]
@@ -556,9 +565,9 @@ def test_narrowed_pass_newer_than_failing_full_check_still_suspends(
 def _loosen(config_dir: Path) -> None:
     path = config_dir / "intelligence/governance.yaml"
     text = path.read_text()
-    assert "min_dry_run_trades: 20" in text and 'percentile: "0.05"' in text
+    assert "min_dry_run_trades: 20" in text and 'threshold_sd: "15.5"' in text
     text = text.replace("min_dry_run_trades: 20", "min_dry_run_trades: 500")
-    path.write_text(text.replace('percentile: "0.05"', 'percentile: "0.001"'))
+    path.write_text(text.replace('threshold_sd: "15.5"', 'threshold_sd: "1000"'))
 
 
 def test_edited_rules_still_suspend_with_signed_snapshot(
@@ -612,6 +621,45 @@ def test_unusable_snapshot_suspends_paper(
     feed(monkeypatch, [])
     out = run(ledger, paths, T0 + H)
     assert [t.rule for t in out.transitions] == ["suspend.rules_unusable"]
+
+
+def test_snapshot_signed_with_the_percentile_rule_suspends_paper(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rules signed under 12.0 (percentile suspension, D-82 replaced it) cannot be evaluated:
+    no strategy keeps trading on them."""
+    old = yaml.safe_load((config_dir / "intelligence/governance.yaml").read_text())
+    del old["approved_sha256"]
+    old["suspension"] = {
+        "min_dry_run_trades": 20,
+        "percentile": "0.05",
+        "bootstrap_samples": 10000,
+        "seed": 0,
+    }
+    payload = {
+        "rules": old,
+        "governance_code_version": "12.0",
+        "rules_sha256": gr.snapshot_sha256(old, "12.0"),
+    }
+    ledger.record(SystemEvent(recorded_at=T0 - H, kind=gr.SIGNED, payload=payload))
+    row = paper(ledger)
+    feed(monkeypatch, outcomes(row, 5, T0 + H, r=2.0))  # winning: the file alone would not fire
+    out = run(ledger, paths, T0 + 2 * H)
+    assert [t.rule for t in out.transitions] == ["suspend.rules_unusable"]
+    assert gr.UNUSABLE_SNAPSHOT in out.transitions[0].reason
+
+
+def test_shortfall_evidence_without_expectancy_firing(
+    ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = paper(ledger)
+    parity(ledger, PAPER_AT + H, share=0.5)
+    feed(monkeypatch, outcomes(row, 3, PAPER_AT + H))
+    out = run(ledger, paths, PAPER_AT + 2 * H)
+    assert [t.rule for t in out.transitions] == ["suspend.parity"]
+    evidence = out.transitions[0].evidence
+    assert (evidence["n"], evidence["cusum_r"]) == (3, 6.0)
+    assert 22.0 < evidence["threshold_r"] < 22.1 and evidence["sigma_ref"] > 1.4
 
 
 def test_error_while_evaluating_live_suspends(

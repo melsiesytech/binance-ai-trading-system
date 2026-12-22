@@ -61,12 +61,15 @@ from trading_system.governance import rules as gr
 from trading_system.governance.decisions import (
     Check,
     confirm_check,
+    cusum_shortfall,
     may_reinstate,
-    reference_percentile,
+    reference_problem,
+    reference_sigma,
     reinstatement_check,
     retirement_check,
     risk_rule_sets,
     screen_check,
+    shortfall_threshold,
     suspension_checks,
 )
 from trading_system.governance.library import LibraryRow, governance_header, library_view
@@ -386,33 +389,37 @@ class _Run:
             "entry_at": entry.isoformat(),
             "n": n,
             "mean_r": mean,
-            "p5_r": None,
+            "cusum_r": None,
+            "threshold_r": None,
+            "sigma_ref": None,
             "reference_id": None if ref is None else str(ref.id),
             "reference_trades": 0 if reference_r is None else len(reference_r),
             "parity_check_id": None if first is None else str(first.id),
             "full_parity_check_id": None if full is None else str(full.id),
             "checks": [{"rule": c.rule, "reason": c.reason, "metrics": c.metrics} for c in checks],
         }
-        if checks:
-            evidence["p5_r"] = self.p5(checks, dry_run_r, reference_r)
+        evidence |= self.shortfall(checks, dry_run_r, reference_r)
         return checks, evidence
 
-    def p5(
+    def shortfall(
         self, checks: list[Check], dry_run_r: list[float], reference_r: list[float] | None
-    ) -> float | None:
-        """The percentile floor the dry-run mean was compared with."""
+    ) -> dict[str, float | None]:
+        """The shortfall tally, its threshold and the reference SD: those of the expectancy
+        check if it fired, otherwise of the first rule set; None where they cannot be
+        computed (no usable reference, or non-finite trades)."""
+        keys = ("cusum_r", "threshold_r", "sigma_ref")
         for c in checks:
             if c.rule == "suspend.expectancy":
-                return float(c.metrics["percentile_r"])
-        usable = bool(reference_r) and all(math.isfinite(r) for r in reference_r or ())
-        if not (usable and reference_r and dry_run_r):
-            return None
-        rule = self.sets[0].suspension
-        return _finite(
-            reference_percentile(
-                reference_r, len(dry_run_r), rule.percentile, rule.bootstrap_samples, rule.seed
-            )
-        )
+                return {key: float(c.metrics[key]) for key in keys}
+        rules = [r.suspension for r in self.sets]
+        if reference_r is None or reference_problem(reference_r, rules) is not None:
+            return dict.fromkeys(keys)
+        rule, sigma = rules[0], reference_sigma(reference_r)
+        return {
+            "cusum_r": _finite(cusum_shortfall(dry_run_r, float(rule.bar_r))),
+            "threshold_r": _finite(shortfall_threshold(rule, sigma)),
+            "sigma_ref": _finite(sigma),
+        }
 
     def suspend_live(self, d: StrategyDefinition, spec: str) -> StrategyDefinition:
         """Step 2: returns the current row afterwards (SUSPENDED if a rule fired)."""

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -92,47 +92,124 @@ def _suspend(
     return gd.suspension_checks(dry, reference, parity, rule_sets, PARITY)
 
 
-def test_reference_percentile_known_values() -> None:
-    p5 = gd.reference_percentile(REFERENCE, 100, Decimal("0.05"), 20_000, 0)
-    assert p5 == pytest.approx(-0.165, abs=0.02)
-    assert p5 == gd.reference_percentile(REFERENCE, 100, Decimal("0.05"), 20_000, 0)
-    for n in (100, 101):  # each n has its own stream
-        draws = np.random.default_rng([0, n]).integers(0, 100, size=(500, n))
-        expected = float(np.quantile(np.array(REFERENCE)[draws].mean(axis=1), 0.05))
-        assert gd.reference_percentile(REFERENCE, n, Decimal("0.05"), 500, 0) == expected
-
-
-@settings(max_examples=30, deadline=None)
-@given(
-    reference=st.lists(st.floats(-5, 5), min_size=1, max_size=30),
-    n=st.integers(1, 40),
-    a=st.integers(1, 50),
-    b=st.integers(1, 50),
+@pytest.mark.parametrize(
+    ("r", "bar", "expected"),
+    [
+        ([], 0.0, 0.0),
+        ([-1.0], 0.0, 1.0),
+        ([-1.0, -1.0, 2.0], 0.0, 0.0),  # never below zero
+        ([2.0, -1.0, -1.0], 0.0, 2.0),  # old luck is not banked
+        ([-1.0, 0.5, -1.0], 0.0, 1.5),
+        ([0.0, 0.0], 0.25, 0.5),  # the bar is added every trade
+        ([1.0, 1.0], 0.5, 0.0),
+    ],
 )
-def test_percentile_monotone_in_percentile(reference: list[float], n: int, a: int, b: int) -> None:
-    low, high = (
-        gd.reference_percentile(reference, n, Decimal(p) / 100, 200, 0) for p in sorted((a, b))
-    )
-    assert low <= high
+def test_cusum_shortfall_hand_cases(r: list[float], bar: float, expected: float) -> None:
+    assert gd.cusum_shortfall(r, bar) == expected
+
+
+@settings(max_examples=50, deadline=None)
+@given(st.lists(st.floats(-5, 5), max_size=40), st.floats(-1, 1))
+def test_cusum_shortfall_is_the_recursion(r: list[float], bar: float) -> None:
+    s = 0.0
+    for x in r:
+        s = max(0.0, s + (bar - x))
+        assert s >= 0.0
+    assert gd.cusum_shortfall(r, bar) == s
+
+
+def test_reference_sigma_is_sample_sd() -> None:
+    assert gd.reference_sigma([0.0, 1.0, 2.0]) == 1.0
+    assert gd.reference_sigma(REFERENCE) == pytest.approx((100 / 99) ** 0.5)
+    assert math.isnan(gd.reference_sigma([1.0]))
+    assert math.isnan(gd.reference_sigma([]))
 
 
 def test_no_suspension_below_min_trades() -> None:
     assert _suspend([-1.0] * 19) == []
 
 
-def test_suspends_at_20_trades_below_p5() -> None:
-    (check,) = _suspend([-1.0] * 20)
+def test_suspends_at_20_trades_above_threshold() -> None:
+    (check,) = _suspend([-1.0] * 20)  # tally 20 > 15.5 x 1.005
     assert check.fire
     assert check.rule == "suspend.expectancy"
-    assert check.metrics["trades"] == 20
+    sigma = gd.reference_sigma(REFERENCE)
+    assert check.metrics == {
+        "trades": 20,
+        "expectancy_r": -1.0,
+        "cusum_r": 20.0,
+        "threshold_r": 15.5 * sigma,
+        "sigma_ref": sigma,
+        "bar_r": "0",
+        "threshold_sd": "15.5",
+    }
+    assert "tally 20.0000 R" in check.reason and "15.5" in check.reason
     assert _suspend([1.0, -1.0] * 10) == []
 
 
-@pytest.mark.parametrize("reference", [None, [], [float("nan")]])
+EXACT = [0.0, 1.0, 2.0]  # sample SD exactly 1
+
+
+def _exact(**update: Any) -> gr.SuspensionRule:
+    """A threshold of exactly 20 R with the ``EXACT`` reference."""
+    return _suspension(**({"min_reference_trades": 3, "threshold_sd": Decimal("20")} | update))
+
+
+def test_tally_equal_to_threshold_does_not_fire() -> None:
+    rule = _exact()
+    assert _suspend([-1.0] * 20, EXACT, rules=[rule]) == []  # 20.0 == 20 x 1.0
+    (check,) = _suspend([-1.0] * 21, EXACT, rules=[rule])
+    assert (check.rule, check.metrics["cusum_r"], check.metrics["threshold_r"]) == (
+        "suspend.expectancy",
+        21.0,
+        20.0,
+    )
+
+
+def test_tally_uses_the_bar() -> None:
+    rule = _exact(bar_r=Decimal("0.5"))
+    assert _suspend([-0.5] * 20, EXACT, rules=[rule]) == []  # 20 x 1.0 == 20
+    (check,) = _suspend([-0.5] * 20 + [0.0], EXACT, rules=[rule])
+    assert check.metrics["cusum_r"] == 20.5
+
+
+def test_old_wins_are_not_banked() -> None:
+    rule = _exact()
+    assert _suspend([2.0] * 50 + [-1.0] * 20, EXACT, rules=[rule]) == []
+    (check,) = _suspend([2.0] * 50 + [-1.0] * 21, EXACT, rules=[rule])
+    assert check.metrics["expectancy_r"] > 0  # the mean is still positive
+
+
+@pytest.mark.parametrize("reference", [None, [], [float("nan")], [1.0] * 29 + [float("inf")]])
 def test_no_reference_fires(reference: list[float] | None) -> None:
     (check,) = _suspend([], reference)
     assert check.fire
     assert check.rule == "suspend.no_reference"
+    assert check.reason.startswith("no usable one-slot reference")
+
+
+@pytest.mark.parametrize(
+    ("reference", "cause"),
+    [
+        ([1.0, -1.0] * 14 + [1.0], "29 trades, at least 30 needed"),
+        ([0.5] * 30, "standard deviation 0.0000 R is not above 0"),
+        ([1e308, -1e308] * 15, "R is not above 0"),  # overflows: not finite
+    ],
+)
+def test_unusable_reference_fails_closed(reference: list[float], cause: str) -> None:
+    for dry in ([], [-1.0] * 20, [1.0] * 40):
+        (check,) = _suspend(dry, reference)
+        assert check.rule == "suspend.no_reference"
+        assert cause in check.reason
+        assert check.metrics["reference_trades"] == len(reference)
+
+
+def test_reference_length_of_any_rule_set() -> None:
+    reference = [1.0, -1.0] * 20  # 40 trades
+    strict = _suspension(min_reference_trades=41)
+    assert _suspend([], reference) == []
+    (check,) = _suspend([], reference, rules=[_suspension(), strict])
+    assert "40 trades, at least 41 needed" in check.reason
 
 
 def test_non_finite_dry_run_r_is_data_failure() -> None:
@@ -165,7 +242,7 @@ def test_every_firing_rule_is_returned() -> None:
 
 
 def test_unsigned_loosening_cannot_weaken_suspension() -> None:
-    loose = _suspension(min_dry_run_trades=500, percentile=Decimal("0.001"))
+    loose = _suspension(min_dry_run_trades=500, threshold_sd=Decimal("1000"))
     assert _suspend([-1.0] * 20, rules=[loose]) == []
     (check,) = _suspend([-1.0] * 20, rules=[loose, _suspension()])
     assert check.rule == "suspend.expectancy"

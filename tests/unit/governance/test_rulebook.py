@@ -253,10 +253,22 @@ def test_unusable_calibration_fails(gate: GateConfig, tmp_path: Path, content: s
     assert str(tmp_path) not in " ".join(item.lines)
 
 
-def test_shipped_rules_replay_evidence_fails(rules: GovernanceRules, result: ReplayResult) -> None:
+def test_shipped_rules_replay_evidence_passes(rules: GovernanceRules, result: ReplayResult) -> None:
+    """The CUSUM rule (D-82) meets both targets on seed 0."""
     item = rb.replay_evidence(result, rules)
-    assert item.status == "failing"
-    assert {"detections 61 < 80", "false suspensions 58 > 10"} <= set(item.lines)
+    assert item.status == "passing"
+    assert "decaying runs suspended in time: 82 of 100" in item.lines
+    assert "stable runs suspended: 10 of 100" in item.lines
+
+
+def test_suspension_rule_text(rules: GovernanceRules, gate: GateConfig) -> None:
+    lines = _render(rules, gate, [], None).splitlines()
+    (method,) = [x for x in lines if x.endswith("(`governance.suspension.method`)")]
+    assert method.startswith("- cusum — the expectancy rule is a cusum shortfall tally")
+    assert "D-82" in method
+    (threshold,) = [x for x in lines if x.endswith("(`governance.suspension.threshold_sd`)")]
+    assert threshold.startswith("- 15.5 — suspend when the tally is above 15.5 x")
+    assert not [x for x in lines if "quantile" in x]
 
 
 def test_replay_for_other_rules_fails(rules: GovernanceRules, result: ReplayResult) -> None:
@@ -345,4 +357,5 @@ def test_generate_reads_config_and_replays(
     monkeypatch.setattr(rb, "replay", lambda rules: result)
     text, complete = rb.generate(ROOT / "config", None)
     assert complete is False
-    assert "calibration_file: none" in text and "detections 61 < 80" in text
+    assert "calibration_file: none" in text
+    assert "decaying runs suspended in time: 82 of 100" in text

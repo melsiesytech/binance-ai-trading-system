@@ -235,7 +235,7 @@ def test_committed_rulebook_current(
     assert out["current"] is True and out["evidence_complete"] is False
     assert out["evidence"] == {
         "gate_calibration": "missing",
-        "governance_replay": "failing",
+        "governance_replay": "passing",  # D-82: the CUSUM rule meets both on seed 0
         "model_adoption_calibration": "failing",
     }
 

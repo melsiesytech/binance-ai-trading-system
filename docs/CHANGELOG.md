@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-22 — D-82: CUSUM suspension rule (branch `feat/phase-12-regime-selection`, not merged)
+- **Owner decision (2026-12-22, D-82):** redesign the suspension rule, then re-test; the replay targets stay unchanged.
+- Verified fact (code and tests). `suspend.expectancy` is now the CUSUM shortfall rule: S_i = max(0, S_(i-1) + (`bar_r` − r_i)) over the dry-run trades since the latest entry into `PAPER`, firing from 20 trades when S_n > `threshold_sd` × σ_ref (reference trade R SD, ddof 1). `decisions.cusum_shortfall` replaces `reference_percentile`; a reference with fewer than `min_reference_trades` trades or σ_ref not finite or ≤ 0 fires `suspend.no_reference`. The replay evaluates the same decision functions (tested equal to the per-trade loop). Governance job evidence: `cusum_r`, `threshold_r`, `sigma_ref` replace `p5_r`.
+- `config/intelligence/governance.yaml` `suspension`: `percentile`, `bootstrap_samples`, `seed` replaced by `method: cusum`, `bar_r: "0"`, `threshold_sd: "15.5"`, `min_reference_trades: 30` (provisional, unsigned). `GOVERNANCE_CODE_VERSION` 12.1: a rule set signed under 12.0 cannot be evaluated and fails closed (`suspend.rules_unusable`). Rulebook regenerated.
+- Verified fact (measured, synthetic): replay seed 0: 82 detections, 10 false suspensions, 1 early; passes. Seeds 0 to 99: mean 81.46 / 9.42, both targets in 43 of 100. **Open question (owner):** how the replay is judged.
+- Documents: this entry, spec §6.5 dated note, D-76, D-82, D-94, validation spec, AI intelligence spec (model forward steps and retirement), runbook §11 and §12, project status. No change to risk limits, gate thresholds, signatures, strategy statuses or `dry_run`.
+
 ## 2026-12-22 — Phase 12: regime axis, regime cells and model filter (branch `feat/phase-12-regime-selection`, not merged)
 - **Owner decision (2026-12-22, D-85 closed):** suspension and retirement may run while the rules are unsigned (risk-reducing only); promotion stays frozen until signed.
 - Verified fact (code and tests). Regime ruleset 1.1.0: `vol_rank` over 720 candles and `LOW_VOLATILITY` / `HIGH_VOLATILITY` as a separate axis; recorded on `RegimeClassification.volatility`; grammar and registry refuse the labels as entry regimes; `evaluate regime` reports both axes.

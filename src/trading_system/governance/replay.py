@@ -3,9 +3,11 @@
 A decaying strategy must be suspended within a stated number of trades and a stable one
 rarely. Trades are ``win_r`` or ``loss_r`` with the probability that gives the wanted edge.
 One reference of one-slot trades is shared by every run; run ``i`` draws one series of
-uniforms, which makes both its stable and its decaying path. The suspension percentile
-comes from ``decisions.reference_percentile``, once per trade count, and the cumulative
-mean is compared with it after every trade, as the ops job does. Retirement and
+uniforms, which makes both its stable and its decaying path. The suspension rule is the
+CUSUM shortfall rule of ``decisions.suspension_checks`` (D-82), judged after every trade as
+the ops job does: the reference check and the threshold come from the same decision
+functions, and the tally is the same recursion as ``decisions.cusum_shortfall``, computed for
+all runs at once (the tests hold it equal to the per-trade loop). Retirement and
 reinstatement are fixed timelines through the decision functions. Pure: no ledger, no
 market data; only ``write_replay`` touches the disk."""
 
@@ -23,12 +25,11 @@ import numpy.typing as npt
 
 from trading_system.domain.governance import GovernanceEvidence, trades_digest
 from trading_system.governance import decisions
-from trading_system.governance.rules import GovernanceRules
+from trading_system.governance.rules import GovernanceRules, SuspensionRule
 
 _Floats = npt.NDArray[np.float64]
 _T0 = datetime(2000, 1, 3, tzinfo=UTC)  # any Monday: the timelines only use differences
 _REFERENCE_STREAM = 2**32 - 1  # the reference's rng stream; no run index reaches it
-_TIE = 1e-9  # closer than this, the mean is recomputed exactly as the decision rule does
 
 
 @dataclass(frozen=True)
@@ -59,29 +60,28 @@ def _series(uniforms: _Floats, edges: _Floats | float, win_r: float, loss_r: flo
     return np.where(uniforms < (edges - loss_r) / (win_r - loss_r), win_r, loss_r)
 
 
-def _floors(rules: GovernanceRules, reference: Sequence[float], trades: int) -> _Floats:
-    """The suspension floor after each trade count from ``min_dry_run_trades`` to
-    ``trades``."""
-    rule = rules.suspension
-    return np.array(
-        [
-            decisions.reference_percentile(
-                reference, n, rule.percentile, rule.bootstrap_samples, rule.seed
-            )
-            for n in range(rule.min_dry_run_trades, trades + 1)
-        ],
-        dtype=float,
-    )
+def _shortfall_paths(paths: _Floats, bar_r: float) -> _Floats:
+    """The tally after each trade of each row: ``decisions.cusum_shortfall`` on every prefix,
+    with the same floating-point operations in the same order."""
+    out = np.empty_like(paths)
+    tally = np.zeros(paths.shape[0])
+    for j in range(paths.shape[1]):
+        tally = np.maximum(0.0, tally + (bar_r - paths[:, j]))
+        out[:, j] = tally
+    return out
 
 
-def _first_suspension(path: _Floats, floors: _Floats, first_n: int) -> int | None:
-    """The trade count at which the cumulative mean is first below its floor."""
-    means = (np.cumsum(path) / np.arange(1, len(path) + 1))[first_n - 1 :]
-    below = means < floors
-    for i in np.flatnonzero(np.abs(means - floors) < _TIE):
-        below[i] = np.mean(path[: first_n + i]) < floors[i]
-    hits = np.flatnonzero(below)
-    return first_n + int(hits[0]) if hits.size else None
+def _first_suspensions(
+    rule: SuspensionRule, reference: Sequence[float], paths: _Floats
+) -> list[int | None]:
+    """For each row, the first trade count at which ``decisions.suspension_checks`` fires (no
+    parity check; the trades are finite), or None."""
+    if decisions.reference_problem(reference, [rule]) is not None:
+        return [1] * paths.shape[0]  # no usable reference: suspended at once
+    threshold = decisions.shortfall_threshold(rule, decisions.reference_sigma(reference))
+    first_n = rule.min_dry_run_trades
+    above = _shortfall_paths(paths, float(rule.bar_r))[:, first_n - 1 :] > threshold
+    return [first_n + int(row.argmax()) if row.any() else None for row in above]
 
 
 def _forward_evidence(suspended_at: datetime, rs: Sequence[float]) -> GovernanceEvidence:
@@ -169,22 +169,13 @@ def replay(
 
     draws = np.random.default_rng([seed, _REFERENCE_STREAM]).random(trades)
     reference = _series(draws, edge, win, loss).tolist()
-    floors = _floors(rules, reference, trades)
-    first_n = rules.suspension.min_dry_run_trades
+    uniforms = np.stack([np.random.default_rng([seed, i]).random(trades) for i in range(runs)])
+    stable = _first_suspensions(rules.suspension, reference, _series(uniforms, edge, win, loss))
+    decay = _first_suspensions(rules.suspension, reference, _series(uniforms, decaying, win, loss))
 
-    early = false = 0
-    delays: list[int] = []
-    for i in range(runs):
-        uniforms = np.random.default_rng([seed, i]).random(trades)
-        stable = _series(uniforms, edge, win, loss)
-        false += _first_suspension(stable, floors, first_n) is not None
-        at = _first_suspension(_series(uniforms, decaying, win, loss), floors, first_n)
-        if at is None:
-            continue
-        if at <= onset:
-            early += 1
-        else:
-            delays.append(at - onset)
+    false = sum(at is not None for at in stable)
+    early = sum(at is not None and at <= onset for at in decay)
+    delays = [at - onset for at in decay if at is not None and at > onset]
     detections = sum(d <= target.max_trades_to_suspend for d in delays)
     checks = _retirement_checks(rules)
 

@@ -26,11 +26,9 @@ CHECKS = ("ninety_days", "second_suspension", "forward_not_holdout", "owner_forc
 
 
 def _rules(replay: dict[str, Any] | None = None, **blocks: dict[str, Any]) -> gr.GovernanceRules:
-    """The shipped rules with a small bootstrap (fast) and the given values replaced."""
+    """The shipped rules with the given values replaced."""
     update: dict[str, Any] = {
-        "suspension": RULES.suspension.model_copy(
-            update={"bootstrap_samples": 200} | blocks.get("suspension", {})
-        ),
+        "suspension": RULES.suspension.model_copy(update=blocks.get("suspension", {})),
         "replay": RULES.replay.model_copy(update=replay or {}),
     }
     for name in ("reinstatement", "retirement"):
@@ -50,21 +48,27 @@ def test_replay_is_deterministic() -> None:
 
 
 def test_shipped_rules_replay_result_is_pinned(shipped: gp.ReplayResult) -> None:
-    """The shipped rules miss both D-82 targets; D-82 is an open owner decision.
+    """The CUSUM rule (D-82) meets both targets on the rule set's own seed.
 
-    This pins the measured deterministic result (runs=100, seed=0); it is not a pass.
+    This pins the measured deterministic result (runs=100, seed=0). Over seeds 0 to 99 it
+    meets both in 43 of 100 (research note); how the replay is judged is an open owner
+    question (D-82).
     """
     assert shipped.rules_sha256 == RULES.rules_sha256()
     assert (shipped.runs, shipped.seed) == (100, 0)
-    assert shipped.detections == 61, shipped.to_json()
-    assert shipped.false_suspensions == 58, shipped.to_json()
-    assert shipped.passed is False
-    assert shipped.failed == ["detections 61 < 80", "false suspensions 58 > 10"]
+    assert shipped.detections == 82, shipped.to_json()
+    assert shipped.false_suspensions == 10, shipped.to_json()
+    assert shipped.early_suspensions == 1, shipped.to_json()
+    assert shipped.median_trades_to_suspend == 57.0, shipped.to_json()
+    assert shipped.p80_trades_to_suspend == pytest.approx(93.4), shipped.to_json()
+    assert shipped.passed is True
+    assert shipped.failed == []
     assert shipped.retirement_checks == dict.fromkeys(CHECKS, True)
 
 
 def test_no_edge_change_result_is_pinned() -> None:
-    """Without any decay the stable runs are suspended as often: above the D-82 limit of 10."""
+    """Without any decay the "decaying" runs are the stable ones: they are rarely suspended,
+    and too late to count as detections."""
     result = gp.replay(
         RULES.model_copy(
             update={
@@ -74,11 +78,11 @@ def test_no_edge_change_result_is_pinned() -> None:
             }
         )
     )
-    assert result.false_suspensions == 58, result.to_json()
-    assert "false suspensions 58 > 10" in result.failed
+    assert result.false_suspensions == 10, result.to_json()
+    assert (result.detections, result.early_suspensions) == (4, 1), result.to_json()
     # the "decaying" path is then the stable one
     assert result.detections + result.early_suspensions <= result.false_suspensions
-    assert f"detections {result.detections} < 80" in result.failed
+    assert result.failed == ["detections 4 < 80"]
 
 
 def test_retirement_checks_all_true(shipped: gp.ReplayResult) -> None:
@@ -119,7 +123,7 @@ def test_failed_lists_false_suspensions() -> None:
     result = gp.replay(
         _rules(
             {"max_false_suspensions": 0, "min_detections": 1},
-            suspension={"percentile": Decimal("0.5")},
+            suspension={"threshold_sd": Decimal("5")},
         ),
         runs=20,
     )
@@ -127,32 +131,38 @@ def test_failed_lists_false_suspensions() -> None:
 
 
 def test_reference_shared_across_runs(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[tuple[float, ...], int]] = []
-    original = gd.reference_percentile
+    references: list[tuple[float, ...]] = []
+    original = gd.reference_sigma
 
-    def spy(reference_r: Sequence[float], n: int, *args: Any) -> float:
-        calls.append((tuple(reference_r), n))
-        return original(reference_r, n, *args)
+    def spy(reference_r: Sequence[float]) -> float:
+        references.append(tuple(reference_r))
+        return original(reference_r)
 
-    monkeypatch.setattr(gd, "reference_percentile", spy)
+    monkeypatch.setattr(gd, "reference_sigma", spy)
     gp.replay(_rules(), runs=5)
-    assert [n for _, n in calls] == list(range(20, 313))  # once per n, whatever the runs
-    assert len({reference for reference, _ in calls}) == 1
-    assert len(calls[0][0]) == 312 and set(calls[0][0]) == {2.0, -1.0}
+    assert len(set(references)) == 1  # one reference, whatever the runs
+    assert len(references[0]) == 312 and set(references[0]) == {2.0, -1.0}
 
 
 def test_reference_is_not_run_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     references: list[list[float]] = []
+    original = gd.reference_sigma
 
-    def spy(reference_r: Sequence[float], *args: Any) -> float:
+    def spy(reference_r: Sequence[float]) -> float:
         references.append(list(reference_r))
-        return -10.0  # no suspensions; only the reference is wanted
+        return original(reference_r)
 
-    monkeypatch.setattr(gd, "reference_percentile", spy)
+    monkeypatch.setattr(gd, "reference_sigma", spy)
     gp.replay(RULES, runs=1, seed=0)
     edge = float(RULES.replay.reference_edge_r)
     uniforms = np.random.default_rng([0, 0]).random(312)  # run 0's stable path
     assert references[0] != np.where(uniforms < (edge + 1) / 3, 2.0, -1.0).tolist()
+
+
+def test_unusable_reference_suspends_every_run_at_once() -> None:
+    """The replay fails closed as the ops job does: no usable reference suspends at once."""
+    result = gp.replay(_rules(suspension={"min_reference_trades": 313}), runs=4)
+    assert (result.false_suspensions, result.early_suspensions, result.detections) == (4, 4, 0)
 
 
 def test_owner_forced_sticky_uses_the_shared_predicate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,16 +185,12 @@ def test_forward_not_holdout_fails_if_old_trades_are_accepted(
     assert "retirement check forward_not_holdout failed" in result.failed
 
 
-@pytest.mark.parametrize(("win", "loss", "seed"), [("2", "-1", 0), ("1.7", "-0.9", 5)])
-def test_matches_loop_definition(win: str, loss: str, seed: int) -> None:
-    """The vectorised replay equals the ops job's check applied after every trade."""
-    rules = _rules(
-        {"win_r": Decimal(win), "loss_r": Decimal(loss), "years": 1},
-        suspension={"bootstrap_samples": 100, "percentile": Decimal("0.2")},
-    )
+def _loop(rules: gr.GovernanceRules, runs: int, seed: int) -> dict[str, Any]:
+    """The replay by its definition: ``suspension_checks`` after every trade, as the ops job
+    runs it."""
     target = rules.replay
-    trades, onset, runs = 156, target.decay_after_trades, 6
-    w, lo = float(win), float(loss)
+    trades, onset = round(target.years * 52 * target.trades_per_week), target.decay_after_trades
+    w, lo = float(target.win_r), float(target.loss_r)
 
     def series(uniforms: np.ndarray, edges: list[float]) -> list[float]:
         return [w if u < (e - lo) / (w - lo) else lo for u, e in zip(uniforms, edges, strict=True)]
@@ -205,12 +211,40 @@ def test_matches_loop_definition(win: str, loss: str, seed: int) -> None:
         false += first(series(uniforms, stable_edges)) is not None
         firsts.append(first(series(uniforms, decay_edges)))
     delays = [n - onset for n in firsts if n is not None and n > onset]
+    return {
+        "false_suspensions": false,
+        "early_suspensions": sum(n is not None and n <= onset for n in firsts),
+        "detections": sum(d <= target.max_trades_to_suspend for d in delays),
+        "median_trades_to_suspend": float(np.median(delays)) if delays else None,
+        "p80_trades_to_suspend": float(np.quantile(delays, 0.8)) if delays else None,
+    }
 
-    result = gp.replay(rules, runs=runs, seed=seed)
-    assert result.false_suspensions == false
-    assert result.early_suspensions == sum(n is not None and n <= onset for n in firsts)
-    assert result.detections == sum(d <= target.max_trades_to_suspend for d in delays)
-    assert result.median_trades_to_suspend == (float(np.median(delays)) if delays else None)
+
+@pytest.mark.parametrize(
+    ("win", "loss", "seed", "suspension"),
+    [
+        ("2", "-1", 0, {"threshold_sd": Decimal("5")}),
+        ("1.7", "-0.9", 5, {"threshold_sd": Decimal("3"), "bar_r": Decimal("0.1")}),
+        ("2", "-1", 1, {"min_reference_trades": 157}),  # no usable reference
+    ],
+)
+def test_matches_loop_definition(
+    win: str, loss: str, seed: int, suspension: dict[str, Any]
+) -> None:
+    """The vectorised replay equals the ops job's check applied after every trade."""
+    rules = _rules(
+        {"win_r": Decimal(win), "loss_r": Decimal(loss), "years": 1}, suspension=suspension
+    )
+    result, expected = gp.replay(rules, runs=6, seed=seed), _loop(rules, 6, seed)
+    assert {key: getattr(result, key) for key in expected} == expected
+
+
+def test_shipped_rules_match_loop_definition() -> None:
+    """Full two-year runs with the shipped values, through the same decision function."""
+    result = gp.replay(RULES, runs=12, seed=0)
+    expected = _loop(RULES, 12, 0)
+    assert {key: getattr(result, key) for key in expected} == expected
+    assert result.false_suspensions + result.early_suspensions + result.detections > 0
 
 
 @pytest.mark.parametrize(("runs", "seed"), [(0, 0), (1, -1)])

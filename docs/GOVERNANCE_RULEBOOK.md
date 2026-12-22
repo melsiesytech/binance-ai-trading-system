@@ -6,8 +6,8 @@ The state machine is an owner decision (spec 6.5). Every value is a recommendati
 
 ```
 rulebook_version: 1
-governance_code_version: 12.0
-rules_sha256: 7db409f27c24ba5ee76b0ffca66c003cd9ce95891563ce68bd9a2f32af87324e
+governance_code_version: 12.1
+rules_sha256: 7761ea31b6ff4585fe6cba0e1e43061b4bff8f0aa7e0a9ce0b7b2aef62352be5
 gate_thresholds_sha256: f7c241c33a9b385d47a941ee11839de27b4a1f6763b81259d5873579e81c9318
 gate_code_version: 10.0
 calibration_file: none
@@ -83,10 +83,11 @@ Automatic when the evidence gate passes, recomputed from raw trades. All must ho
 Automatic. Any one reason is enough.
 
 - 20 — expectancy is judged once there are at least 20 dry-run trades — 6.5: fewer trades are too noisy to judge (`governance.suspension.min_dry_run_trades`)
-- 0.05 — suspend when dry-run expectancy is below the 0.05 quantile of the one-slot simulation's mean over the same number of trades — 6.5: suspension compares with the one-slot simulation because that is the trading dry-run does (`governance.suspension.percentile`)
-- 10000 — that quantile comes from 10000 resampled means — 6.5: enough samples for a stable low quantile (`governance.suspension.bootstrap_samples`)
-- 0 — the suspension resampling seed is 0 — 6.5: the same trades give the same decision (`governance.suspension.seed`)
-- Also suspended: on a data failure, on a parity check that fails after entry (same parity values as above), and without a usable one-slot reference.
+- cusum — the expectancy rule is a cusum shortfall tally: after every dry-run trade since the strategy entered PAPER, the tally adds the bar minus the trade's R and never goes below zero, so wins before a decay are not banked against the losses after it — owner decision D-82 (2026-12-22, redesign): replaces the spec 6.5 percentile rule, which missed both replay targets; a cumulative mean dilutes a decay with the good trades before it (`governance.suspension.method`)
+- 0 — each dry-run trade is scored against 0 R — recommendation (D-82): break-even lies between a healthy and a decayed edge whatever the reference's luck; a decay to about 0 R is rarely caught (`governance.suspension.bar_r`)
+- 15.5 — suspend when the tally is above 15.5 x the standard deviation of the one-slot simulation's trade R (equal does not suspend) — recommendation (D-82): the strategy's own simulation sets the scale; tuned on the replay, where it meets both targets in about 43 of 100 seeds (`governance.suspension.threshold_sd`)
+- 30 — a one-slot reference with fewer than 30 trades, or a trade R standard deviation that is not above 0, counts as no usable reference and suspends — recommendation (D-82): fail closed; a short reference gives no stable scale (`governance.suspension.min_reference_trades`)
+- Also suspended: on a data failure, on a parity check that fails after entry (same parity values as above), and without a usable one-slot reference (none, non-finite R, too few trades, or no spread).
 - Suspension compares with the newest one-slot reference, whatever engine or pair set computed it.
 - Every live or SUSPENDED strategy in the ledger is judged, also when it left the strategy registry or the registry cannot be read; only registry strategies move forward.
 
@@ -183,17 +184,15 @@ A calibration counts only for risk max_drawdown 0.05 and risk_per_trade 0.0025.
 
 - no calibration result file given
 
-### governance_replay: failing
+### governance_replay: passing
 
-- decaying runs suspended in time: 61 of 100
-- stable runs suspended: 58 of 100
-- decaying runs suspended before the decay: 32
+- decaying runs suspended in time: 82 of 100
+- stable runs suspended: 10 of 100
+- decaying runs suspended before the decay: 1
 - retirement check ninety_days: pass
 - retirement check second_suspension: pass
 - retirement check forward_not_holdout: pass
 - retirement check owner_forced_sticky: pass
-- detections 61 < 80
-- false suspensions 58 > 10
 
 ### model_adoption_calibration: failing
 

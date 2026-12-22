@@ -81,7 +81,7 @@ Reuse later as a host for per-pair ML models (training, retraining, outlier hand
 
 ## Model governance
 
-Every model/ruleset has a `ModelVersion` (code hash, training window, features, metrics). States: `RESEARCH → CANDIDATE → VALIDATED → ACTIVE → RETIRED`. Model status changes follow the owner-signed rule set (spec 6.6, owner-approved design; D-94), or the owner retires a model by command. Automatic retirement can never promote. Built in Phase 12; see above. **Not built:** feature-distribution drift checks.
+Every model/ruleset has a `ModelVersion` (code hash, training window, features, metrics). States: `RESEARCH → CANDIDATE → VALIDATED → ACTIVE → RETIRED`. Forward steps (adopt, verify, activate) need the owner-signed rules and gate (spec 6.6, owner-approved design; D-94). Automatic retirement also runs while the rules are unsigned (risk-reducing only, owner decision D-85) and can never promote. The owner may retire a model by command (`governance model-retire`), signed or unsigned. Built in Phase 12; see above. **Not built:** feature-distribution drift checks.
 
 ## Implementation status (Phase 5, 2026-12-11)
 

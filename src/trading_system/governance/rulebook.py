@@ -286,21 +286,32 @@ RULES: tuple[RuleText, ...] = (
         "6.5: fewer trades are too noisy to judge",
     ),
     _g(
-        "suspension.percentile",
-        "suspend when dry-run expectancy is below the {value} quantile of the one-slot "
-        "simulation's mean over the same number of trades",
-        "6.5: suspension compares with the one-slot simulation because that is the trading "
-        "dry-run does",
+        "suspension.method",
+        "the expectancy rule is a {value} shortfall tally: after every dry-run trade since the "
+        "strategy entered PAPER, the tally adds the bar minus the trade's R and never goes "
+        "below zero, so wins before a decay are not banked against the losses after it",
+        "owner decision D-82 (2026-12-22, redesign): replaces the spec 6.5 percentile rule, "
+        "which missed both replay targets; a cumulative mean dilutes a decay with the good "
+        "trades before it",
     ),
     _g(
-        "suspension.bootstrap_samples",
-        "that quantile comes from {value} resampled means",
-        "6.5: enough samples for a stable low quantile",
+        "suspension.bar_r",
+        "each dry-run trade is scored against {value} R",
+        "recommendation (D-82): break-even lies between a healthy and a decayed edge whatever "
+        "the reference's luck; a decay to about 0 R is rarely caught",
     ),
     _g(
-        "suspension.seed",
-        "the suspension resampling seed is {value}",
-        "6.5: the same trades give the same decision",
+        "suspension.threshold_sd",
+        "suspend when the tally is above {value} x the standard deviation of the one-slot "
+        "simulation's trade R (equal does not suspend)",
+        "recommendation (D-82): the strategy's own simulation sets the scale; tuned on the "
+        "replay, where it meets both targets in about 43 of 100 seeds",
+    ),
+    _g(
+        "suspension.min_reference_trades",
+        "a one-slot reference with fewer than {value} trades, or a trade R standard deviation "
+        "that is not above 0, counts as no usable reference and suspends",
+        "recommendation (D-82): fail closed; a short reference gives no stable scale",
     ),
     _g(
         "reinstatement.min_forward_trades",
@@ -545,7 +556,8 @@ _SECTIONS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("governance.suspension.",),
         (
             "Also suspended: on a data failure, on a parity check that fails after entry (same "
-            "parity values as above), and without a usable one-slot reference.",
+            "parity values as above), and without a usable one-slot reference (none, "
+            "non-finite R, too few trades, or no spread).",
             "Suspension compares with the newest one-slot reference, whatever engine or pair "
             "set computed it.",
             "Every live or SUSPENDED strategy in the ledger is judged, also when it left the "

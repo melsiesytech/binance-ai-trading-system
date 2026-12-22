@@ -16,7 +16,7 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -29,7 +29,7 @@ from trading_system.strategies import promotion
 
 # Version of the code that applies the rules. Bump it whenever the meaning of a rule changes:
 # it is inside the rules hash, so a code change voids the signature.
-GOVERNANCE_CODE_VERSION = "12.0"
+GOVERNANCE_CODE_VERSION = "12.1"
 SIGNED = "governance.signed"
 _APPROVED = "approved_sha256"
 UNUSABLE_SNAPSHOT = "last signed rules unusable: re-sign required"
@@ -56,10 +56,14 @@ class ScreenRule(_Strict):
 
 
 class SuspensionRule(_Strict):
+    """The CUSUM shortfall rule (D-82): suspend once the running shortfall of the dry-run
+    trades against ``bar_r`` exceeds ``threshold_sd`` times the reference's trade SD."""
+
     min_dry_run_trades: int = Field(ge=1, strict=True)
-    percentile: Decimal = Field(gt=0, le=Decimal("0.5"))
-    bootstrap_samples: int = Field(ge=100, strict=True)
-    seed: int = Field(ge=0, strict=True)
+    method: Literal["cusum"]
+    bar_r: Decimal
+    threshold_sd: Decimal = Field(gt=0)
+    min_reference_trades: int = Field(ge=2, strict=True)
 
 
 class ReinstatementRule(_Strict):

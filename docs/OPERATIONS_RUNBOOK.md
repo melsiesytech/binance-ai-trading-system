@@ -413,12 +413,12 @@ docker compose exec research python -m trading_system research inbox check /freq
 
 Governance changes strategy statuses by written rules: `DRAFT` → `SCREENED` → `CONFIRMED` → `PAPER`, plus `SUSPENDED` and `RETIRED`. There is no live status. The rules are in `config\intelligence\governance.yaml` and explained in `docs\GOVERNANCE_RULEBOOK.md`. It never creates, sizes or approves a trade and never changes a risk limit, the allowlist or `dry_run`.
 
-**Today nothing is promoted (verified fact).** The gate cannot be signed, because its calibration fails (D-42), and the governance rules cannot be signed either, because the replay misses its targets (D-82). Both need an owner decision, and since Phase 12 the model adoption calibration misses a target too (D-92, §12). Until then every strategy stays `DRAFT` and the bot makes no trades.
+**Today nothing is promoted (verified fact).** The gate cannot be signed, because its calibration fails (D-42), and the governance rules cannot be signed either, because the model adoption calibration misses a target (D-92, §12). The suspension rule was redesigned (owner decision 2026-12-22, D-82: a CUSUM shortfall tally, see below) and its replay now passes on seed 0; how the replay is judged is still an open owner question (D-82). Until then every strategy stays `DRAFT` and the bot makes no trades.
 
 **Before the upgrade (owner decision 2026-12-22, D-85: suspension and retirement may run while the rules are unsigned; promotion stays frozen).** Run `strategy status` first. Because they run unsigned, a legacy `VALIDATED` row (treated as `PAPER`) would be suspended, and a legacy `SUSPENDED` row could be retired, by the first hourly run after the upgrade. With every strategy `DRAFT` (as shipped) nothing changes. If any other status shows, tell Claude Code before you start the new `ops` service.
 
 **The hourly job (verified fact, code and tests).** The `ops` service runs it every 60 minutes, for each registry strategy and for every strategy whose newest ledger row is `PAPER`, legacy `VALIDATED` or `SUSPENDED` (also when it left the registry, or when the registry cannot be read: then the alert `governance.registry`):
-1. A `PAPER` strategy is suspended if a suspension rule fires. This works signed or unsigned, and with the kill switch on. A strategy with no evidence (for example one no longer in the registry) is suspended.
+1. A `PAPER` strategy is suspended if a suspension rule fires. This works signed or unsigned, and with the kill switch on. A strategy with no evidence (for example one no longer in the registry) is suspended. The expectancy rule (owner decision 2026-12-22, D-82; values provisional) keeps a running tally of how far the dry-run trades since the strategy entered `PAPER` fall short of break-even (a loss adds to it, a win takes off, it never goes below zero) and suspends from 20 trades once the tally is above 15.5 times the standard deviation of the strategy's one-slot reference trades (about 23 R for a typical reference). A reference with fewer than 30 trades, or with no spread, suspends (`suspend.no_reference`).
 2. A `SUSPENDED` strategy is retired after 2 suspensions or 90 days, also when you forced the suspension.
 3. Only when nothing freezes promotion, and only for registry strategies, at most one forward step per strategy: `DRAFT` → `SCREENED` (from its `validate` trial: at least 30 trades and expectancy above 0 R), `SCREENED` → `CONFIRMED` (a passing parity check over the full allowlist, §10 step 4), `CONFIRMED` → `PAPER` (the evidence gate on the newest first-use holdout report in `reports\validation`), or `SUSPENDED` → `PAPER` (a forward test at the gate's current stress multipliers, and a one-slot reference of the current research engine over the current allowlist).
 
@@ -439,7 +439,7 @@ docker compose exec ops python -m trading_system governance replay --out /freqtr
 **Success looks like:**
 - `status`: one JSON line with `rules_sha256`, `signed`, `snapshot_unusable`, `frozen` (every reason promotion is closed; empty means open), `kill_switch` and `gate_signed`. Today `signed` is `false` and `frozen` lists the missing governance and gate signatures.
 - `library`: a JSON list with one entry per strategy that has a ledger row: status, latest trial, parity, gate verdict, reference, dry-run results and notes. The daily report shows the same library, whether promotion is frozen and the day's status changes.
-- `replay`: `"passed": true` and exit 0, with `reports\governance\replay-*.json` and `.md`. Today it prints `"passed": false` with `detections 61 < 80` and `false suspensions 58 > 10` and exits 1 (D-82). This is a known result, not a fault on your computer.
+- `replay`: `"passed": true` and exit 0, with `reports\governance\replay-*.json` and `.md`. Today (verified fact, CUSUM rule, D-82) it prints `"passed": true` with 82 detections, 10 false suspensions and 1 early suspension, and exits 0.
 
 **One pass now (may change statuses, exactly as the hourly job does).**
 ```powershell
@@ -462,18 +462,18 @@ docker compose exec ops python -m trading_system governance release trend-pullba
 
 **Alerts (verified fact).** A suspension or retirement is a critical alert; a promotion or reinstatement is an info alert. Lasting problems are alerted once, repeated every 6 hours and followed by a "resolved" note: `governance.rules` (rules unusable), `governance.registry` (the strategy files cannot be read: only `PAPER` and `SUSPENDED` strategies are judged, nothing moves forward) and `governance.check.<strategy>` (a suspension or retirement could not be written or checked).
 - `suspend.no_reference`: record the reference (command above). Reinstatement also needs a usable reference.
-- `suspend.rules_unusable`: `governance.yaml` cannot be read and there are no signed rules to fall back on, or the last signed rules are unusable and the file is not signed. Every `PAPER` strategy is suspended, and none is retired or reinstated until the rules are fixed (and, after a signature, signed again).
+- `suspend.rules_unusable`: `governance.yaml` cannot be read and there are no signed rules to fall back on, or the last signed rules are unusable and the file is not signed (for example rules signed before the D-82 redesign, governance code 12.0). Every `PAPER` strategy is suspended, and none is retired or reinstated until the rules are fixed (and, after a signature, signed again).
 
 ### The signing path (owner only, in this order)
 
-**It cannot be completed today:** step 1 fails (D-42), step 2 fails (D-82) and the model adoption calibration fails (D-92, §12 step 3), which step 5 also refuses. Do not work around a failing step. The stack must be up (§8). Commands that write rule files or the rulebook run one-off with `config\intelligence\` and `docs\` mounted read-write (D-84).
+**It cannot be completed today:** step 1 fails (D-42) and the model adoption calibration fails (D-92, §12 step 3), which step 5 also refuses. Step 2 passes on seed 0 (D-82), but how the replay is judged is still an open owner question. Do not work around a failing step. The stack must be up (§8). Commands that write rule files or the rulebook run one-off with `config\intelligence\` and `docs\` mounted read-write (D-84).
 
 1. **Calibrate the gate** (§7 step 2):
    ```powershell
    docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops evidence calibrate --out /freqtrade/reports/evidence
    ```
    **Success looks like:** `"passed": true` and a `calibration-...json` in `reports\evidence`. Today: `"passed": false`.
-2. **Replay the suspension and retirement rules:** the `governance replay` command above. **Success looks like:** `"passed": true`, exit 0. Today: `"passed": false`.
+2. **Replay the suspension and retirement rules:** the `governance replay` command above. **Success looks like:** `"passed": true`, exit 0. Today: `"passed": true` (D-82).
 3. **Generate the rulebook** (replace `<file>` with the calibration file name from step 1):
    ```powershell
    docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --calibration /freqtrade/reports/evidence/<file>.json
@@ -507,7 +507,7 @@ docker compose run --rm -v "${PWD}\docs:/freqtrade/docs:ro" ops governance ruleb
 
 Phase 12 adds a volatility label beside the trend label (`LOW_VOLATILITY` / `HIGH_VOLATILITY`), per-cell evidence for ranking, and a model track whose only use is to **veto** a candidate trade in dry-run. Nothing here places or sizes an order, changes a risk limit, the allowlist or `dry_run`, or shows that anything is profitable.
 
-**Dormant today (verified fact, code and tests).** Until the rules (§11) and the gate are signed, no model leaves `RESEARCH` and no strategy trades, so the filter and the regime cells do nothing. They cannot be signed today (D-42, D-82, D-92). Retiring is the exception: it runs signed or unsigned.
+**Dormant today (verified fact, code and tests).** Until the rules (§11) and the gate are signed, no model leaves `RESEARCH` and no strategy trades, so the filter and the regime cells do nothing. They cannot be signed today (D-42, D-92; D-82 open on how the replay is judged). Retiring is the exception: it runs signed or unsigned.
 
 **Upgrade first.** Do the `strategy status` check of §11, then:
 ```powershell
@@ -551,7 +551,7 @@ docker compose exec ops python -m trading_system governance model-retire --name 
 ```
 **Success looks like:** `models` prints a JSON list with `name`, `version`, `rung`, `strategy`, `spec8`, `status`, `adopted` and `raised_folds` (changes nothing). `model-retire` prints `{"retired": "gbt-filter-trend-pullback@1.0.0"}`, or `{"refused": [...]}` (exit 1). It works signed or unsigned. Replacing an `ACTIVE` model is only done this way: retire it, and a `VALIDATED` successor may be activated by a later hourly run. A newer ladder retires a `VALIDATED` model that waited behind an `ACTIVE` one.
 
-**What happens by itself once everything is signed (verified fact, code and tests).** The hourly governance job (§11) moves a model at most one step per run: `RESEARCH` → `CANDIDATE` (the adoption test, recomputed) → `VALIDATED` (artefact verified) → `ACTIVE` (strategy `PAPER`, no other active filter). It retires a model whose strategy is retired, revised or no longer live, whose artefact is bad, or that a newer ladder supersedes. While promotion is frozen it adds one note, `models: N held while frozen: ...`.
+**What happens by itself once everything is signed (verified fact, code and tests).** The hourly governance job (§11) moves a model at most one step per run: `RESEARCH` → `CANDIDATE` (the adoption test, recomputed) → `VALIDATED` (artefact verified) → `ACTIVE` (strategy `PAPER`, no other active filter). It retires every model of a strategy that is retired, missing or revised; an `ACTIVE` model whose strategy is no longer live or whose artefact is bad; and a model that is not `ACTIVE` when a newer ladder supersedes it (an `ACTIVE` model is replaced only by your `model-retire`). Retirement runs signed or unsigned. While promotion is frozen it adds one note, `models: N held while frozen: ...`.
 
 **When an active model fails.** If an `ACTIVE` model's artefact is missing or altered, or one of its inputs is missing, the bot makes **no entry** for that strategy (not a rules-only entry). The daily report counts this under "blocked (model failed)", and the next governance run retires a model with a bad artefact with a critical alert; after that the rules alone decide again. If this happens, check `reports\daily\` and `governance models`.
 
