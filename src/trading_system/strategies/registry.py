@@ -21,6 +21,7 @@ from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.domain.intelligence import StrategyDefinition
 from trading_system.domain.versions import ConfigVersion
 from trading_system.strategies.base import StrategySpec
+from trading_system.strategies.blocks import BLOCKS_CODE_HASH
 from trading_system.strategies.range_reversion import RangeReversion
 from trading_system.strategies.trend_pullback import TrendPullback
 from trading_system.strategies.vol_breakout import VolBreakout
@@ -91,7 +92,8 @@ def _load_one(path: Path, now: datetime) -> RegistryItem:
         set(f.supported_regimes)
     ):
         raise RegistryError(f"{path.name}: supported_regimes do not match the implementation")
-    code_hash = _sha(inspect.getsource(inspect.getmodule(cls)).encode())  # type: ignore[arg-type]
+    source = inspect.getsource(inspect.getmodule(cls))  # type: ignore[arg-type]
+    code_hash = _sha((source + "\n" + BLOCKS_CODE_HASH).encode())
     content: dict[str, Any] = json.loads(f.model_dump_json())
     config_hash = _sha(
         json.dumps({"content": content, "code_hash": code_hash}, sort_keys=True).encode()

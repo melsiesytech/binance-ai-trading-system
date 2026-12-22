@@ -233,6 +233,7 @@ def test_cli_select_lists_archive_stragglers(
     put_hourly(store, "LATEUSDT", AS_OF - timedelta(days=3), AS_OF - timedelta(hours=5))
     code, res = _run(capsys, "select", "--root", str(root), "--now", NOW.isoformat())
     assert code == 1 and res["missing"] == ["LATEUSDT"] and res["published"] is False
+    assert "have no ingested archive file for 2024-01-07" in res["error"]
     late = (AS_OF + timedelta(hours=25)).isoformat()
     out = tmp_path / "rep"
     code, res = _run(capsys, "select", "--root", str(root), "--out", str(out), "--now", late)
@@ -450,9 +451,42 @@ def test_cli_research_run_wires_the_configured_root(
     assert cli.main(["research", "run"]) == 0
     assert built["store"].root == custom  # not the old user_data/marketdata default
     jobs = {j.name: j for j in got["s"]._jobs}  # noqa: SLF001
-    assert set(jobs) == {"archive_update", "universe"}
+    assert set(jobs) == {"archive_update", "universe", "inbox"}
     monkeypatch.setattr(cli, "_ledger_from_settings", lambda: None)
     assert cli.main(["research", "run"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("content", "ok", "summary"),
+    [
+        (None, True, "inbox not configured"),
+        ("version: [", False, "inbox config invalid"),
+        ("version: 1.0.0\nurl: null\n", False, "inbox config invalid"),
+    ],
+)
+def test_cli_research_run_survives_a_missing_or_invalid_inbox_config(
+    wired: FakeFetch,
+    ledger: Ledger,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    content: str | None,
+    ok: bool,
+    summary: str,
+) -> None:
+    _custom_root_config(tmp_path, monkeypatch)
+    path = tmp_path / "config" / "research" / "inbox.yaml"
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content)
+    got: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "_run_service", lambda scheduler: got.setdefault("s", scheduler))
+    assert cli.main(["research", "run"]) == 0
+    jobs = {j.name: j for j in got["s"]._jobs}  # noqa: SLF001
+    assert set(jobs) == {"archive_update", "universe", "inbox"}
+    result = jobs["inbox"].run(NOW)
+    assert result.ok is ok and result.summary.startswith(summary)
+    assert [a.level for a in result.alerts] == ([] if ok else ["warning"])
 
 
 def test_cli_research_root_defaults_to_ops_config(

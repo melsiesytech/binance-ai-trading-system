@@ -20,7 +20,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - run: uv sync --locked
+      - run: uv sync --locked --extra research
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy
@@ -40,7 +40,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.14"
-      - run: uv sync --locked --group freqtrade
+      - run: uv sync --locked --group freqtrade --extra research
       - run: |
           set -o pipefail
           uv run pytest -m contract -rs -q | tee contract.log
@@ -69,18 +69,19 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.14"
-      - run: uv sync --locked
+      - run: uv sync --locked --extra research
       - run: |
           set -o pipefail
           uv run pytest tests/integration -m postgres -rs -q | tee postgres.log
           if grep -qi "skipped" postgres.log; then echo "postgres tests were skipped" >&2; exit 1; fi
 
   docker:
-    # Builds the real Dockerfile and smoke-tests the resulting image on both architectures.
+    # Builds both real Dockerfiles and smoke-tests each image on both architectures.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        image: [trading, research]
         platform: ["linux/amd64", "linux/arm64"]
     steps:
       - uses: actions/checkout@v4
@@ -89,9 +90,12 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
+          file: ${{ matrix.image == 'research' && 'Dockerfile.research' || 'Dockerfile' }}
           platforms: ${{ matrix.platform }}
           load: true
           push: false
           tags: trading-system:ci
-      - run: scripts/docker_smoke.sh trading-system:ci ${{ matrix.platform }}
+      - if: matrix.image == 'trading'
+        run: scripts/docker_smoke.sh trading-system:ci ${{ matrix.platform }}
+      - if: matrix.image == 'research'
+        run: scripts/docker_smoke_research.sh trading-system:ci ${{ matrix.platform }}

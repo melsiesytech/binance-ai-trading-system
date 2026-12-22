@@ -29,14 +29,31 @@ def test_python_version_file_matches_runtime() -> None:
     assert (ROOT / ".python-version").read_text().strip() == RUNTIME_PYTHON
 
 
-def test_docker_job_builds_and_smokes_both_architectures() -> None:
+def test_docker_job_builds_both_images_on_both_architectures() -> None:
     job = _ci()["jobs"]["docker"]
-    platforms = job["strategy"]["matrix"]["platform"]  # type: ignore[index]
-    assert set(platforms) == {"linux/amd64", "linux/arm64"}
-    steps_text = yaml.safe_dump(job["steps"])
+    matrix = job["strategy"]["matrix"]  # type: ignore[index]
+    assert set(matrix["platform"]) == {"linux/amd64", "linux/arm64"}  # type: ignore[index]
+    assert set(matrix["image"]) == {"trading", "research"}  # type: ignore[index]
+    assert "exclude" not in matrix  # type: ignore[operator]
+    steps = job["steps"]
+    steps_text = yaml.safe_dump(steps)
     assert "docker/setup-qemu-action" in steps_text
-    assert "scripts/docker_smoke.sh" in steps_text
-    assert "file: Dockerfile" in steps_text or "docker build" in steps_text
+    build = next(s for s in steps if "build-push-action" in str(s.get("uses", "")))  # type: ignore[union-attr]
+    assert build["with"]["file"] == (
+        "${{ matrix.image == 'research' && 'Dockerfile.research' || 'Dockerfile' }}"
+    )
+    smokes = {str(s["run"]).split()[0]: s.get("if") for s in steps if "run" in s}  # type: ignore[union-attr]
+    assert smokes == {
+        "scripts/docker_smoke.sh": "matrix.image == 'trading'",
+        "scripts/docker_smoke_research.sh": "matrix.image == 'research'",
+    }
+
+
+@pytest.mark.parametrize("name", ["test", "contract", "postgres"])
+def test_ci_installs_research_extra(name: str) -> None:
+    runs = [str(s.get("run", "")) for s in _ci()["jobs"][name]["steps"]]  # type: ignore[union-attr]
+    syncs = [r for r in runs if r.startswith("uv sync")]
+    assert syncs and all("--locked" in r and "--extra research" in r for r in syncs)
 
 
 def test_smoke_script_checks_runtime_python() -> None:
@@ -106,10 +123,35 @@ def test_research_modules_need_95_percent_branch_coverage() -> None:
     assert "--cov-branch" in runs[0]
 
 
-def test_smoke_script_imports_research_deps() -> None:
-    text = (ROOT / "scripts" / "docker_smoke.sh").read_text()
+def _script(name: str) -> str:
+    path = ROOT / "scripts" / name
+    assert path.stat().st_mode & 0o111, f"{name} is not executable"
+    return path.read_text()
+
+
+def test_trading_smoke_proves_no_research_code() -> None:
+    text = _script("docker_smoke.sh")
+    assert "check_trading_image.py" in text
+    assert "import duckdb" not in text
+    assert "trading_system.research" not in text
+    assert "research data report" not in text
+    imports = next(line for line in text.splitlines() if "import psycopg" in line)
+    assert "websockets" in imports  # the capture sidecar runs from the trading image
+
+
+def test_research_smoke_checks_runtime_and_deps() -> None:
+    text = _script("docker_smoke_research.sh")
+    assert f'"Python {RUNTIME_PYTHON}."*' in text
+    assert "freqtrade 2026.11" in text
+    assert "pip check" in text
     imports = next(line for line in text.splitlines() if "import duckdb" in line)
     for module in ("duckdb", "websockets", "trading_system.research"):
         assert module in imports, module
     assert "duckdb.__version__" in imports and "websockets.__version__" in imports
+    assert "git --version" in text
     assert "research data report --interval 1h --root /tmp/md --out /tmp/r" in text
+    assert "research screen bench --help" in text
+    # no LLM SDK: the trading image check's own list and function, fed in on stdin
+    llm = next(line for line in text.splitlines() if "_llm_problems()" in line)
+    assert "sys.exit(1 if p" in llm
+    assert '< "$(dirname "$0")/check_trading_image.py"' in text

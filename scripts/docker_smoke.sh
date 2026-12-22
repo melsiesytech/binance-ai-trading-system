@@ -12,10 +12,10 @@ echo "== python";       PY="$(run 'python --version')"; echo "$PY"
 [[ "$PY" == "Python 3.14."* ]] || { echo "FAIL: expected Python 3.14.x" >&2; exit 1; }
 echo "== freqtrade";    run 'freqtrade --version' | grep -q "freqtrade 2026.11"
 echo "== pip check";    run 'pip check'
-echo "== imports";      run 'python -c "import psycopg, structlog, trading_system; print(trading_system.__version__)"'
-echo "== research deps"; run 'python -c "import duckdb, websockets, trading_system.research; print(\"duckdb\", duckdb.__version__, \"websockets\", websockets.__version__)"'
-echo "== research data report on an empty store (expect exit 0)"
-run 'cd /tmp && python -m trading_system research data report --interval 1h --root /tmp/md --out /tmp/r && test -f /tmp/r/data-report-1h.json'
+echo "== imports";      run 'python -c "import psycopg, structlog, websockets, trading_system; print(trading_system.__version__, websockets.__version__)"'
+echo "== no research or LLM code"
+docker run --rm -i ${PLATFORM:+--platform "$PLATFORM"} --entrypoint python "$IMAGE" - \
+  < "$(dirname "$0")/check_trading_image.py"
 echo "== health on migrated sqlite (expect healthy, exit 0)"
 run 'cd /tmp && python -c "from trading_system.persistence.db import run_migrations as r; r(\"sqlite:////tmp/t.db\")" && DATABASE_URL=sqlite:////tmp/t.db python -m trading_system health'
 echo "== unsafe flag (expect refusal, exit 1)"

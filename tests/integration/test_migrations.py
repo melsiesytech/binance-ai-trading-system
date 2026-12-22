@@ -1,10 +1,12 @@
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import Engine, inspect, text
+from sqlalchemy.exc import DBAPIError
 
 from trading_system.persistence.db import downgrade_base, make_engine, run_migrations
 
@@ -85,3 +87,78 @@ def test_cli_bad_url_reports_unhealthy(url: str) -> None:
     assert "Traceback" not in r.stderr
     assert '"healthy": false' in r.stdout
     assert "pw9z" not in r.stdout + r.stderr
+
+
+def _parity_row(engine: Engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO parity_checks (id, recorded_at, spec_hash, strategy_key, version, "
+                "data_from, data_to, passed, metrics, report_path, report_sha256) VALUES "
+                "(:id, :at, :h, 'trend-pullback', '1.0.0', :at, :at, 1, '{}', 'r.json', :h)"
+            ),
+            {"id": uuid.uuid4().hex, "at": "2026-01-01 00:00:00.000000", "h": "a" * 64},
+        )
+
+
+def test_parity_checks_table_is_append_only(tmp_path: Path) -> None:
+    url = _url(tmp_path)
+    run_migrations(url)
+    engine = make_engine(url)
+    try:
+        assert "parity_checks" in inspect(engine).get_table_names()
+        indexes = {i["name"] for i in inspect(engine).get_indexes("parity_checks")}
+        assert "ix_parity_checks_spec_hash" in indexes
+        _parity_row(engine)
+        for stmt in ("UPDATE parity_checks SET passed = 0", "DELETE FROM parity_checks"):
+            with pytest.raises(DBAPIError, match="append-only"), engine.begin() as conn:
+                conn.execute(text(stmt))
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM parity_checks")).scalar() == 1
+    finally:
+        engine.dispose()
+    downgrade_base(url)
+    assert "parity_checks" not in _tables(url)
+    run_migrations(url)  # up again after down
+    assert "parity_checks" in _tables(url)
+
+
+def _hypothesis_row(engine: Engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                'INSERT INTO hypotheses (id, recorded_at, "commit", path, status, reasons, '
+                "sources) VALUES (:id, :at, :c, 'hypotheses/x', 'accepted', '[]', '[]')"
+            ),
+            {"id": uuid.uuid4().hex, "at": "2026-01-01 00:00:00.000000", "c": "c" * 40},
+        )
+
+
+def test_hypotheses_table_is_append_only(tmp_path: Path) -> None:
+    url = _url(tmp_path)
+    run_migrations(url)
+    engine = make_engine(url)
+    try:
+        assert "hypotheses" in inspect(engine).get_table_names()
+        indexes = {i["name"] for i in inspect(engine).get_indexes("hypotheses")}
+        assert {"ix_hypotheses_commit", "ix_hypotheses_spec_hash"} <= indexes
+        _hypothesis_row(engine)
+        for stmt in ("UPDATE hypotheses SET status = 'rejected'", "DELETE FROM hypotheses"):
+            with pytest.raises(DBAPIError, match="append-only"), engine.begin() as conn:
+                conn.execute(text(stmt))
+        with pytest.raises(DBAPIError), engine.begin() as conn:  # the status check constraint
+            conn.execute(
+                text(
+                    'INSERT INTO hypotheses (id, recorded_at, "commit", path, status, reasons, '
+                    "sources) VALUES (:id, :at, 'c', 'p', 'maybe', '[]', '[]')"
+                ),
+                {"id": uuid.uuid4().hex, "at": "2026-01-01 00:00:00.000000"},
+            )
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM hypotheses")).scalar() == 1
+    finally:
+        engine.dispose()
+    downgrade_base(url)
+    assert "hypotheses" not in _tables(url)
+    run_migrations(url)
+    assert "hypotheses" in _tables(url)

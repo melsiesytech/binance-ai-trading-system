@@ -52,7 +52,9 @@ def _day(at: datetime) -> datetime:
     return datetime(at.year, at.month, at.day, tzinfo=UTC)
 
 
-def _recorded_anchor(ledger: Ledger) -> datetime | None:
+def recorded_anchor(ledger: Ledger) -> datetime | None:
+    """The recorded holdout anchor, or None when none is recorded yet. Only reads: unlike
+    ``anchor_end`` it never records one."""
     events = ledger.recorded_since(SystemEvent, _EPOCH, kind=ANCHOR_KIND)
     if not events:
         return None
@@ -73,7 +75,7 @@ def _record_anchor(ledger: Ledger, anchor: datetime, at: datetime) -> None:
 
 def anchor_end(ledger: Ledger, now: datetime) -> datetime:
     """The fixed holdout anchor; the first call records ``now`` truncated to the UTC day."""
-    recorded = _recorded_anchor(ledger)
+    recorded = recorded_anchor(ledger)
     if recorded is not None:
         return recorded
     anchor = _day(now)
@@ -144,7 +146,7 @@ def import_holdout_log(ledger: Ledger, path: Path, span: timedelta, roll: timede
         ((datetime.fromisoformat(e["at"]).astimezone(UTC), e) for e in entries),
         key=lambda pair: pair[0],
     )
-    anchor = _recorded_anchor(ledger)
+    anchor = recorded_anchor(ledger)
     if anchor is None:
         anchor = _day(stamped[0][0])
         _record_anchor(ledger, anchor, stamped[0][0])

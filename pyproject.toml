@@ -16,8 +16,13 @@ dependencies = [
     "pandas>=3,<4",
     "pyarrow>=18",
     "scipy>=1.18.1",
-    "duckdb>=1.4,<2",
     "websockets>=13,<18",
+]
+
+[project.optional-dependencies]
+# The research image's extra (Phase 10); the trading image installs without it.
+research = [
+    "duckdb>=1.4,<2",
 ]
 
 [dependency-groups]
@@ -72,4 +77,5 @@ pythonpath = ["tests/unit"]  # shared builders: `from research.helpers import ..
 markers = [
     "contract: tests that run against the pinned Freqtrade release (need the freqtrade dependency group)",
     "postgres: ledger tests against PostgreSQL (need TEST_DATABASE_URL)",
+    "benchmark: screener throughput (scaled)",
 ]

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from trading_system.domain.enums import StrategyStatus
-from trading_system.domain.research import HoldoutAccess
+from trading_system.domain.research import HoldoutAccess, ParityCheck
 from trading_system.evidence.gate import GateConfig, load_gate
 from trading_system.evidence.inputs import perturbations
 from trading_system.evidence.trials import spec_hash
@@ -120,6 +120,7 @@ def ledger(tmp_path: Path) -> Iterator[Ledger]:
     engine = make_engine(_sqlite(tmp_path))
     led = Ledger(engine)
     grant(led, SPEC)
+    parity(led, SPEC)
     yield led
     engine.dispose()
 
@@ -133,6 +134,32 @@ def grant(ledger: Ledger, spec: str, granted: bool = True) -> None:
             window_end=HOLD_END,
             granted=granted,
             reason="granted: first access for this spec" if granted else "refused: test",
+        )
+    )
+
+
+def parity(ledger: Ledger, spec: str) -> None:
+    """A passing parity check (gate item 6) on record for ``spec``."""
+    ledger.record(
+        ParityCheck(
+            recorded_at=T0,
+            spec_hash=spec,
+            strategy_key=ITEM.definition.strategy_key,
+            version=ITEM.definition.version,
+            data_from=T0 - timedelta(days=300),
+            data_to=T0 - timedelta(days=100),
+            passed=True,
+            metrics={
+                "screener_trades": 60,
+                "freqtrade_trades": 60,
+                "matched": 60,
+                "match_share": 1.0,
+                "expectancy_screener_r": 0.2,
+                "expectancy_freqtrade_r": 0.2,
+                "expectancy_diff_r": 0.0,
+            },
+            report_path="/nowhere/parity.json",
+            report_sha256="e" * 64,
         )
     )
 
@@ -208,6 +235,7 @@ def test_no_granted_holdout_access_refuses(tmp_path: Path) -> None:
         bare = Ledger(engine)
         grant(bare, SPEC, granted=False)
         grant(bare, "a" * 64)
+        parity(bare, SPEC)
         reasons = refusals(report(), bare)
     finally:
         engine.dispose()

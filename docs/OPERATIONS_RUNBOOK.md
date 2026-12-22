@@ -1,6 +1,6 @@
 # Operations Runbook — paper trading on your own computer (Windows)
 
-**Scope:** Phases 2 to 8. Freqtrade runs in **dry-run (paper) mode only**, through `ConductorStrategy`, which opens a paper trade only for a strategy you have promoted and only after the risk engine approves it; until then it makes zero trades. No exchange keys are used or needed. Commands are for **PowerShell**, run from the project folder.
+**Scope:** Phases 2 to 10. Freqtrade runs in **dry-run (paper) mode only**, through `ConductorStrategy`, which opens a paper trade only for a strategy you have promoted and only after the risk engine approves it; until then it makes zero trades. No exchange keys are used or needed. Commands are for **PowerShell**, run from the project folder.
 
 If a step does not show the "Success looks like" result, stop and send the output back in the project thread.
 
@@ -176,7 +176,7 @@ These run inside the `ops` container, which reads the configuration built into t
 5. **Copy the signature to the host and rebuild.** Put `approved_sha256: <the printed value>` into `config\intelligence\gate.yaml` on the host (keep the `calibration_sha256` line), then `docker compose build` and `docker compose up -d`. Editing any value in `gate.yaml` afterwards, however small, voids both the calibration and the signature (the two hash lines are not part of what is hashed).
 6. **Holdout look, then promotion** (below): `validate --holdout` (§3 command with `--holdout` added; one look per spec), then `strategy promote`.
 
-`evidence trials` prints the selecting trials in the registry as JSON; `--family NAME` narrows it:
+`evidence trials` prints the selecting trials in the registry as JSON; `--family NAME` (a family or a strategy key) narrows it:
 ```powershell
 docker compose exec ops python -m trading_system evidence trials
 ```
@@ -315,9 +315,9 @@ docker compose exec research python -m trading_system research universe backfill
 ```powershell
 docker compose exec research python -m trading_system research universe select
 ```
-**Success looks like:** one JSON line and exit 0: `{"week": "<Monday>", "live": true, "selected": <number of pairs>, "sha256": "<64 hex>", "published": true, "report": ["reports/universe/<week>.md", "reports/universe/<week>.json"], "archive_stragglers": []}`. The two report files are `reports\universe\<week>.md` and `.json` on this PC: they list the pairs, the pairs in and out against last week, why each dropped pair failed and how many pairs failed each rule. `universe\current.json` in the market-data volume is published (capture picks it up). If the week is already stored it prints `{"week": ..., "sha256": ..., "status": "already selected"}` and exits 0 (a no-op; it only re-publishes `current.json` if that is stale). If Sunday's archive file is not ingested yet (or has no candle) for every candidate pair (pairs with candles in the last 7 days), it prints `{"error": "archive not ready: <n> of <m> candidate pairs lack the complete 1h day <Sunday>; run research data sync and retry", "missing": [...], "published": false}`, exits 1 and publishes nothing; wait for the service's next archive pass (or step 1), then run it again. More than 24 hours into the week, 95% of the candidates is enough: the missing ones are listed in `archive_stragglers` and in the report's notes. `busy` means the service is working on the store: wait and retry. `--as-of` (a past week) must be a Monday 00:00 UTC, e.g. `--as-of 2024-01-08T00:00:00+00:00`; anything else is refused before anything runs. It never publishes an empty universe.
+**Success looks like:** one JSON line and exit 0: `{"week": "<Monday>", "live": true, "selected": <number of pairs>, "sha256": "<64 hex>", "published": true, "report": ["reports/universe/<week>.md", "reports/universe/<week>.json"], "archive_stragglers": []}`. The two report files are `reports\universe\<week>.md` and `.json` on this PC: they list the pairs, the pairs in and out against last week, why each dropped pair failed and how many pairs failed each rule. `universe\current.json` in the market-data volume is published (capture picks it up). If the week is already stored it prints `{"week": ..., "sha256": ..., "status": "already selected"}` and exits 0 (a no-op; it only re-publishes `current.json` if that is stale). If Sunday's archive file is not ingested yet (or has no candle) for every candidate pair (pairs with candles in the last 7 days), it prints `{"error": "archive not ready: <n> of <m> candidate pairs have no ingested archive file for <Sunday>; run research data sync and retry", "missing": [...], "published": false}`, exits 1 and publishes nothing; wait for the service's next archive pass (or step 1), then run it again. More than 24 hours into the week, 95% of the candidates is enough: the missing ones are listed in `archive_stragglers` and in the report's notes. `busy` means the service is working on the store: wait and retry. `--as-of` (a past week) must be a Monday 00:00 UTC, e.g. `--as-of 2024-01-08T00:00:00+00:00`; anything else is refused before anything runs. It never publishes an empty universe.
 
-**Fewer than 30 pairs is possible and is not an error (open question D-54).** With the spec's cost rule (round trip at most 10% of the median stop distance) many pairs may fail, so the universe is smaller; it is never padded. Read the per-rule counts in the weekly report and decide D-54.
+**Fewer than 30 pairs is possible and is not an error (owner decision D-54: keep the cost rule, accept fewer pairs).** With the spec's cost rule (round trip at most 10% of the median stop distance) many pairs may fail, so the universe is smaller; it is never padded. The weekly report shows the per-rule counts.
 
 **6. 1m candles for pairs ever selected** (after step 4; large, so it comes last):
 ```powershell
@@ -337,6 +337,78 @@ docker compose exec ops python -m trading_system ops capture-report --days 30
 **Success looks like:** the dates you check match. If one does not, tell Claude Code (the file is generated by `scripts/build_macro_calendar.py`; do not edit it by hand).
 
 **Limits to know.** Past universes use an estimated spread (Corwin-Schultz from daily candles), because real order-book history before capture does not exist; trading-halt and monitoring-tag history before capture is not available; capture speed at 30 pairs has not been measured on this PC (open question, check `docker stats capture` after a day).
+
+## 10. Research engine (Phase 10)
+
+Phase 10 adds the screener, a trial registry for every screened variant, the screener-vs-Freqtrade parity check (gate item 6) and a data-only hypothesis inbox. All of it is research: it places no order, uses no exchange key, and changes no risk limit, allowlist, strategy status, gate signature or `dry_run`. Screener and parity results are **not** evidence of profit. The gate is still unsigned (D-42), so nothing can be promoted.
+
+`research` commands run only in the `research` container (its own image). These are the owner's acceptance steps; run them in order.
+
+**Before you start** (all from earlier sections): the 1h archive is downloaded and the universe backfilled (§9 steps 1 and 4), the strategies' data is downloaded (§2), and `validate` has run at least once since Phase 8 (§3; it records the holdout anchor, without which the screener and parity refuse).
+
+**1. Build both images and check the split.**
+```powershell
+docker compose build
+docker compose up -d db migrate ops
+docker compose run --rm --no-deps app research data report --interval 1h
+```
+**Success looks like:** the build ends without `ERROR`; the last command prints `{"error": "research commands run in the research image: ..."}` and exits with code 2 (`echo $LASTEXITCODE` shows `2`): the trading image holds no research code. CI's docker job should also be green for both images on amd64 and arm64 (not yet: GitHub Actions is blocked by billing as of 2026-12-21).
+
+**2. Check the strategy statuses before the first start (D-59).**
+```powershell
+docker compose exec ops python -m trading_system strategy status
+```
+**Success looks like:** no strategy is `VALIDATED`. If any status is not `DRAFT`, stop and report it. Then start everything:
+```powershell
+docker compose up -d
+docker compose ps
+```
+**Success looks like:** `research` shows `running` with an image whose name ends in `research`. Phase 10 changed the strategy code identity, so each strategy gets a new `DRAFT` row when the bot starts, and earlier `validate` reports no longer match: run §3 again before relying on a report.
+
+**3. Screener speed.**
+```powershell
+docker compose exec research python -m trading_system research screen bench --variants 200 --jobs 4
+```
+**Success looks like:** one JSON line with `"variants_per_hour"` of at least 1000, `"variants": 81` (the default spec has 4 parameters, so 81 is its whole grid) and `"in_sample_end"` (note this date: it is the holdout start). Send the line back; the number goes into D-61 and `PROJECT_STATUS.md`. Below 1000: report it; the target is not changed. A benchmark records no trials.
+
+**4. Parity for each strategy.** Replace `YYYYMMDD` with the `in_sample_end` date from step 3; `20230102` is the universe `history_from`.
+```powershell
+docker compose exec research python -m trading_system research parity --strategy trend-pullback --from 20230102 --to YYYYMMDD
+docker compose exec research python -m trading_system research parity --strategy range-reversion --from 20230102 --to YYYYMMDD
+docker compose exec research python -m trading_system research parity --strategy vol-breakout --from 20230102 --to YYYYMMDD
+```
+**Success looks like:** each prints one JSON line with `"passed": true` (at least 95% of trades match, expectancy difference below 0.05 R, at least 30 Freqtrade trades) and exits 0; the report is in `reports\parity\`. A failure (`"passed": false`, exit 1) is a result, not a fault to fix yourself: send the report file back. Refused entries of the risk engine count as mismatches (open question D-68). Duration and memory on real data have not been measured.
+
+**5. Screen one library spec.**
+```powershell
+docker compose exec research python -m trading_system research screen run --spec /freqtrade/config/strategies/grammar/trend-pullback.json
+```
+**Success looks like:** one JSON line with `"family": "trigger=rsi_cross_up|filters=h4_uptrend"`, `"variants": 81`, `"reused": 0` and 81 `trial_ids`. Run it again: `"reused": 81` (no new trials). These trials count in the family's multiple-testing correction, which makes the gate stricter.
+
+**6. The parity row in a validation report.** Run `validate` for one strategy as in §3 (without `--holdout`):
+```powershell
+docker compose run --rm -v "${PWD}\reports:/freqtrade/reports" --entrypoint python freqtrade -m trading_system validate --strategy trend-pullback --datadir /freqtrade/user_data/data/binance --end 20261211 --user-data-dir /freqtrade/user_data --config /freqtrade/config/freqtrade/config.json --out /freqtrade/reports/validation --jobs 4
+```
+(Use your own `--end`.) **Success looks like:** the report's gate table has a `parity` row with measured values from step 4 (not "not run"). Then try promotion:
+```powershell
+docker compose exec ops python -m trading_system strategy promote trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDDTHHMMSS.json --reason "phase 10 acceptance: expect refusal"
+```
+**Success looks like:** `"refused": [...]` including `gate not signed or not calibrated for the current risk settings` (D-42), with other reasons such as the `DRAFT` status and no holdout run. Nothing is promoted.
+
+**7. The hypothesis inbox (owner steps).**
+1. Create a new, separate repository for hypotheses that holds data only. Copy the content of `docs\research\inbox-template` into it. Only `.md` and `.json` files are allowed: no `.gitignore`, no licence file, no code. The template's example folder is screened like a real hypothesis and counted as trials; delete it if you do not want that.
+2. Set `url` in `config\research\inbox.yaml` to the repository's `https://` address (without credentials), then rebuild, because `config\` is built into the image: `docker compose build` and `docker compose up -d`. Use only an `https://` address until D-66 is decided: the `research` service mounts no folder of your computer, so a local path would not exist inside the container. **Open question D-66:** a private repository cannot be pulled yet. Making it public, or how to give access, is your decision.
+3. Create the weekly scheduled Claude Code session with the text of `docs\research\WEEKLY_RESEARCH_SESSION.md`. Results are not yet returned to it automatically (D-66).
+4. Approve the inbox once, when you create it: the design (`docs\superpowers\specs\2026-12-12-autonomous-research-design.md`, section 7) exempts the inbox repository, and only it, from your per-commit approval because it can hold only `.md` and `.json` files. Tell Claude Code so it is recorded as your decision.
+
+Then pull now (otherwise the service does it daily at 06:00 UTC) and check the checkout:
+```powershell
+docker compose exec research python -m trading_system research inbox pull
+docker compose exec research python -m trading_system research inbox check /freqtrade/user_data/marketdata/inbox
+```
+**Success looks like:** `pull` prints JSON with `commit`, `accepted`, `rejected`, `duplicates`, the trial ids under `screened`, `"problems": []`, `"refused": null` and the result files, `reports\research\inbox-<date>.md` and `.json`; every accepted hypothesis there shows its sources and evidence label. `check` prints `"problems": []` and `"rejected": []`. With `url` still `null`, `pull` prints `{"status": "inbox not configured"}`. An `error` or a `refused` value names what is missing; nothing is screened, and the next pull retries.
+
+**Test the rejection once:** commit a file ending in `.py` to the inbox repository and pull again. **Success looks like:** `pull` lists it under `problems`, exits 1, and nothing in that commit is screened. Then delete the file, commit, and pull once more.
 
 ## Safety notes
 

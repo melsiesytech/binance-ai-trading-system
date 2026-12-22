@@ -111,6 +111,15 @@ def test_cs_known_value() -> None:
     assert s.iloc[0] == pytest.approx(0.0100, abs=1e-9)
 
 
+def test_corwin_schultz_moved_unchanged() -> None:
+    from trading_system.features.state import liquidity
+    from trading_system.research.universe import metrics
+
+    assert metrics.corwin_schultz is liquidity.corwin_schultz
+    s = liquidity.corwin_schultz(_daily([(100.5, 99.5), (100.5, 99.5)]))
+    assert s.iloc[0] == pytest.approx(0.0100, abs=1e-9)
+
+
 def test_cs_negative_clipped_to_zero() -> None:
     s = corwin_schultz(_daily([(101.0, 99.0), (102.0, 100.0)]))
     assert s.tolist() == [0.0]
@@ -251,6 +260,23 @@ def test_gap_before_quality_window_ignored() -> None:
     k = _year(set(range(0, 24 * 10)))  # 10-day outage ~490 days ago
     m = pair_metrics("ABCUSDT", k, AS_OF, cfg, _constant_stops(0.05))
     assert (m.missing_share, m.max_gap_hours) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("as_of", "expected"), [(AS_OF, 0.01), (AS_OF + timedelta(minutes=30), 0.02)]
+)
+def test_stop_window_ends_at_as_of_known_at(as_of: datetime, expected: float) -> None:
+    """The stop window is cut by known_at <= as_of: the 00:30 entries count at 00:30 and not
+    at 00:00; entries known after as_of never count."""
+    k = _k1h(AS_OF - timedelta(days=5), 24 * 5 + 2, seed=1)
+    index = [AS_OF - timedelta(hours=h) for h in range(48, -1, -1)]
+    index += [AS_OF + timedelta(minutes=30)] * 60 + [AS_OF + H] * 200
+    values = [0.01] * 49 + [0.02] * 60 + [0.04] * 200
+
+    def stops(_k: pd.DataFrame) -> pd.Series:
+        return pd.Series(values, index=pd.DatetimeIndex(index, tz=UTC))
+
+    assert PairHistory("ABCUSDT", k).stop_distance(as_of, _cfg(), stops) == expected
 
 
 # --- library stops ----------------------------------------------------------------------

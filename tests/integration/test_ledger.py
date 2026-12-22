@@ -42,7 +42,12 @@ from trading_system.domain.intelligence import (
 )
 from trading_system.domain.market import MarketObservation
 from trading_system.domain.portfolio import PerformanceRecord, PortfolioSnapshot
-from trading_system.domain.research import HoldoutAccess, ResearchTrial
+from trading_system.domain.research import (
+    HoldoutAccess,
+    HypothesisRecord,
+    ParityCheck,
+    ResearchTrial,
+)
 from trading_system.domain.types import Record
 from trading_system.domain.versions import ConfigVersion, ModelVersion
 from trading_system.persistence.db import make_engine, run_migrations
@@ -75,6 +80,8 @@ class Chain:
     fundamentals: FundamentalAssessment
     trial: ResearchTrial
     holdout: HoldoutAccess
+    parity: ParityCheck
+    hypothesis: HypothesisRecord
 
     def records(self) -> list[Record]:
         return list(vars(self).values())
@@ -268,6 +275,32 @@ def build_chain() -> Chain:
             window_end=T0,
             granted=True,
             reason="first access",
+        ),
+        ParityCheck(
+            recorded_at=T0,
+            spec_hash="a" * 64,
+            strategy_key="s1",
+            version="1.0.0",
+            data_from=T0,
+            data_to=T0,
+            passed=False,
+            metrics={"match_share": 0.5, "thresholds": {"min_trades": 30}},
+            report_path="reports/parity/s1-1.0.0-20260101T120000Z.json",
+            report_sha256="f" * 64,
+        ),
+        HypothesisRecord(
+            recorded_at=T0,
+            commit="c" * 40,
+            path="hypotheses/2026-12-14-example",
+            status="accepted",
+            reasons=[],
+            spec_hash="a" * 64,
+            key="example",
+            family="trigger=rsi_cross_up|filters=h4_uptrend",
+            evidence_label="assumption",
+            mechanism="why it works",
+            market_state={"regimes": ["TREND_UP"], "conditions": []},
+            sources=[{"title": "t", "citation": "c", "accessed": "2026-12-14"}],
         ),
     )
 

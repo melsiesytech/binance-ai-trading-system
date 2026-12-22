@@ -16,7 +16,7 @@ import pytest
 from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.intelligence import StrategyDefinition, revise
-from trading_system.domain.research import HoldoutAccess
+from trading_system.domain.research import HoldoutAccess, ParityCheck
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import load_gate
 from trading_system.evidence.inputs import perturbations
@@ -60,7 +60,34 @@ def ledger(ledger_url: str) -> Iterator[Ledger]:
     engine.dispose()
 
 
-def seed(ledger: Ledger) -> StrategyDefinition:
+def record_parity(ledger: Ledger, *, spec: str = SPEC, share: float = 1.0) -> ParityCheck:
+    return ledger.record(
+        ParityCheck(
+            recorded_at=T0,
+            spec_hash=spec,
+            strategy_key="trend-pullback",
+            version=ITEM.definition.version,
+            data_from=T0 - timedelta(days=300),
+            data_to=T0 - timedelta(days=100),
+            passed=True,
+            metrics={
+                "screener_trades": 60,
+                "freqtrade_trades": 60,
+                "matched": round(60 * share),
+                "match_share": share,
+                "expectancy_screener_r": 0.2,
+                "expectancy_freqtrade_r": 0.2,
+                "expectancy_diff_r": 0.0,
+            },
+            report_path="/nowhere/parity.json",
+            report_sha256="e" * 64,
+        )
+    )
+
+
+def seed(ledger: Ledger, *, parity: bool = True) -> StrategyDefinition:
+    if parity:
+        record_parity(ledger)
     ledger.record(
         HoldoutAccess(
             recorded_at=T0,
@@ -173,6 +200,33 @@ def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
         "strategy.promoted",
         "strategy.backtested",
     ]
+
+
+def test_promotion_refused_without_parity(ledger: Ledger, tmp_path: Path) -> None:
+    seed(ledger, parity=False)
+    report = write_report(tmp_path)
+    pr.mark_backtested(ledger, "trend-pullback", report, "first report", T0 + S)
+    with pytest.raises(pr.PromotionRefused, match=r"failing checks: parity"):
+        promote(ledger, report, "holdout passed", APPROVED, T0 + 2 * S)
+    # a check for another spec hash does not count
+    record_parity(ledger, spec="a" * 64)
+    with pytest.raises(pr.PromotionRefused, match=r"failing checks: parity"):
+        promote(ledger, report, "holdout passed", APPROVED, T0 + 2 * S)
+    # a weak match fails the item too
+    record_parity(ledger, share=0.9)
+    with pytest.raises(pr.PromotionRefused, match=r"failing checks: parity"):
+        promote(ledger, report, "holdout passed", APPROVED, T0 + 2 * S)
+
+
+def test_promotion_still_refused_when_unsigned_with_parity(ledger: Ledger, tmp_path: Path) -> None:
+    seed(ledger)  # a passing parity check is on record
+    report = write_report(tmp_path)
+    pr.mark_backtested(ledger, "trend-pullback", report, "first report", T0 + S)
+    with pytest.raises(pr.PromotionRefused) as info:
+        promote(ledger, report, "holdout passed", CFG, T0 + 2 * S)
+    # the gate itself passes (no failing check); only the signature is missing
+    assert info.value.reasons == [pr.UNSIGNED]
+    assert CFG.approved_sha256 is None and CFG.calibration_sha256 is None
 
 
 def test_report_for_another_config_cannot_mark_or_promote(ledger: Ledger, tmp_path: Path) -> None:

@@ -28,9 +28,11 @@ import pandas as pd
 
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.research import ParityCheck
 from trading_system.evidence.gate import GateConfig, GateInputs, OneSlotResult
+from trading_system.evidence.parity import ParityResult
 from trading_system.evidence.stats import TradeR, daily_r
-from trading_system.evidence.trials import selecting_trials, spec_hash
+from trading_system.evidence.trials import family_of, selecting_trials, spec_hash
 from trading_system.persistence.ledger import Ledger
 
 SCHEMA = 2
@@ -200,6 +202,48 @@ def require_no_validated(ledger: Ledger) -> None:
         raise NotImplementedError(PHASE_11)
 
 
+_PARITY_COUNTS = ("screener_trades", "freqtrade_trades", "matched")
+_PARITY_REALS = ("expectancy_screener_r", "expectancy_freqtrade_r", "expectancy_diff_r")
+
+
+def _real(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError(f"not a finite number: {value!r}")
+    return float(value)
+
+
+def latest_parity(ledger: Ledger, spec_hash: str) -> ParityResult | None:
+    """The newest ``ParityCheck`` with exactly this spec hash, rebuilt from its metrics (the
+    unmatched trade lists live in the report file, so they come back empty). Neither the
+    stored ``passed`` flag nor the stored match share is used: the share is recomputed as
+    ``matched / max(screener_trades, freqtrade_trades)`` (0 when both are 0) and the gate
+    recomputes the verdict. Counts that are not whole numbers ≥ 0, or more matches than the
+    smaller side has trades, raise ``ValueError``. None when there is no check, or the newest
+    one was refused before it measured anything (no counts in its metrics): the gate then
+    reports "not run" and fails."""
+    check = ledger.latest(ParityCheck, spec_hash=spec_hash)
+    if check is None:
+        return None
+    m = check.metrics
+    if any(name not in m for name in _PARITY_COUNTS):
+        return None
+    counts = [m[name] for name in _PARITY_COUNTS]
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in counts):
+        raise ValueError(f"parity check {check.id} has malformed counts: {counts}")
+    screener, freqtrade, matched = counts
+    if matched > min(screener, freqtrade):
+        raise ValueError(
+            f"parity check {check.id}: matched {matched} exceeds the smaller trade count "
+            f"(screener {screener}, Freqtrade {freqtrade})"
+        )
+    larger = max(screener, freqtrade)
+    share = matched / larger if larger else 0.0
+    e_s, e_f, diff = (_real(m.get(name)) for name in _PARITY_REALS)
+    return ParityResult(screener, freqtrade, matched, share, e_s, e_f, diff, [], [])
+
+
 def gate_inputs_from(
     report: Mapping[str, Any],
     ledger: Ledger,
@@ -224,6 +268,7 @@ def gate_inputs_from(
         require_no_validated(ledger)
     candidate = report_spec_hash(report)
     key = str(report["strategy"])
+    families = {key, family_of(key)}  # earlier trials are filed under the key itself
     raw = report["trades_r"]
     base = trades_r(raw["base"])
     stressed = trades_r(raw["stressed"])
@@ -245,7 +290,7 @@ def gate_inputs_from(
             extra += 1  # no verified series: counted as one independent trial
             continue
         every[str(trial.id)] = series
-        if trial.family == key:
+        if trial.family in families:
             family[str(trial.id)] = series
     drawdown = float(report["one_slot"]["max_drawdown"])
     if not (math.isfinite(drawdown) and drawdown >= 0.0):
@@ -266,4 +311,5 @@ def gate_inputs_from(
         baseline=None,
         missing_r_share=float(report["missing_r_share"]),
         extra_independent_trials=extra,
+        parity=latest_parity(ledger, candidate),
     )

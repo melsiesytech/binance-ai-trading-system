@@ -77,3 +77,10 @@ Every model/ruleset has a `ModelVersion` (code hash, training window, features, 
 - **Recommendation (Claude Code calls):** thresholds D-33; announcements source D-34 (assumption); macro calendar coverage D-37.
 - **Verified fact:** `intelligence.evaluation` reports label stability (flip rate), forward return and volatility per label, a rank-based separation score, strategy expectancy by regime and ranking calibration (Spearman, quintiles). The walk-forward harness refits a model per fold on earlier data only; the rule baseline is the only model. Reports change nothing.
 - **Not done (by design):** no ML model, no `context_score`, no LLM news flags. They need point-in-time history and must beat the rules walk-forward first.
+
+## Market-state model (Phase 10)
+
+- **Verified fact:** the market state is described by the rule-based regime (above) and the state feature library, `trading_system.features.state` (set 1.0.0): structure, trend, momentum, volume, volatility, liquidity and context features on 1h, 4h and 1d, each listed with its definition, scope and warm-up in [Market-state features](MARKET_STATE_FEATURES.md) (generated from the code). Higher timeframes use complete buckets only and become visible after they close.
+- **Verified fact:** the features are inputs to grammar conditions in the screener and, in research backtests only, in `ConductorStrategy`. Phase 10 adds no model, no score and no change to how dry-run decides.
+- **Recommendation (D-56):** all feature parameters are provisional. **Open question (D-57):** research-only features cannot be confirmed in Freqtrade.
+- **Owner decision:** an LLM writes no executable code in the trading process. The weekly research session proposes hypotheses as data (`research/WEEKLY_RESEARCH_SESSION.md`); a screened result is a trial, not evidence of profit.

@@ -24,3 +24,4 @@ universe:                       # spec 6.1 values; provisional
 schedules:                      # the research service's jobs (Task 8)
   archive_update: {every_minutes: 360}
   universe: {at: "04:00", tz: UTC}   # selection for the current week, once its data is in
+  inbox: {at: "06:00", tz: UTC}      # hypothesis inbox pull and screen (Phase 10, Task 13)

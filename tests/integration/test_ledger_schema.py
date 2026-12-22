@@ -32,7 +32,7 @@ def test_all_ledger_tables_exist(engine: Engine) -> None:
     names = set(inspect(engine).get_table_names())
     assert set(LEDGER_TABLES) <= names
     assert "system_events" in LEDGER_TABLES
-    assert len(LEDGER_TABLES) == 19
+    assert len(LEDGER_TABLES) == 21
 
 
 def test_orm_matches_migrated_schema(engine: Engine) -> None:

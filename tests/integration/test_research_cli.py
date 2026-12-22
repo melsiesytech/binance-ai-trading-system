@@ -131,3 +131,94 @@ def test_sync_refuses_while_the_store_is_locked(
     assert code == 1 and "busy" in out["error"]
     assert world.downloads() == [] and not list(root.rglob("*.parquet"))
     assert _run(capsys, "sync", "--interval", "1h", "--root", str(root))[0] == 0
+
+
+# --- research screen bench -------------------------------------------------------------
+
+
+def test_screen_bench_prints_rate(
+    tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from research.helpers import put_hourly
+    from research.screenkit import save_week
+
+    from trading_system.evidence.holdout import anchor_end
+    from trading_system.persistence.db import make_engine, run_migrations
+    from trading_system.persistence.ledger import Ledger
+    from trading_system.research.data.store import ResearchStore
+    from trading_system.research.screener import run as run_module
+
+    root = tmp_path / "md"
+    store = ResearchStore(root)
+    start = datetime(2025, 1, 6, tzinfo=UTC)
+    for symbol in ("BTCUSDT", "ETHUSDT"):
+        put_hourly(store, symbol, start, start + timedelta(days=21), quote_volume=1e7)
+    for week in range(3):
+        save_week(store, (start + timedelta(days=7 * week)).date(), ["ETHUSDT"])
+    url = f"sqlite:///{tmp_path / 'ledger.db'}"
+    run_migrations(url)
+    engine = make_engine(url)
+    now = datetime(2025, 9, 1, 12, tzinfo=UTC)  # holdout window starts 2025-03-03
+    anchor_end(Ledger(engine), now)
+    engine.dispose()
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.chdir(tmp_path)
+    # save_week stores selections without metric rows; the member listing is tested elsewhere
+    monkeypatch.setattr(run_module, "universe_members", lambda _store: ["ETHUSDT"])
+    code = cli.main(
+        ["research", "screen", "bench", "--variants", "4", "--root", str(root),
+         "--now", now.isoformat()]
+    )  # fmt: skip
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert code == 0, out
+    assert out["variants_per_hour"] > 0 and out["pairs"] == 1 and out["variants"] == 4
+    assert out["in_sample_end"].startswith("2025-03-03")
+
+
+def test_screen_bench_refuses_without_anchor(
+    tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.persistence.db import run_migrations
+
+    url = f"sqlite:///{tmp_path / 'ledger.db'}"
+    run_migrations(url)
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.chdir(tmp_path)
+    code = cli.main(["research", "screen", "bench", "--root", str(tmp_path / "md")])
+    assert code == 1
+    assert "no holdout anchor recorded yet" in json.loads(capsys.readouterr().out)["error"]
+
+
+# --- the trading image: no research package ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["run"],
+        ["data", "report", "--interval", "1h"],
+        ["data", "sync", "--interval", "1h", "--from", "2024-01"],  # argparse type callback
+        ["screen", "bench"],
+    ],
+)
+def test_research_cli_without_package_exits_2(
+    argv: list[str], capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import sys
+
+    real = importlib.util.find_spec
+
+    def missing(name: str, package: str | None = None) -> Any:
+        return None if name == "trading_system.research" else real(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", missing)
+    for name in [m for m in sys.modules if m.startswith("trading_system.research")]:
+        monkeypatch.setitem(sys.modules, name, None)  # importing it now raises
+    assert cli.main(["research", *argv]) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "research commands run in the research image: "
+        "docker compose exec research python -m trading_system research ..."
+    }

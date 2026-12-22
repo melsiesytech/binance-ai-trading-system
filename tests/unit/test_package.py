@@ -1,10 +1,27 @@
 import ast
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import trading_system
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "trading_system"
 FORBIDDEN = {"freqtrade", "ccxt"}
+ROOT = SRC.parents[1]
+CHECK_SCRIPT = ROOT / "scripts" / "check_trading_image.py"
+LLM_SDKS = (
+    "anthropic",
+    "openai",
+    "litellm",
+    "google-generativeai",
+    "mistralai",
+    "cohere",
+    "ollama",
+)
 
 
 def test_version() -> None:
@@ -142,3 +159,107 @@ def test_research_never_imports_freqtrade() -> None:
     files = list((SRC / "research").rglob("*.py"))
     assert files
     assert [n for p in files for n in _imports(p) if n.split(".")[0] in FORBIDDEN] == []
+
+
+def _is_llm_sdk(requirement: str) -> bool:
+    name = re.split(r"[^A-Za-z0-9._-]", requirement.strip(), maxsplit=1)[0]
+    name = re.sub(r"[-_.]+", "-", name).lower()
+    return name in LLM_SDKS or name.startswith("langchain")
+
+
+def test_no_llm_sdk_dependencies() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = list(project["project"]["dependencies"])
+    for extra in project["project"]["optional-dependencies"].values():
+        declared += extra
+    for group in project["dependency-groups"].values():
+        declared += [r for r in group if isinstance(r, str)]
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    locked = [p["name"] for p in lock["package"]]
+    assert declared and locked
+    assert [n for n in [*declared, *locked] if _is_llm_sdk(n)] == []
+
+
+def test_duckdb_is_a_research_extra_only() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert not [d for d in project["dependencies"] if d.startswith("duckdb")]
+    assert project["optional-dependencies"]["research"] == ["duckdb>=1.4,<2"]
+
+
+def test_research_never_imports_freqtrade_integration() -> None:
+    offenders = []
+    for path in (SRC / "research").rglob("*.py"):
+        offenders += [
+            f"{path}:{n}"
+            for n in _absolute_imports(path.read_text(), _package_of(path))
+            if n == "trading_system.integrations.freqtrade"
+            or n.startswith("trading_system.integrations.freqtrade.")
+        ]
+    assert offenders == []
+
+
+# --- the trading image, simulated: no research package, no duckdb ------------------------
+
+
+def _run_check(src: Path) -> subprocess.CompletedProcess[str]:
+    """Run scripts/check_trading_image.py against the trading_system under ``src``, with
+    duckdb unimportable, as in the trading image."""
+    code = (
+        "import runpy, sys; sys.modules['duckdb'] = None; "
+        f"runpy.run_path({str(CHECK_SCRIPT)!r}, run_name='__main__')"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(src),
+        "TRADING_SYSTEM_CONFIG_DIR": str(ROOT / "config"),
+    }
+    return subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False
+    )
+
+
+def _problems(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """The reported problems, minus freqtrade imports where freqtrade is not installed."""
+    lines = [x for x in result.stdout.splitlines() if x.startswith("FAIL: ")]
+    return [x for x in lines if "No module named 'freqtrade" not in x]
+
+
+def _without_research(tmp_path: Path) -> Path:
+    """A copy of the package as the trading Dockerfile installs it."""
+    shutil.copytree(
+        SRC,
+        tmp_path / "trading_system",
+        ignore=shutil.ignore_patterns("research", "__pycache__"),
+    )
+    # the research config package is data under config/, not this code package
+    assert not (tmp_path / "trading_system" / "research").exists()
+    return tmp_path
+
+
+def test_every_module_imports_without_the_research_package(tmp_path: Path) -> None:
+    result = _run_check(_without_research(tmp_path))
+    assert _problems(result) == [], result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_image_check_reports_a_module_that_needs_research(tmp_path: Path) -> None:
+    src = _without_research(tmp_path)
+    (src / "trading_system" / "ops" / "leak.py").write_text("import trading_system.research\n")
+    result = _run_check(src)
+    assert result.returncode == 1
+    assert any("trading_system.ops.leak" in p for p in _problems(result))
+
+
+def test_image_check_rejects_the_research_package_and_llm_sdk(tmp_path: Path) -> None:
+    src = _without_research(tmp_path)
+    (src / "trading_system" / "research").mkdir()
+    (src / "trading_system" / "research" / "__init__.py").write_text("")
+    dist = src / "langchain_core-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: langchain-core\nVersion: 1.0\n")
+    result = _run_check(src)
+    assert result.returncode == 1
+    problems = "\n".join(_problems(result))
+    assert "trading_system.research is importable" in problems
+    assert "trading_system.research was imported" in problems
+    assert "langchain-core" in problems

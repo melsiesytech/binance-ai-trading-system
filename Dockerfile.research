@@ -1,0 +1,28 @@
+# Research image (Phase 10): the screener, trial runner and hypothesis inbox. Kept apart from
+# the trading image (Dockerfile), which contains none of this code. Freqtrade is the base
+# because parity and confirmation backtests run here. No API keys, no orders.
+FROM freqtradeorg/freqtrade:2026.11
+
+# git: the hypothesis inbox is a repository the runner pulls (read as data, never executed).
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Freqtrade's own dependency versions are frozen as constraints, as in the trading image.
+USER ftuser
+WORKDIR /freqtrade/trading_system_src
+COPY --chown=ftuser:ftuser pyproject.toml README.md ./
+COPY --chown=ftuser:ftuser src ./src
+RUN pip freeze --exclude-editable > /tmp/freqtrade-constraints.txt \
+    && pip install --no-cache-dir --user --constraint /tmp/freqtrade-constraints.txt ".[research]" \
+    && rm /tmp/freqtrade-constraints.txt
+
+WORKDIR /freqtrade
+COPY --chown=ftuser:ftuser user_data/strategies /freqtrade/user_data/strategies
+COPY --chown=ftuser:ftuser config /freqtrade/config
+RUN mkdir -p /freqtrade/user_data/data /freqtrade/user_data/db /freqtrade/user_data/fundamentals \
+    /freqtrade/user_data/marketdata
+ENV TRADING_SYSTEM_CONTAINER=1
+ENTRYPOINT ["python", "-m", "trading_system"]
+CMD ["research", "run"]

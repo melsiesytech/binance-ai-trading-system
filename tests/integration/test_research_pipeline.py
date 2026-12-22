@@ -606,7 +606,7 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
 
     from trading_system.domain.enums import RegimeLabel, StrategyStatus
     from trading_system.domain.intelligence import StrategyDefinition, transition
-    from trading_system.domain.research import HoldoutAccess
+    from trading_system.domain.research import HoldoutAccess, ParityCheck
     from trading_system.domain.versions import ConfigVersion
     from trading_system.evidence.gate import load_gate
     from trading_system.evidence.inputs import perturbations
@@ -645,6 +645,28 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
             window_end=datetime(2026, 4, 1, tzinfo=UTC),
             granted=True,
             reason="granted: first access for this spec",
+        )
+    )
+    ledger.record(
+        ParityCheck(
+            recorded_at=t,
+            spec_hash=spec,
+            strategy_key="trend-pullback",
+            version=row.version,
+            data_from=datetime(2025, 1, 1, tzinfo=UTC),
+            data_to=datetime(2025, 9, 1, tzinfo=UTC),
+            passed=True,
+            metrics={
+                "screener_trades": 60,
+                "freqtrade_trades": 60,
+                "matched": 60,
+                "match_share": 1.0,
+                "expectancy_screener_r": 0.2,
+                "expectancy_freqtrade_r": 0.2,
+                "expectancy_diff_r": 0.0,
+            },
+            report_path="/nowhere/parity.json",
+            report_sha256="e" * 64,
         )
     )
 

@@ -118,13 +118,14 @@ def _history(store: ResearchStore, end: datetime = WEEK) -> None:
 
 def test_schedules_section_loads() -> None:
     s = _cfg().schedules
-    assert set(s) == {"archive_update", "universe"}
+    assert set(s) == {"archive_update", "universe", "inbox"}
     assert s["archive_update"] == Every(timedelta(minutes=360))
     assert isinstance(s["universe"], Daily) and s["universe"].at == "04:00"
     assert s["universe"].tz.utcoffset(NOW) == timedelta(0)
+    assert isinstance(s["inbox"], Daily) and s["inbox"].at == "06:00"
 
 
-def test_schedules_must_name_both_jobs() -> None:
+def test_schedules_must_name_every_job() -> None:
     raw = _cfg().model_dump(by_alias=True, mode="python")
     raw["schedules"] = {"universe": {"at": "04:00", "tz": "UTC"}}
     with pytest.raises(ValueError, match="schedules"):
@@ -413,6 +414,13 @@ def test_archive_update_walks_the_store_once_per_run(
     assert result.ok, result.summary
     assert env.store.months("1h", "AAAUSDT") == ["2024-01", "2024-02", "2024-03"]
     assert walks == [env.root]
+
+
+def test_waiting_text_names_missing_archive_file(env: Env) -> None:
+    _history(env.store, end=WEEK - timedelta(hours=3))
+    result = env.jobs()["universe"].run(NOW)
+    assert "no ingested archive file for 2024-01-07" in result.summary
+    assert "complete 1h day" not in result.summary
 
 
 def test_universe_job_selects_after_24h_with_stragglers_in_the_report(env: Env) -> None:

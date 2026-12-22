@@ -599,6 +599,16 @@ def test_archive_ready_after_24h_with_95_percent_lists_stragglers(tmp_path: Path
     assert below.ready is False and below.missing == ["LATE2USDT", "LATEUSDT"]
 
 
+def test_straggler_note_names_the_day(tmp_path: Path) -> None:
+    store = ResearchStore(tmp_path)
+    _eligible(store, "AAAUSDT")
+    sel = select_universe(store, AS_OF, _cfg(), _stops(), _live(["AAAUSDT"]))
+    notes = report(sel, None, stragglers=["LATEUSDT"])["notes"]
+    assert any(
+        f"no ingested archive file for {AS_OF.date() - timedelta(days=1)}" in n for n in notes
+    )
+
+
 def test_report_lists_archive_stragglers(tmp_path: Path) -> None:
     store = ResearchStore(tmp_path)
     _eligible(store, "AAAUSDT")
@@ -607,6 +617,7 @@ def test_report_lists_archive_stragglers(tmp_path: Path) -> None:
     assert r["archive_stragglers"] == ["LATEUSDT"]
     assert any("LATE/USDT" in n and "straggler" in n.lower() for n in r["notes"])
     assert "LATE/USDT" in render_markdown(r)
+    assert any("no ingested archive file for 2024-01-07" in n for n in r["notes"])
     assert report(sel, None)["archive_stragglers"] == []
 
 

@@ -38,7 +38,7 @@ A private, modular AI-assisted **Binance Spot** trading system for the owner's o
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 
 ```bash
-uv sync                      # install locked dependencies
+uv sync --extra research     # install locked dependencies (tests need the research extra)
 sh scripts/init_env.sh       # creates .env with random secrets; never commit .env
 uv run pytest                # tests
 uv run ruff check . && uv run mypy

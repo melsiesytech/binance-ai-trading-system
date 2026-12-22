@@ -8,6 +8,7 @@ and (d) Freqtrade itself still fails OPEN — the reason the adapter must fail c
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -178,3 +179,51 @@ def test_freqtrade_fail_open_is_pinned(
     re-read ADR-0001 before changing anything."""
     trades, _ = _run(offline_backtest_config, RawFailOpen, monkeypatch)
     assert trades > 0
+
+
+def _grammar_trades(config: dict[str, Any], section: dict[str, Any]) -> list[tuple[Any, ...]]:
+    cfg = copy.deepcopy(config)
+    cfg.update(
+        {
+            "strategy": "ConductorStrategy",
+            "trading_system_research": section,
+            "timerange": None,
+        }
+    )
+    bt = Backtesting(cfg)
+    bt.start()
+    trades = bt.results["strategy"]["ConductorStrategy"]["trades"]
+    return [(t["pair"], t["open_date"], t["close_date"]) for t in trades]
+
+
+def test_backtest_runs_grammar_spec(offline_backtest_config: dict[str, Any]) -> None:
+    from trading_system.strategies.grammar.model import library
+
+    from .conftest import PAIRS
+    from .test_pipeline_contract import _uptrend
+
+    cfg = copy.deepcopy(offline_backtest_config)
+    for pair in PAIRS:
+        _uptrend(pair).to_feather(Path(cfg["datadir"]) / f"{pair.replace('/', '_')}-1h.feather")
+    cfg["fee"] = 0.001
+    module = _grammar_trades(cfg, {"strategy": "trend-pullback", "params": {}})
+    grammar = library()["trend-pullback"].model_dump(mode="json")
+    spec = _grammar_trades(cfg, {"strategy": "trend-pullback", "grammar": grammar})
+    assert module, "the baseline must trade on this data"
+    assert spec == module
+
+
+def test_non_confirmable_grammar_refused_at_load(offline_backtest_config: dict[str, Any]) -> None:
+    from trading_system.strategies.grammar.model import library
+
+    grammar = library()["trend-pullback"].model_dump(mode="json")
+    grammar["market_state"]["conditions"] = [
+        {"feature": "st_macro_window", "op": "<", "value": 1.0}
+    ]
+    cfg = copy.deepcopy(offline_backtest_config)
+    cfg["trading_system_research"] = {"strategy": "trend-pullback", "grammar": grammar}
+    with pytest.raises(ValueError, match="research-only"):
+        StrategyResolver.load_strategy(cfg)
+    cfg["trading_system_research"] = {"grammar": {"grammar": "1.0"}}
+    with pytest.raises(ValueError):
+        StrategyResolver.load_strategy(cfg)

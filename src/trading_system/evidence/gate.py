@@ -26,13 +26,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scipy import stats
 
 from trading_system.evidence.overfit import deflated_sharpe_probability, effective_trials, pbo_cscv
+from trading_system.evidence.parity import ParityResult, passes
 from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
 
 # Version of the gate's code: evaluate_gate, the calibration scenarios and the clustered-null
 # constants. Bump it whenever any of them changes: it is inside the thresholds hash, so a
 # code change voids both calibration_sha256 and approved_sha256 (recalibrate, re-sign).
-GATE_CODE_VERSION = "8.0"
-PARITY_NA = "not applicable: Freqtrade-only evidence"
+GATE_CODE_VERSION = "10.0"  # 10.0: item 6 (parity) evaluated; voids anything made with 8.0
+PARITY_NOT_RUN = "not run"
 VS_CASH = "vs cash"
 _HASHES = {"approved_sha256", "calibration_sha256"}
 
@@ -110,6 +111,12 @@ class CalibrationTargets(_Strict):
     min_power_passes: int = Field(ge=0)
 
 
+class ParityGate(_Strict):
+    min_trade_match: Decimal = Field(gt=0, le=1)
+    max_expectancy_diff_r: Decimal = Field(gt=0)
+    min_trades: int = Field(ge=1)
+
+
 class GateConfig(_Strict):
     """``calibration_sha256`` is written by a passing calibration of exactly these thresholds
     and risk values (``calibration_key``); ``approved_sha256`` is the owner's signature over
@@ -127,6 +134,7 @@ class GateConfig(_Strict):
     robustness: RobustnessGate
     one_slot: OneSlotGate
     calibration: CalibrationTargets
+    parity: ParityGate
 
     def thresholds_sha256(self) -> str:
         """sha256 over every value except the two hash lines, plus ``GATE_CODE_VERSION``:
@@ -193,6 +201,7 @@ class GateInputs:
     baseline: OneSlotResult | None
     missing_r_share: float
     extra_independent_trials: int = 0
+    parity: ParityResult | None = None  # None: no parity check on record for this spec hash
 
 
 class Verdict(StrEnum):
@@ -304,6 +313,16 @@ def _is_share(value: float) -> bool:
 def _require_finite(label: str, trades: Sequence[TradeR]) -> None:
     if any(not math.isfinite(t.r) for t in trades):
         raise ValueError(f"{label} contains a non-finite R")
+
+
+def _parity_measured(r: ParityResult) -> dict[str, Any]:
+    return {
+        "screener_trades": r.screener_trades,
+        "freqtrade_trades": r.freqtrade_trades,
+        "matched": r.matched,
+        "match_share": r.match_share,
+        "expectancy_diff_r": r.expectancy_diff_r,
+    }
 
 
 def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decimal) -> GateVerdict:
@@ -458,7 +477,21 @@ def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decima
             expectancy_ok and slot.max_drawdown <= base.max_drawdown,
         )
 
-    c.add("parity", "live/backtest parity", PARITY_NA, True)
+    par = cfg.parity
+    parity = inputs.parity
+    c.add(
+        "parity",
+        f"≥ {par.min_trade_match} trade match, |Δ expectancy| < {par.max_expectancy_diff_r} R, "
+        f"≥ {par.min_trades} trades",
+        PARITY_NOT_RUN if parity is None else _parity_measured(parity),
+        parity is not None
+        and passes(
+            parity,
+            min_trade_match=par.min_trade_match,
+            max_expectancy_diff_r=par.max_expectancy_diff_r,
+            min_trades=par.min_trades,
+        ),
+    )
 
     if c.short:
         verdict = Verdict.INSUFFICIENT

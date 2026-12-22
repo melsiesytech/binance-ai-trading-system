@@ -225,3 +225,61 @@ def test_every_long_running_service_restarts() -> None:
     for name, svc in _compose()["services"].items():
         if name not in ("migrate", "app"):
             assert svc.get("restart") == "unless-stopped", name
+
+
+def test_research_service_uses_research_image() -> None:
+    assert _compose()["services"]["research"]["build"] == {
+        "context": ".",
+        "dockerfile": "Dockerfile.research",
+    }
+
+
+def test_other_services_use_trading_image() -> None:
+    services = _compose()["services"]
+    built = {name for name, svc in services.items() if "build" in svc and name != "research"}
+    assert built == {"migrate", "app", "freqtrade", "ops", "capture"}
+    for name in built:
+        assert services[name]["build"] == ".", name
+
+
+def _instructions(name: str) -> str:
+    """Dockerfile text with comments dropped and continued lines joined."""
+    lines = (ROOT / name).read_text().splitlines()
+    text = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+    return text.replace("\\\n", " ")
+
+
+def test_trading_dockerfile_removes_research_package() -> None:
+    """Multi-stage: the source stage copies ``src`` and removes the research package; the
+    final stage copies only that pruned tree, so no layer of the image holds research code."""
+    text = _instructions("Dockerfile")
+    stages = re.split(r"^FROM ", text, flags=re.M)[1:]
+    assert len(stages) == 2
+    source, final = stages
+    assert source.startswith("freqtradeorg/freqtrade:2026.11 AS source")
+    assert source.index("COPY src ./src") < source.index("RUN rm -rf src/trading_system/research")
+    assert final.startswith("freqtradeorg/freqtrade:2026.11\n")
+    copies = [line for line in final.splitlines() if line.startswith("COPY")]
+    assert not any(re.search(r"\bsrc\b", line) and "--from=source" not in line for line in copies)
+    assert "COPY --from=source --chown=ftuser:ftuser /src ./" in copies
+    assert final.index("COPY --from=source") < final.index("pip install")
+    assert "USER ftuser" in final
+    assert "[research]" not in text and "apt-get" not in text
+
+
+def test_research_dockerfile_installs_extra_and_git() -> None:
+    text = _instructions("Dockerfile.research")
+    lines = text.splitlines()
+    assert [x for x in lines if x.startswith("FROM")] == ["FROM freqtradeorg/freqtrade:2026.11"]
+    apt = next(line for line in lines if "apt-get install" in line)
+    assert "apt-get install -y --no-install-recommends git" in apt
+    assert "rm -rf /var/lib/apt/lists/*" in apt
+    assert [x for x in lines if x.startswith("USER")] == ["USER root", "USER ftuser"]
+    assert lines.index("USER root") < lines.index(apt) < lines.index("USER ftuser")
+    assert "pip freeze --exclude-editable" in text
+    assert '--constraint /tmp/freqtrade-constraints.txt ".[research]"' in text
+    assert "COPY --chown=ftuser:ftuser user_data/strategies /freqtrade/user_data/strategies" in text
+    assert "COPY --chown=ftuser:ftuser config /freqtrade/config" in text
+    assert "/freqtrade/user_data/marketdata" in text  # volume mount point owned by ftuser
+    assert 'ENTRYPOINT ["python", "-m", "trading_system"]' in lines
+    assert 'CMD ["research", "run"]' in lines

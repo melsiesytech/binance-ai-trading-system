@@ -170,3 +170,20 @@ def test_effective_trials_cut_is_a_parameter() -> None:
     daily = pd.DataFrame(np.random.default_rng(3).normal(size=(500, 6)))
     assert effective_trials(daily) > 1
     assert effective_trials(daily, cut=0.99) == 1
+
+
+def test_effective_trials_parameter_sweep_vs_distinct_ideas() -> None:
+    rng = np.random.default_rng(7)
+    days = pd.date_range("2024-01-01", periods=250, freq="D", tz="UTC")
+    base = rng.normal(0.0, 1.0, len(days))
+    # 60 variants of one idea: tiny parameter changes, near-identical daily R
+    sweep = pd.DataFrame(
+        {f"v{k}": base + rng.normal(0.0, 0.02, len(days)) for k in range(60)}, index=days
+    )
+    assert effective_trials(sweep) <= 3
+    # 10 independent ideas
+    ideas = pd.DataFrame(
+        {f"s{k}": np.random.default_rng(100 + k).normal(0.0, 1.0, len(days)) for k in range(10)},
+        index=days,
+    )
+    assert 8 <= effective_trials(ideas) <= 10

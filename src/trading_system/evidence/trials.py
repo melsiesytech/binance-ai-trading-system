@@ -12,6 +12,7 @@ from typing import Any
 
 from trading_system.domain.research import ResearchTrial
 from trading_system.persistence.ledger import Ledger
+from trading_system.strategies.grammar.model import family_key, library
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _REPORT_NAME = re.compile(r"^(?P<key>[a-z0-9][a-z0-9_-]*)-(?P<ver>\d+\.\d+\.\d+)-\d{8}\.json$")
@@ -22,6 +23,14 @@ def spec_hash(strategy_key: str, version: str, config_hash: str, code_hash: str)
     """Identity of one strategy specification: sha256 of the four values joined by newlines."""
     joined = "\n".join((strategy_key, version, config_hash, code_hash))
     return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def family_of(strategy_key: str) -> str:
+    """The family a strategy's trials are filed under: the grammar family (same entry-trigger
+    block type and filter block types) for a strategy with a library spec, else the key.
+    Trials recorded earlier keep the key as their family."""
+    doc = library().get(strategy_key)
+    return strategy_key if doc is None else family_key(doc)
 
 
 def register_trial(ledger: Ledger, trial: ResearchTrial) -> ResearchTrial:

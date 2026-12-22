@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -11,6 +13,7 @@ import pytest
 
 from trading_system.evidence import TradeR, expectancy_lower_bound
 from trading_system.evidence.gate import (
+    GATE_CODE_VERSION,
     GateConfig,
     GateInputs,
     GateVerdict,
@@ -19,6 +22,7 @@ from trading_system.evidence.gate import (
     evaluate_gate,
     load_gate,
 )
+from trading_system.evidence.parity import ParityResult
 
 ROOT = Path(__file__).resolve().parents[3]
 CFG = load_gate(ROOT / "config/intelligence/gate.yaml")
@@ -43,6 +47,16 @@ ALL_CHECKS = {
     "one_slot_vs_baseline",
     "parity",
 }
+
+
+def _parity(
+    n: int = 40,
+    share: float = 1.0,
+    diff: float | None = 0.01,
+    freqtrade: int | None = None,
+) -> ParityResult:
+    ft = n if freqtrade is None else freqtrade
+    return ParityResult(n, ft, round(n * share), share, 0.3, 0.3, diff, [], [])
 
 
 def _trades(n: int, start: datetime = START, step_hours: float = 60.0) -> list[TradeR]:
@@ -84,6 +98,7 @@ def _inputs(**changes: object) -> GateInputs:
         one_slot=OneSlotResult(trades=trades, max_drawdown=0.02),
         baseline=None,
         missing_r_share=0.0,
+        parity=_parity(),
     )
     return replace(base, **changes)  # type: ignore[arg-type]
 
@@ -106,7 +121,16 @@ def test_fixture_passes_and_lists_every_check() -> None:
     assert result.verdict is Verdict.PASS
     assert {c["check"] for c in result.checks} == ALL_CHECKS
     assert all(set(c) == {"check", "threshold", "measured", "passed"} for c in result.checks)
-    assert _check(result, "parity")["measured"] == "not applicable: Freqtrade-only evidence"
+    assert _check(result, "parity")["threshold"] == (
+        "≥ 0.95 trade match, |Δ expectancy| < 0.05 R, ≥ 30 trades"
+    )
+    assert _check(result, "parity")["measured"] == {
+        "screener_trades": 40,
+        "freqtrade_trades": 40,
+        "matched": 40,
+        "match_share": 1.0,
+        "expectancy_diff_r": 0.01,
+    }
 
 
 def test_too_few_trades_is_insufficient() -> None:
@@ -507,3 +531,69 @@ def test_variance_floor_does_not_bind_when_observed_variance_is_larger() -> None
         observed,
     )
     assert g._dsr(_inputs(all_selecting_daily=daily), 0.7) == expected
+
+
+# --- gate item 6: parity (Task 12) ------------------------------------------------------
+
+
+def test_missing_parity_fails() -> None:
+    result = _run(_inputs(parity=None))
+    assert result.verdict is Verdict.FAIL
+    assert _failed(result) == {"parity"}
+    assert _check(result, "parity")["measured"] == "not run"
+
+
+def test_parity_share_below_95pct_fails() -> None:
+    result = _run(_inputs(parity=_parity(40, share=0.9)))
+    assert result.verdict is Verdict.FAIL and _failed(result) == {"parity"}
+    assert _run(_inputs(parity=_parity(40, share=0.95))).verdict is Verdict.PASS
+
+
+def test_parity_diff_at_limit_fails() -> None:
+    assert _failed(_run(_inputs(parity=_parity(diff=0.05)))) == {"parity"}
+    assert _failed(_run(_inputs(parity=_parity(diff=None)))) == {"parity"}
+    assert _failed(_run(_inputs(parity=_parity(diff=0.0499)))) == set()
+
+
+def test_parity_too_few_trades_fails() -> None:
+    assert _failed(_run(_inputs(parity=_parity(29)))) == {"parity"}
+    assert _failed(_run(_inputs(parity=_parity(30)))) == set()
+    # the Freqtrade trade count decides, not the screener's
+    assert _failed(_run(_inputs(parity=_parity(40, freqtrade=29)))) == {"parity"}
+
+
+def test_parity_passes() -> None:
+    result = _run(_inputs(parity=_parity(35, share=1.0, diff=0.0)))
+    assert result.verdict is Verdict.PASS
+    assert _check(result, "parity")["passed"] is True
+
+
+def test_insufficient_still_wins_over_parity_fail() -> None:
+    result = _run(_inputs(missing_r_share=0.06, parity=None))
+    assert result.verdict is Verdict.INSUFFICIENT
+    assert _failed(result) == {"missing_r_share", "parity"}
+
+
+def test_gate_yaml_has_parity_and_is_unsigned() -> None:
+    assert CFG.parity.min_trade_match == Decimal("0.95")
+    assert CFG.parity.max_expectancy_diff_r == Decimal("0.05")
+    assert CFG.parity.min_trades == 30
+    assert CFG.approved_sha256 is None and CFG.calibration_sha256 is None
+    assert CFG.owner_approved is False
+
+
+def test_code_version_in_thresholds_hash() -> None:
+    assert GATE_CODE_VERSION == "10.0"
+    old = hashlib.sha256(
+        json.dumps(
+            CFG.model_dump(mode="json", exclude={"approved_sha256", "calibration_sha256"})
+            | {"gate_code_version": "8.0"},
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    assert CFG.thresholds_sha256() != old
+
+
+def test_parity_thresholds_are_hashed() -> None:
+    edited = CFG.model_copy(update={"parity": CFG.parity.model_copy(update={"min_trades": 31})})
+    assert edited.thresholds_sha256() != CFG.thresholds_sha256()

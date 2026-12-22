@@ -1,0 +1,99 @@
+{
+  "description": "Buy a close above the prior Donchian high on above-average volume; ATR trailing stop and Donchian exit.",
+  "entry": {
+    "confirmations": [
+      {
+        "args": {
+          "mult": "$vol_mult"
+        },
+        "block": "volume_above_sma"
+      }
+    ],
+    "trigger": {
+      "args": {
+        "lookback": "$donchian"
+      },
+      "block": "donchian_breakout"
+    }
+  },
+  "evidence_label": "assumption",
+  "exits": [
+    {
+      "args": {
+        "lookback": "$exit_donchian"
+      },
+      "block": "donchian_exit"
+    },
+    {
+      "args": {
+        "hours": "$max_hours"
+      },
+      "block": "time_stop"
+    },
+    {
+      "args": {
+        "mult": "$trail_mult"
+      },
+      "block": "atr_trail"
+    }
+  ],
+  "filters": [],
+  "grammar": "1.0",
+  "key": "vol-breakout",
+  "market_state": {
+    "conditions": [],
+    "description": "A breakout from compression or a continuing uptrend on the 1h and 4h charts.",
+    "regimes": [
+      "BREAKOUT",
+      "TREND_UP"
+    ]
+  },
+  "mechanism": "A close above the prior N-candle high on rising volume marks a volatility expansion that tends to continue; an ATR trail protects the gain (baseline assumption, unvalidated).",
+  "name": "Volatility breakout",
+  "params": {
+    "atr_mult": {
+      "default": 2.0,
+      "max": 3.0,
+      "min": 1.5
+    },
+    "donchian": {
+      "default": 20,
+      "max": 40,
+      "min": 15
+    },
+    "exit_donchian": {
+      "default": 10,
+      "max": 20,
+      "min": 5
+    },
+    "max_hours": {
+      "default": 96,
+      "max": 168,
+      "min": 48
+    },
+    "trail_mult": {
+      "default": 2.5,
+      "max": 3.5,
+      "min": 2.0
+    },
+    "vol_mult": {
+      "default": 1.5,
+      "max": 2.5,
+      "min": 1.2
+    }
+  },
+  "sources": [
+    {
+      "accessed": "2026-12-14",
+      "citation": "docs/STRATEGY_BASELINES.md \u00a73",
+      "title": "Strategy baselines, section 3"
+    }
+  ],
+  "stop": {
+    "args": {
+      "mult": "$atr_mult"
+    },
+    "block": "atr_stop"
+  },
+  "version": "1.0.0"
+}

@@ -45,6 +45,7 @@ from trading_system.evidence.gate import (
     evaluate_gate,
     load_gate,
 )
+from trading_system.evidence.parity import ParityResult
 from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
 
 REFERENCE_END = datetime(2026, 1, 1, tzinfo=UTC)  # in-sample ends here, holdout follows
@@ -227,6 +228,8 @@ def _inputs(
         one_slot=OneSlotResult(trades=trades, max_drawdown=_max_drawdown(draw.r, risk_fraction)),
         baseline=None,
         missing_r_share=0.0,
+        # parity is not what calibration measures: every scenario carries a passing one
+        parity=ParityResult(len(trades), len(trades), len(trades), 1.0, 0.0, 0.0, 0.0, [], []),
     )
 
 

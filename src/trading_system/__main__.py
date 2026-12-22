@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from datetime import UTC, datetime, timedelta
@@ -20,7 +21,7 @@ from trading_system.persistence.ledger import Ledger
 
 if TYPE_CHECKING:
     from trading_system.config.risk import RiskConfig
-    from trading_system.evidence.gate import GateConfig
+    from trading_system.evidence.gate import GateConfig, ParityGate
 
 
 def _health() -> int:
@@ -329,7 +330,7 @@ def _evidence(args: argparse.Namespace) -> int:
         print(json.dumps({"approved_sha256": signed}))
         return 0
     from trading_system.evidence.holdout import import_holdout_log
-    from trading_system.evidence.trials import import_legacy_reports, selecting_trials
+    from trading_system.evidence.trials import family_of, import_legacy_reports, selecting_trials
 
     opened = _ledger_from_settings()
     if opened is None:
@@ -337,7 +338,13 @@ def _evidence(args: argparse.Namespace) -> int:
     ledger, engine = opened
     try:
         if args.evidence_command == "trials":
-            rows = selecting_trials(ledger, args.family)
+            # a strategy key maps to its family, a family key maps to itself
+            try:
+                family = None if args.family is None else family_of(args.family)
+            except OSError as exc:  # no grammar library: never fall back to the bare key
+                print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+                return 1
+            rows = selecting_trials(ledger, family)
             print(json.dumps([t.model_dump(mode="json") for t in rows]))
             return 0
         try:
@@ -543,7 +550,14 @@ def _archive_fetch() -> Any:
     return http_fetch  # pragma: no cover - network
 
 
+def _research_installed() -> bool:
+    """False in the trading image, which is built without ``trading_system.research``."""
+    return importlib.util.find_spec("trading_system.research") is not None
+
+
 def _year_month(value: str) -> str:
+    if not _research_installed():
+        return value  # _research refuses the command before the value is used
     from trading_system.research.config import MONTH_PATTERN
 
     if not MONTH_PATTERN.match(value):
@@ -759,6 +773,21 @@ def _aware(value: datetime | None, name: str) -> datetime | None:
     return value
 
 
+def _past_now(value: datetime | None) -> datetime:
+    """The clock of a holdout-guarded command (``screen run``, ``screen bench``, ``parity``,
+    ``inbox pull``). The hidden ``--now`` (tests) may only move the clock back: a later value
+    would move the in-sample end into the holdout window, and a value without a timezone is
+    ambiguous. Both raise ``ValueError`` (fail closed)."""
+    real = datetime.now(UTC)
+    if value is None:
+        return real
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("--now must include a timezone, e.g. +00:00")
+    if value > real:
+        raise ValueError("--now is in the future: it would reach into the holdout window")
+    return value
+
+
 def _research_universe_select(args: argparse.Namespace, store: Any, cfg: Any) -> int:
     """``universe select`` under the store lock: exits 1 ("busy") while the research service
     or another command holds it."""
@@ -805,8 +834,8 @@ def _research_universe_select_locked(args: argparse.Namespace, store: Any, cfg: 
                     json.dumps(
                         {
                             "error": f"archive not ready: {len(status.missing)} of "
-                            f"{status.candidates} candidate pairs lack the complete 1h day "
-                            f"{status.day}; run research data sync and retry",
+                            f"{status.candidates} candidate pairs have no ingested archive file "
+                            f"for {status.day}; run research data sync and retry",
                             "missing": status.missing,
                             "published": False,
                         }
@@ -1010,6 +1039,16 @@ def _iso_date(value: str) -> Any:
 
 def _research(args: argparse.Namespace) -> int:
     """Research data platform (Phase 9): public market data only, no keys, no orders."""
+    if not _research_installed():
+        print(
+            json.dumps(
+                {
+                    "error": "research commands run in the research image: "
+                    "docker compose exec research python -m trading_system research ..."
+                }
+            )
+        )
+        return 2
     from trading_system.integrations.freqtrade.launch import _config_dir
     from trading_system.ops.config import load_ops_config
     from trading_system.research.data.store import ResearchStore
@@ -1017,11 +1056,25 @@ def _research(args: argparse.Namespace) -> int:
     config_dir = _config_dir()
     if args.research_command == "run":
         return _research_run(config_dir)
+    if args.research_command == "inbox" and args.inbox_command == "check":
+        return _research_inbox_check(args, config_dir)
+    if args.research_command in ("screen", "parity", "inbox"):  # inbox check returned above
+        try:  # before anything is read: a later --now would reach the holdout window
+            args.now = _past_now(args.now)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}))
+            return 1
     if args.root is None:  # the configured market-data root, as capture and ops health use
         args.root = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.root
     store = ResearchStore(args.root)
     if args.research_command == "universe":
         return _research_universe(args, store, config_dir)
+    if args.research_command == "screen":
+        return _research_screen(args, store, config_dir)
+    if args.research_command == "parity":
+        return _research_parity(args, store, config_dir)
+    if args.research_command == "inbox":
+        return _research_inbox_pull(args, store, config_dir)
     symbols = (
         [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
         if (getattr(args, "symbols", None))
@@ -1034,6 +1087,564 @@ def _research(args: argparse.Namespace) -> int:
     return _research_sync(args, store, symbols, config_dir)
 
 
+def _research_inbox_check(args: argparse.Namespace, config_dir: Path) -> int:
+    """``inbox check DIR``: the file checks and the hypothesis parser on a local folder, as the
+    runner applies them. Exits 1 on any problem. Reads files as data; imports nothing."""
+    from trading_system.research import inbox
+
+    try:
+        cfg = inbox.load_inbox_config(config_dir / "research" / "inbox.yaml")
+        problems = inbox.check_tree(args.dir, cfg.max_file_bytes, cfg.max_files)
+        ok, bad = inbox.read_hypotheses(args.dir)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    print(
+        json.dumps(
+            {
+                "problems": problems,
+                "hypotheses": [h.path for h in ok],
+                "rejected": [{"path": p, "reason": r} for p, r in bad],
+            }
+        )
+    )
+    return 1 if problems or bad else 0
+
+
+def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``inbox pull``: one pass of the inbox runner (pull, record, screen, write results).
+    Public data and a git repository only; nothing from the inbox is executed."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from trading_system.research import inbox
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.data.store import StoreBusy
+
+    try:
+        cfg = inbox.load_inbox_config(config_dir / "research" / "inbox.yaml")
+        if cfg.url is None:
+            print(json.dumps({"status": "inbox not configured"}))
+            return 0
+        first = args.start or (
+            load_research_data_config(config_dir / "research" / "data.yaml").universe.history_from
+        )
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        now = args.now
+        screener = inbox.build_screen_fn(
+            ledger, store, config_dir, args.reports, first, jobs=args.jobs, clock=lambda: now
+        )
+        with store.lock():
+            pulled = inbox.pull(cfg)
+            report = inbox.process(ledger, pulled, cfg, screener, now, screener.preflight)
+            # written also after a refusal: the folders judged before it are in the ledger
+            written = inbox.write_results(report, ledger, args.reports / "research")
+    except (
+        inbox.InboxRejected,
+        inbox.GitFailed,
+        StoreBusy,
+        OSError,
+        ValueError,
+        SQLAlchemyError,
+    ) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "commit": report.commit,
+                "accepted": report.accepted,
+                "rejected": report.rejected,
+                "duplicates": report.duplicates,
+                "screened": report.screened,
+                "problems": report.problems,
+                "refused": report.refused,
+                "results": [str(p) for p in written],
+            }
+        )
+    )
+    return 1 if report.problems or report.refused is not None else 0
+
+
+def _research_screen(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    if args.screen_command == "run":
+        return _research_screen_run(args, store, config_dir)
+    return _research_screen_bench(args, store, config_dir)
+
+
+def _best_variant(screened: list[Any]) -> dict[str, Any] | None:
+    """The variant with the highest standalone expectancy (None without a variant that traded)."""
+    rated = [v for v in screened if v.summary.get("expectancy_r") is not None]
+    if not rated:
+        return None
+    best = max(rated, key=lambda v: float(v.summary["expectancy_r"]))
+    return {
+        "trial_id": str(best.trial.id),
+        "params": best.trial.metrics["params"],
+        "standalone": best.summary,
+    }
+
+
+def _research_screen_run(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``screen run``: screen the parameter grid of one grammar spec over the in-sample range
+    and register every variant as a selecting trial, filed under the runner-assigned family.
+    The range is refused (exit 1) before any data is read when no holdout anchor is recorded
+    or it would reach the holdout window. Public market data only; no order, no key."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.screener.costs import research_costs
+    from trading_system.research.screener.data import load_bases
+    from trading_system.research.screener.run import param_grid
+    from trading_system.research.screener.trials import (
+        GRID_CAP,
+        ScreenRefused,
+        in_sample_end,
+        screen,
+    )
+    from trading_system.research.universe.select import universe_members
+    from trading_system.strategies.grammar.compile import compile_spec
+    from trading_system.strategies.grammar.model import family_key, load_spec
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        now = args.now
+        end = in_sample_end(ledger, now)  # before any data is read
+        cfg = load_research_data_config(config_dir / "research" / "data.yaml").universe
+        first = args.start if args.start is not None else cfg.history_from
+        start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+        if start >= end:
+            raise ScreenRefused(f"start {start:%Y-%m-%d} is not before the in-sample end")
+        doc = load_spec(args.spec)
+        symbols = universe_members(store)
+        if not symbols:
+            raise ValueError("no universe members yet: run research universe first")
+        settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
+        regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+        state = sorted(c for c in compile_spec(doc).features if c.startswith("st_"))
+        bases = load_bases(store, symbols, start, end, end, regime_cfg, state)
+        screened = screen(
+            ledger,
+            bases,
+            doc,
+            param_grid(doc, args.points, GRID_CAP),
+            start=start,
+            end=end,
+            costs=research_costs(settings),
+            settings=settings,
+            regime_cfg=regime_cfg,
+            reports_dir=args.out,
+            now=now,
+            jobs=args.jobs,
+        )
+    except (OSError, ValueError, SQLAlchemyError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "strategy": doc.key,
+                "family": family_key(doc),
+                "variants": len(screened),
+                "reused": sum(1 for v in screened if v.reused),
+                "trial_ids": [str(v.trial.id) for v in screened],
+                "range": [start.isoformat(), end.isoformat()],
+                "best": _best_variant(screened),
+            }
+        )
+    )
+    return 0
+
+
+def _research_screen_bench(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``screen bench``: screener throughput over the universe members' in-sample candles
+    (ending where the holdout window begins). Registers no trials: a benchmark selects
+    nothing."""
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research.screener.run import bench
+    from trading_system.research.screener.trials import ScreenRefused, in_sample_end
+    from trading_system.strategies.grammar.model import library, load_spec
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        end = in_sample_end(ledger, args.now)
+    except ScreenRefused as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    finally:
+        engine.dispose()
+    try:
+        doc = load_spec(args.spec) if args.spec else library()["trend-pullback"]
+        result = bench(
+            store,
+            doc,
+            end,
+            args.variants,
+            args.jobs,
+            regime_cfg=load_regime_config(config_dir / "intelligence" / "regime.yaml"),
+            settings=load_research_settings(config_dir / "intelligence" / "research.yaml"),
+        )
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps({**result, "in_sample_end": end.isoformat()}))
+    return 0
+
+
+def _yyyymmdd(value: str) -> datetime:
+    try:
+        return datetime.strptime(value, "%Y%m%d").replace(tzinfo=UTC)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected YYYYMMDD, got {value!r}") from exc
+
+
+class _ParityTarget:
+    """What ``research parity`` compares: the spec's identity and how each engine runs it."""
+
+    def __init__(
+        self,
+        key: str,
+        version: str,
+        spec_hash: str,
+        strategy: Any,
+        params: dict[str, float],
+        grammar: dict[str, Any] | None,
+        confirmable: bool | None = None,
+    ) -> None:
+        self.key = key
+        self.version = version
+        self.spec_hash = spec_hash
+        self.strategy = strategy
+        self.params = params
+        self.grammar = grammar
+        # Fail closed: a strategy that does not say it is confirmable is not. Registry
+        # modules are confirmable by construction and say so explicitly (they read no
+        # research-only features).
+        if confirmable is None:
+            confirmable = getattr(strategy, "confirmable", False) is True
+        self.confirmable = confirmable
+
+
+def _parity_target(args: argparse.Namespace, config_dir: Path) -> _ParityTarget:
+    """``--strategy``: the registry module, hashed as ``validate`` reports it. ``--spec``: the
+    grammar spec at its default parameters, hashed as the screener registers that variant."""
+    from trading_system.evidence.trials import spec_hash
+    from trading_system.research.screener.trials import variant_identity
+    from trading_system.strategies.grammar.compile import compile_spec
+    from trading_system.strategies.grammar.model import load_spec
+    from trading_system.strategies.registry import load_registry
+
+    if args.strategy is not None:
+        registry = load_registry(config_dir / "strategies")
+        if args.strategy not in registry:
+            raise ValueError(f"unknown strategy {args.strategy!r}")
+        item = registry[args.strategy]
+        version = item.definition.version
+        spec = spec_hash(
+            args.strategy, version, item.config_version.config_hash, item.definition.code_hash
+        )
+        return _ParityTarget(
+            args.strategy, version, spec, item.spec, dict(item.params), None, confirmable=True
+        )
+    doc = load_spec(args.spec)
+    params = {k: float(p.default) for k, p in doc.params.items()}
+    grammar = json.loads(doc.model_dump_json())
+    strategy = compile_spec(doc)
+    spec = variant_identity(doc, params)[2]
+    return _ParityTarget(doc.key, doc.version, spec, strategy, params, grammar)
+
+
+def _parity_pairs(args: argparse.Namespace, store: Any, config_dir: Path) -> list[str]:
+    """Allowlist ∩ store (the guard accepts only allowlisted pairs), optionally narrowed by
+    ``--pairs``; a requested pair outside that set is an error."""
+    from trading_system.integrations.freqtrade.guard import load_allowlist
+
+    stored = set(store.symbols("1h"))
+    available = [
+        p
+        for p in load_allowlist(config_dir / "freqtrade" / "pairs.json")
+        if p.replace("/", "") in stored
+    ]
+    if args.pairs:
+        wanted = [p.strip().upper() for p in args.pairs.split(",") if p.strip()]
+        outside = [p for p in wanted if p not in available]
+        if outside:
+            raise ValueError(f"pairs {outside} are not both allowlisted and stored")
+        available = [p for p in available if p in wanted]
+    if not available:
+        raise ValueError("no allowlisted pair has 1h candles in the store")
+    return available
+
+
+def _parity_report(
+    out_dir: Path, target: _ParityTarget, now: datetime, content: dict[str, Any]
+) -> tuple[Path, str]:
+    """Write the report (never over an existing one) and return its path and sha256."""
+    import hashlib
+
+    path = out_dir / "parity" / f"{target.key}-{target.version}-{now:%Y%m%dT%H%M%SZ}.json"
+    path = path.resolve()
+    data = (json.dumps(content, indent=2, sort_keys=True) + "\n").encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as fh:
+        fh.write(data)
+    return path, hashlib.sha256(data).hexdigest()
+
+
+def _record_parity(
+    ledger: Ledger,
+    out_dir: Path,
+    target: _ParityTarget,
+    span: tuple[datetime, datetime],
+    passed: bool,
+    metrics: dict[str, Any],
+    content: dict[str, Any],
+    now: datetime,
+) -> Any:
+    """The report file first, then the ledger row; a failed record removes the file."""
+    from trading_system.domain.research import ParityCheck
+
+    path, digest = _parity_report(out_dir, target, now, content)
+    check = ParityCheck(
+        recorded_at=now,
+        spec_hash=target.spec_hash,
+        strategy_key=target.key,
+        version=target.version,
+        data_from=span[0],
+        data_to=span[1],
+        passed=passed,
+        metrics=metrics,
+        report_path=str(path),
+        report_sha256=digest,
+    )
+    try:
+        return ledger.record(check)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _missing_candles(frame: Any) -> int:
+    dates = frame["date"]
+    if len(dates) < 2:
+        return 0
+    span = int((dates.iloc[-1] - dates.iloc[0]) / timedelta(hours=1)) + 1
+    return span - len(dates)
+
+
+def _research_parity(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``research parity``: the screener's one-slot view and a Freqtrade research backtest on
+    the same 1h candles from the store; records a ``ParityCheck`` (gate item 6). Refused
+    (exit 1, nothing recorded) when no holdout anchor is recorded or the range ends after the
+    in-sample end. A spec that reads research-only features is refused and recorded as a
+    failed check. Exit 0 only when the check passed. No order, no key: the backtest is a
+    dry-run research run on public data."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from trading_system.research.screener.trials import ScreenRefused, in_sample_end
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        now = args.now
+        start, end = args.start, args.to
+        if start >= end:
+            raise ValueError(f"--from {start:%Y%m%d} must be before --to {end:%Y%m%d}")
+        limit = in_sample_end(ledger, now)  # before any data is read
+        if end > limit:
+            raise ScreenRefused(
+                f"range ends {end:%Y-%m-%d}, after the in-sample end {limit:%Y-%m-%d}: "
+                "it would reach the holdout window"
+            )
+        from trading_system.evidence.gate import load_gate
+
+        thresholds = load_gate(config_dir / "intelligence" / "gate.yaml").parity
+        target = _parity_target(args, config_dir)
+        if not target.confirmable:
+            return _parity_refused(args, ledger, target, (start, end), now, thresholds)
+        return _parity_run(args, store, config_dir, ledger, target, (start, end), now, thresholds)
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    finally:
+        engine.dispose()
+
+
+def _parity_thresholds(gate: ParityGate) -> dict[str, Any]:
+    """The gate's ``parity`` section (config/intelligence/gate.yaml), as recorded."""
+    return {
+        "min_trade_match": str(gate.min_trade_match),
+        "max_expectancy_diff_r": str(gate.max_expectancy_diff_r),
+        "min_trades": gate.min_trades,
+    }
+
+
+def _parity_refused(
+    args: argparse.Namespace,
+    ledger: Ledger,
+    target: _ParityTarget,
+    span: tuple[datetime, datetime],
+    now: datetime,
+    gate: ParityGate,
+) -> int:
+    from trading_system.research.screener.trials import SCREENER_VERSION
+
+    reason = "spec reads research-only features: it cannot run in Freqtrade (not confirmable)"
+    metrics = {
+        "reason": reason,
+        "thresholds": _parity_thresholds(gate),
+        "screener_version": SCREENER_VERSION,
+    }
+    content = {
+        "strategy": target.key,
+        "version": target.version,
+        "spec_hash": target.spec_hash,
+        "passed": False,
+        "metrics": metrics,
+    }
+    check = _record_parity(ledger, args.out, target, span, False, metrics, content, now)
+    print(json.dumps({"error": reason, "check_id": str(check.id), "passed": False}))
+    return 1
+
+
+def _parity_run(
+    args: argparse.Namespace,
+    store: Any,
+    config_dir: Path,
+    ledger: Ledger,
+    target: _ParityTarget,
+    span: tuple[datetime, datetime],
+    now: datetime,
+    gate: ParityGate,
+) -> int:
+    import contextlib
+    import tempfile
+
+    from trading_system.evidence import parity as ev
+    from trading_system.integrations.freqtrade.parity import (
+        freqtrade_parity_trades,
+        freqtrade_version,
+        write_datadir,
+    )
+    from trading_system.integrations.freqtrade.validation import base_config
+    from trading_system.intelligence.fundamentals import FundamentalsView, file_loader, load_policy
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research.screener.costs import PARITY_COSTS
+    from trading_system.research.screener.data import (
+        WARMUP_CANDLES,
+        bases_from_frames,
+        load_frames,
+    )
+    from trading_system.research.screener.oneslot import one_slot
+    from trading_system.research.screener.trials import SCREENER_VERSION
+
+    start, end = span
+    pairs = _parity_pairs(args, store, config_dir)
+    frames = load_frames(store, pairs, start, end)
+    first = start - WARMUP_CANDLES * timedelta(hours=1)
+    short = [p for p in pairs if p not in frames or frames[p]["date"].iloc[0] > first]
+    if short:  # Freqtrade drops 1,000 warm-up candles by count: both must see the same ones
+        raise ValueError(f"pairs {short} have no candles from {first:%Y-%m-%d %H:%M} (warm-up)")
+    regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+    settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
+    fundamentals = FundamentalsView(
+        file_loader(config_dir / "fundamentals", args.user_data_dir / "fundamentals"),
+        load_policy(config_dir / "fundamentals" / "policy.yaml"),
+        research=True,
+    )
+    features = getattr(target.strategy, "features", None) or ()
+    state = sorted(str(c) for c in features if str(c).startswith("st_"))
+    reference = "BTC/USDT" if "BTC/USDT" in frames else None
+    bases = bases_from_frames(frames, regime_cfg, state, reference=reference)
+    sim = one_slot(
+        bases,
+        target.strategy,
+        target.params,
+        PARITY_COSTS,
+        start,
+        end,
+        settings.half_spread,
+        regime_cfg.min_quote_volume_24h,
+        fundamentals,
+    )
+    screener = [ev.ParityTrade(t.pair, t.entry_at, t.exit_at, t.r) for t in sim]
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(sys.stderr):
+        datadir = Path(tmp) / "binance"
+        write_datadir(frames, datadir)
+        cfg = base_config(datadir, args.user_data_dir, args.config)
+        cfg["exchange"]["pair_whitelist"] = list(frames)
+        freqtrade = freqtrade_parity_trades(
+            cfg,
+            target.key,
+            f"{start:%Y%m%d}-{end:%Y%m%d}",
+            grammar=target.grammar,
+            params=target.params if target.grammar is not None else None,
+        )
+    result = ev.compare(screener, freqtrade)
+    passed = ev.passes(
+        result,
+        min_trade_match=gate.min_trade_match,
+        max_expectancy_diff_r=gate.max_expectancy_diff_r,
+        min_trades=gate.min_trades,
+    )
+    metrics = ev.result_metrics(result) | {
+        "thresholds": _parity_thresholds(gate),
+        "pairs": list(frames),
+        "missing_candles": {p: _missing_candles(f) for p, f in frames.items()},
+        "screener_version": SCREENER_VERSION,
+        "freqtrade_version": freqtrade_version(),
+    }
+    content = {
+        "strategy": target.key,
+        "version": target.version,
+        "spec_hash": target.spec_hash,
+        "range": [start.isoformat(), end.isoformat()],
+        "passed": passed,
+        "metrics": metrics,
+        "screener_trades": [ev.trade_row(t) for t in screener],
+        "freqtrade_trades": [ev.trade_row(t) for t in freqtrade],
+        "unmatched_screener": [ev.trade_row(t) for t in result.unmatched_screener],
+        "unmatched_freqtrade": [ev.trade_row(t) for t in result.unmatched_freqtrade],
+    }
+    check = _record_parity(ledger, args.out, target, span, passed, metrics, content, now)
+    print(
+        json.dumps(
+            {
+                "strategy": target.key,
+                "version": target.version,
+                "spec_hash": target.spec_hash,
+                "passed": passed,
+                "check_id": str(check.id),
+                "report": check.report_path,
+            }
+            | ev.result_metrics(result)
+        )
+    )
+    return 0 if passed else 1
+
+
 def _research_run(config_dir: Path) -> int:
     """The research service: weekly universe and archive update jobs (Phase 9). Public market
     data only; ledger as the app role; alerts to Telegram (send-only) or the log."""
@@ -1041,9 +1652,14 @@ def _research_run(config_dir: Path) -> int:
 
     from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
     from trading_system.ops.config import load_ops_config
+    from trading_system.research import inbox
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.store import ResearchStore
-    from trading_system.research.service import build_research_scheduler
+    from trading_system.research.service import (
+        build_research_scheduler,
+        inbox_job,
+        unusable_inbox_job,
+    )
 
     cfg = load_research_data_config(config_dir / "research" / "data.yaml")
     ops_cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
@@ -1051,17 +1667,39 @@ def _research_run(config_dir: Path) -> int:
     if opened is None:
         return 1
     ledger, _engine = opened
+    store = ResearchStore(ops_cfg.marketdata.root)
+    reports = Path("reports")
+    inbox_path = config_dir / "research" / "inbox.yaml"
+    run_inbox = unusable_inbox_job(inbox_path)  # a bad inbox.yaml stops only the inbox job
+    if run_inbox is None:
+        inbox_cfg = inbox.load_inbox_config(inbox_path)
+        start = cfg.universe.history_from
+        screener = inbox.build_screen_fn(ledger, store, config_dir, reports, start)
+
+        def scheduled_inbox(now: datetime) -> Any:
+            return inbox_job(
+                inbox_cfg,
+                store,
+                ledger,
+                screener,
+                reports / "research",
+                now,
+                preflight=screener.preflight,
+            )
+
+        run_inbox = scheduled_inbox
     alerter = Alerter(TelegramSink.from_env(os.environ) or LogSink(), ops_cfg.alert_repeat)
     scheduler = build_research_scheduler(
         cfg,
         ops_cfg,
-        ResearchStore(ops_cfg.marketdata.root),
+        store,
         ledger,
         _archive_fetch(),
         _announcements_fetch(),
         _universe_stops(),
         Path("reports/universe"),
         alerter.send,
+        inbox=run_inbox,
     )
     _run_service(scheduler)
     return 0
@@ -1253,6 +1891,69 @@ def main(argv: list[str] | None = None) -> int:
     for cmd in (usel, ubf):
         cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    screen = research_sub.add_parser(
+        "screen", help="vectorised screener (research data only; never an order)"
+    )
+    screen_sub = screen.add_subparsers(dest="screen_command", required=True)
+    sbench = screen_sub.add_parser(
+        "bench", help="screener throughput over the in-sample candles; registers no trials"
+    )
+    sbench.add_argument(
+        "--spec", type=Path, default=None, help="default: config/strategies/grammar/trend-pullback"
+    )
+    sbench.add_argument("--variants", type=int, default=200)
+    sbench.add_argument("--jobs", type=int, default=4)
+    sbench.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    sbench.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    srun = screen_sub.add_parser(
+        "run", help="screen a spec's parameter grid; every variant is registered as a trial"
+    )
+    srun.add_argument("--spec", type=Path, required=True, help="grammar spec (JSON)")
+    srun.add_argument(
+        "--points", type=_positive_int, default=3, help="grid points per parameter (3)"
+    )
+    srun.add_argument(
+        "--from", dest="start", type=_iso_date, default=None, help="default: universe history_from"
+    )
+    srun.add_argument("--jobs", type=_positive_int, default=1)
+    srun.add_argument("--out", type=Path, default=Path("reports"), help="daily R files go below")
+    srun.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    srun.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    inbox_p = research_sub.add_parser(
+        "inbox", help="data-only hypothesis inbox: pull, record and screen; or check a folder"
+    )
+    inbox_sub = inbox_p.add_subparsers(dest="inbox_command", required=True)
+    ipull = inbox_sub.add_parser(
+        "pull", help="one pass: pull the inbox repository, record and screen new hypotheses"
+    )
+    ipull.add_argument(
+        "--from", dest="start", type=_iso_date, default=None, help="default: universe history_from"
+    )
+    ipull.add_argument("--jobs", type=_positive_int, default=1)
+    ipull.add_argument(
+        "--reports", type=Path, default=Path("reports"), help="results go to <reports>/research"
+    )
+    ipull.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    ipull.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    icheck = inbox_sub.add_parser(
+        "check", help="check a local folder as the runner would; exit 1 on any problem"
+    )
+    icheck.add_argument("dir", type=Path)
+    par = research_sub.add_parser(
+        "parity",
+        help="screener vs Freqtrade on the same candles; records a parity check (gate item 6)",
+    )
+    target = par.add_mutually_exclusive_group(required=True)
+    target.add_argument("--strategy", default=None, help="registry strategy key")
+    target.add_argument("--spec", type=Path, default=None, help="grammar spec (JSON)")
+    par.add_argument("--from", dest="start", type=_yyyymmdd, required=True, help="YYYYMMDD")
+    par.add_argument("--to", dest="to", type=_yyyymmdd, required=True, help="YYYYMMDD (exclusive)")
+    par.add_argument("--pairs", default=None, help="comma separated, e.g. BTC/USDT,ETH/USDT")
+    par.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    par.add_argument("--config", type=Path, default=Path("config/freqtrade/config.json"))
+    par.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
+    par.add_argument("--out", type=Path, default=Path("reports"), help="parity/ reports go below")
+    par.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if getattr(args, "universe_members", False) and args.symbols:
         parser.error("--universe-members and --symbols are mutually exclusive")

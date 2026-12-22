@@ -117,7 +117,14 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Verified fact (tests):** archive parsing (ms and us timestamps), checksum refusal, store `known_at` views, universe rules (relisting, not padded, waits for archive), capture (no forward fill, silent pairs, uptime), disk budget, macro calendar from 2023, the import boundary and the runbook command lines.
 - **Not verified here:** real downloads from data.binance.vision and the live websocket (the sandbox has no access); capture throughput at 30 pairs and uptime on the owner's PC; Docker behaviour of the new services.
 - **Gate:** still unsigned (D-42 pending owner); promotion stays closed. Phase 9 does not change any strategy status, risk limit or `dry_run`.
-- **Open questions:** D-54 (cost rule may leave fewer than 30 pairs; keep 10% or loosen to 20%), D-55 (capture throughput).
+- **Open questions:** D-55 (capture throughput). D-54 was decided by the owner on 2026-12-14: keep the 10% cost rule, accept fewer than 30 pairs.
+
+## Phase 10 implementation status (2026-12-21, branch feat/phase-10-research-engine, not merged)
+- **Verified fact (tests in the build environment):** state features are causal; blocks reproduce the old strategy signals; grammar and screener rules; trials; parity on fixed synthetic data for the three baselines; gate item 6; inbox handling; the import boundaries and a simulated trading image.
+- **Verified fact (as of 2026-12-21):** CI is blocked by GitHub Actions billing (no job started), so CI has not run on this work and **both Docker images are unverified**.
+- **Acceptance pending on the owner's PC** (runbook §10): image split, strategy statuses, screener throughput (target ≥ 1,000 variants per hour, not yet measured), parity on real data, trials, the parity row, the inbox.
+- **Gate:** unsigned (D-42); no strategy can be promoted. Nothing here shows that any strategy is profitable.
+- **Open questions:** D-57 (research-only features), D-66 (private inbox access and result return), D-68 (risk refusals in parity), D-69 to D-71 (spec hash alignment before Phase 11, inbox duplicate detection, inbox clone size); D-42 to D-45 and D-55 from earlier phases.
 
 ## Next milestone
-Phase 9 follow-ups, then Phase 10. Follow-ups: owner decision D-54 (keep the 10% cost rule or loosen to 20%), the first full 1h download on the owner's PC (runbook §9), and measuring capture throughput at 30 pairs (D-55). Then Phase 10 of the autonomous-research roadmap (`docs/superpowers/specs/2026-12-12-autonomous-research-design.md`). Still open from earlier phases: D-42 (the gate must pass calibration and be signed before any promotion); the live-readiness assessment (Phase 13) stays separate, blocked on D-09/D-10 and needs explicit owner authorisation.
+Merge of Phase 10 after the final branch review and CI, then the owner's acceptance (runbook §10). Still open: the first full 1h download on the owner's PC (runbook §9), capture throughput (D-55), D-42 (the gate must pass calibration and be signed before any promotion). The live-readiness assessment (Phase 13) stays separate, blocked on D-09/D-10 and needs explicit owner authorisation. **Owner decision:** D-54 is decided (keep the 10% cost rule, accept fewer than 30 pairs).

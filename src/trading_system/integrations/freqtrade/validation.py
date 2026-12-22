@@ -25,7 +25,7 @@ import hashlib
 import json
 import math
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -38,7 +38,7 @@ import yaml
 
 from trading_system.domain.enums import RegimeLabel
 from trading_system.domain.research import ResearchTrial
-from trading_system.evidence.gate import evaluate_gate
+from trading_system.evidence.gate import PARITY_NOT_RUN, evaluate_gate
 from trading_system.evidence.holdout import (
     anchor_end,
     current_window,
@@ -56,7 +56,7 @@ from trading_system.evidence.inputs import (
     window_bounds,
 )
 from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
-from trading_system.evidence.trials import register_trial, spec_hash
+from trading_system.evidence.trials import family_of, register_trial, spec_hash
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
 from trading_system.strategies.registry import with_params
@@ -367,6 +367,18 @@ def _fundamentals_coverage(
     return coverage(load_sources(paths), start, end)
 
 
+def _parity_hint(report: dict[str, Any], checks: Sequence[dict[str, Any]]) -> list[str]:
+    """When the parity check has not run for this spec, the command that records it."""
+    if not any(c["check"] == "parity" and c["measured"] == PARITY_NOT_RUN for c in checks):
+        return []
+    return [
+        "Parity (gate item 6) has not been run for this exact spec. Record it on in-sample "
+        "candles with `python -m trading_system research parity "
+        f"--strategy {report['strategy']} --from <YYYYMMDD> --to <YYYYMMDD>`.",
+        "",
+    ]
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     base, stressed = report["base"], report["stressed"]
     costs = report.get("costs") or {}
@@ -398,6 +410,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 for c in gate_v2["checks"]
             ],
             "",
+            *_parity_hint(report, gate_v2["checks"]),
         ]
     summary = report.get("in_sample_checks")
     if summary is not None:
@@ -526,8 +539,10 @@ def run_backtest(
     *,
     params: dict[str, float] | None = None,
     fee: float = BASE_FEE,
+    grammar: Mapping[str, Any] | None = None,
 ) -> RunOutput:
-    """One research backtest of ConductorStrategy restricted to ``strategy_key``."""
+    """One research backtest of ConductorStrategy restricted to ``strategy_key``; with
+    ``grammar`` (a rule-block spec as data) it runs that spec instead of the module."""
     from freqtrade.enums import RunMode
     from freqtrade.optimize.backtesting import Backtesting
 
@@ -535,6 +550,9 @@ def run_backtest(
     from trading_system.domain.enums import RiskOutcome
 
     cfg = copy.deepcopy(base_config)
+    section: dict[str, Any] = {"strategy": strategy_key, "params": params or {}}
+    if grammar is not None:
+        section["grammar"] = dict(grammar)
     cfg.update(
         {
             "runmode": RunMode.BACKTEST,
@@ -543,7 +561,7 @@ def run_backtest(
             "fee": fee,
             "export": "none",
             "backtest_cache": "none",
-            "trading_system_research": {"strategy": strategy_key, "params": params or {}},
+            "trading_system_research": section,
         }
     )
     from freqtrade.configuration import TimeRange
@@ -642,10 +660,14 @@ class BacktestSpec:
     timerange: str
     params: dict[str, float] | None = None
     fee: float = BASE_FEE
+    grammar: Mapping[str, Any] | None = None
 
 
 def _run_spec(base_config: dict[str, Any], strategy_key: str, spec: BacktestSpec) -> RunOutput:
-    return run_backtest(base_config, strategy_key, spec.timerange, params=spec.params, fee=spec.fee)
+    extra: dict[str, Any] = {} if spec.grammar is None else {"grammar": spec.grammar}
+    return run_backtest(
+        base_config, strategy_key, spec.timerange, params=spec.params, fee=spec.fee, **extra
+    )
 
 
 def run_backtests(
@@ -937,6 +959,8 @@ def run_validation(
     report["daily_r_path"] = str(daily_path.resolve())  # read back by later promotions
     report["daily_r_sha256"] = hashlib.sha256(daily).hexdigest()
 
+    family = family_of(strategy_key)
+
     def trial(
         trial_spec: str,
         trial_config: str,
@@ -953,7 +977,7 @@ def run_validation(
                 strategy_key=strategy_key,
                 version=version,
                 config_hash=trial_config,
-                family=strategy_key,
+                family=family,
                 data_from=lo,
                 data_to=hi,
                 engine="freqtrade",
