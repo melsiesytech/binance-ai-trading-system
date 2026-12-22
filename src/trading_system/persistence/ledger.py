@@ -162,19 +162,19 @@ class Ledger:
         self,
         items: Sequence[Record],
         *,
-        newest_check: tuple[type[Record], dict[str, Any], uuid.UUID] | None = None,
+        newest_check: tuple[type[Record], dict[str, Any], uuid.UUID | None] | None = None,
         live_guard: LiveGuard | None = None,
     ) -> list[Record]:
         """Write every item in one transaction, or none.
 
         ``newest_check`` is (model, filters, id): refuse with ``StaleState`` unless the
-        newest row of ``model`` matching ``filters`` was ``id`` before this write. The
-        filters must name a ``strategy_key`` (``ValueError`` otherwise), which is the
-        PostgreSQL advisory lock that serialises concurrent writers. ``live_guard``: refuse
-        with ``StaleState`` if, inside this transaction, another strategy is live or the kill
-        switch is on; on PostgreSQL a second advisory lock, taken first, serialises every
-        write that uses it. Proposals and feature snapshots have checks of their own and go
-        through ``record``."""
+        newest row of ``model`` matching ``filters`` was ``id`` before this write; ``id``
+        None means no row may match. The filters must name a ``strategy_key``
+        (``ValueError`` otherwise), which is the PostgreSQL advisory lock that serialises
+        concurrent writers. ``live_guard``: refuse with ``StaleState`` if, inside this
+        transaction, another strategy is live or the kill switch is on; on PostgreSQL a
+        second advisory lock, taken first, serialises every write that uses it. Proposals
+        and feature snapshots have checks of their own and go through ``record``."""
         for item in items:
             if isinstance(item, TradeProposal | FeatureSnapshot):
                 raise TypeError(f"{type(item).__name__} must be written with record()")

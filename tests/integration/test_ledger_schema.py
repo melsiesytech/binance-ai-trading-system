@@ -34,7 +34,7 @@ def test_all_ledger_tables_exist(engine: Engine) -> None:
     names = set(inspect(engine).get_table_names())
     assert set(LEDGER_TABLES) <= names
     assert "system_events" in LEDGER_TABLES
-    assert len(LEDGER_TABLES) == 23
+    assert len(LEDGER_TABLES) == 26
 
 
 def test_orm_matches_migrated_schema(engine: Engine) -> None:
@@ -219,3 +219,26 @@ def test_strategy_definitions_still_append_only_after_0008(engine: Engine) -> No
             conn.execute(text(stmt))
     guarded = _triggers(engine)
     assert {("strategy_definitions", "UPDATE"), ("strategy_definitions", "DELETE")} <= guarded
+
+
+MODEL_TABLES = ("model_artefacts", "model_adoptions", "model_transitions")
+
+
+def test_model_tables_append_only(engine: Engine) -> None:
+    ledger = Ledger(engine)
+    for record in build_chain().records():
+        ledger.record(record)
+    indexes = {i["name"] for t in MODEL_TABLES for i in inspect(engine).get_indexes(t)}
+    assert indexes == {
+        "ix_model_artefacts_spec_hash_use",
+        "ix_model_adoptions_spec_hash_use_data_to",
+        "ix_model_transitions_strategy_key_recorded_at",
+        "ix_model_transitions_model_version_id_recorded_at",
+    }
+    assert set(MODEL_TABLES) <= {table for table, _ in _triggers(engine)}
+    for table in (*MODEL_TABLES, "regime_classifications"):
+        for stmt in (f"UPDATE {table} SET id = id", f"DELETE FROM {table}"):  # noqa: S608
+            with pytest.raises(DBAPIError, match="append-only"), engine.begin() as conn:
+                conn.execute(text(stmt))
+        with engine.connect() as conn:
+            assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 1  # noqa: S608

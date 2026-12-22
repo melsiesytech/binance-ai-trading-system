@@ -36,6 +36,14 @@ class StrategyStatus(StrEnum):
     RETIRED = "RETIRED"
 
 
+class ModelStatus(StrEnum):
+    RESEARCH = "RESEARCH"
+    CANDIDATE = "CANDIDATE"
+    VALIDATED = "VALIDATED"
+    ACTIVE = "ACTIVE"
+    RETIRED = "RETIRED"
+
+
 class RiskOutcome(StrEnum):
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
@@ -63,6 +71,7 @@ class PositionStatus(StrEnum):
 
 __all__ = [
     "DataQualityStatus",
+    "ModelStatus",
     "OrderSide",
     "OrderStatus",
     "PositionStatus",

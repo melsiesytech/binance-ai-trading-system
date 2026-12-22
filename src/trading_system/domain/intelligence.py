@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from trading_system.domain.enums import RegimeLabel, StrategyStatus
+from trading_system.domain.enums import VOLATILITY_LABELS, RegimeLabel, StrategyStatus
 from trading_system.domain.types import Money, Pair, Ratio, Record, Timeframe, UtcDatetime
 from trading_system.domain.versions import SemVer, Sha256Hex, Slug
 
@@ -40,6 +40,7 @@ class RegimeClassification(Record):
     confidence: Ratio
     supporting: dict[str, Money] = Field(default_factory=dict)
     valid_until: UtcDatetime
+    volatility: RegimeLabel | None = None  # None: recorded before migration 0009
 
     @property
     def abstained(self) -> bool:
@@ -49,6 +50,13 @@ class RegimeClassification(Record):
     def _validity(self) -> RegimeClassification:
         if self.valid_until <= self.recorded_at:
             raise ValueError("valid_until must be after recorded_at")
+        return self
+
+    @model_validator(mode="after")
+    def _volatility_axis(self) -> RegimeClassification:
+        allowed = VOLATILITY_LABELS | {RegimeLabel.UNCERTAIN}
+        if self.volatility is not None and self.volatility not in allowed:
+            raise ValueError(f"volatility cannot be {self.volatility.value}")
         return self
 
 
