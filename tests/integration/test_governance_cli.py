@@ -1,17 +1,20 @@
-"""`governance status`: it reads and reports; it changes nothing."""
+"""`governance status`, `replay` and `rulebook`: none of them changes a status."""
 
 from __future__ import annotations
 
 import json
 import shutil
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 
 import pytest
 
 from trading_system.__main__ import main
 from trading_system.domain.events import SystemEvent
+from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
+from trading_system.governance.replay import ReplayResult, replay
 from trading_system.integrations.freqtrade import launch
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
@@ -167,3 +170,83 @@ def test_replay_cli_bad_seed(seed: str, capsys: pytest.CaptureFixture[str]) -> N
     with pytest.raises(SystemExit):
         main(["governance", "replay", "--out", "unused", f"--seed={seed}"])
     assert f"expected a non-negative integer, got '{seed}'" in capsys.readouterr().err
+
+
+@pytest.fixture
+def cached_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real replay, run once per rule set for this module."""
+
+    def once(rules: gr.GovernanceRules) -> ReplayResult:
+        return _replayed(rules.model_dump_json())
+
+    monkeypatch.setattr(rb, "replay", once)
+
+
+@cache
+def _replayed(rules: str) -> ReplayResult:
+    return replay(gr.GovernanceRules.model_validate_json(rules))
+
+
+def test_committed_rulebook_current(
+    cached_replay: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(ROOT)
+    assert main(["governance", "rulebook", "--check"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["current"] is True and out["evidence_complete"] is False
+    assert out["evidence"] == {"gate_calibration": "missing", "governance_replay": "failing"}
+
+
+def test_rulebook_cli_writes_and_checks(
+    config_dir: Path, cached_replay: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "docs" / "RULEBOOK.md"
+    args = ["governance", "rulebook", "--out", str(out)]
+    assert main([*args, "--check"]) == 1  # no file yet
+    assert json.loads(capsys.readouterr().out)["current"] is False
+    assert not out.exists()
+
+    assert main(args) == 0  # incomplete evidence is shown, not an error
+    printed = json.loads(capsys.readouterr().out)
+    assert set(printed) == {"out", "rules_sha256", "evidence_complete", "evidence"}
+    assert printed["out"] == str(out) and printed["evidence_complete"] is False
+    assert f"rules_sha256: {printed['rules_sha256']}" in out.read_text(encoding="utf-8")
+    assert main([*args, "--check"]) == 0
+    capsys.readouterr()
+    bad = tmp_path / "bad.json"
+    bad.write_text("{}")
+    assert main([*args, "--check", "--calibration", str(bad)]) == 1
+
+
+def test_rules_edit_makes_rulebook_stale(
+    config_dir: Path, cached_replay: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "RULEBOOK.md"
+    args = ["governance", "rulebook", "--out", str(out)]
+    assert main(args) == 0
+    before = out.read_text(encoding="utf-8")
+    path = config_dir / "intelligence/governance.yaml"
+    path.write_text(path.read_text().replace("min_trades: 30", "min_trades: 31"))
+    assert main([*args, "--check"]) == 1
+    assert out.read_text(encoding="utf-8") == before  # --check writes nothing
+
+
+@pytest.mark.parametrize(
+    "name", ["intelligence/governance.yaml", "intelligence/gate.yaml", "risk/provisional.yaml"]
+)
+def test_rulebook_cli_unusable_config(
+    config_dir: Path, tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (config_dir / name).unlink()
+    out = tmp_path / "RULEBOOK.md"
+    assert main(["governance", "rulebook", "--out", str(out)]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)
+    assert not out.exists()
+
+
+def test_rulebook_cli_unwritable_out(
+    config_dir: Path, cached_replay: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "file").write_text("not a directory")
+    assert main(["governance", "rulebook", "--out", str(tmp_path / "file" / "r.md")]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)

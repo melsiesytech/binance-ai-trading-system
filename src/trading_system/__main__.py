@@ -284,6 +284,41 @@ def _governance_replay(args: argparse.Namespace) -> int:
     return 0 if result.passed else 1
 
 
+def _governance_rulebook(args: argparse.Namespace) -> int:
+    """``governance rulebook``: write the rulebook, or with ``--check`` exit 1 when the file
+    differs from a fresh generation. Incomplete evidence is shown in it, not an error."""
+    from trading_system.governance import rulebook as rb
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    try:
+        book = rb.build(_config_dir(), args.calibration)
+    except Exception as exc:  # these files hold no secrets
+        print(json.dumps({"error": f"rulebook inputs unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+    out: dict[str, Any] = {
+        "out": str(args.out),
+        "rules_sha256": book.rules_sha256,
+        "evidence_complete": book.complete,
+        "evidence": {item.name: item.status for item in book.evidence},
+    }
+    data = book.text.encode()
+    if args.check:
+        try:
+            out["current"] = args.out.read_bytes() == data
+        except OSError:
+            out["current"] = False
+        print(json.dumps(out))
+        return 0 if out["current"] else 1
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_bytes(data)
+    except OSError as exc:
+        print(json.dumps({"error": f"cannot write the rulebook: {type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps(out))
+    return 0
+
+
 def _governance(args: argparse.Namespace) -> int:
     """``governance status``: the rule set's hash and signature, and why promotion is frozen.
     Read only. Unusable governance rules are a freeze reason; an unusable gate or risk file
@@ -2187,6 +2222,10 @@ def main(argv: list[str] | None = None) -> int:
     greplay.add_argument("--out", type=Path, default=Path("reports/governance"))
     greplay.add_argument("--runs", type=_positive_int, help="default: governance.yaml")
     greplay.add_argument("--seed", type=_non_negative_int, help="default: governance.yaml")
+    gbook = gov_sub.add_parser("rulebook", help="the rules in plain words with their test evidence")
+    gbook.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
+    gbook.add_argument("--out", type=Path, default=Path("docs/GOVERNANCE_RULEBOOK.md"))
+    gbook.add_argument("--check", action="store_true", help="exit 1 if --out is not current")
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
     calib = evid_sub.add_parser(
@@ -2378,6 +2417,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "governance":
         if args.governance_command == "replay":
             return _governance_replay(args)
+        if args.governance_command == "rulebook":
+            return _governance_rulebook(args)
         return _governance(args)
     return 2  # pragma: no cover
 
