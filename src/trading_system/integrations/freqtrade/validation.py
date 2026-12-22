@@ -124,6 +124,7 @@ class TradeResult:
     risk_usdt: float | None  # amount × (entry − stop) at entry: 1 R
     exit_reason: str
     slippage: float = 0.0
+    volatility: str = "UNCERTAIN"  # the volatility label at entry (regime cells)
 
     @property
     def r_multiple(self) -> float | None:
@@ -582,7 +583,7 @@ def run_backtest(
     for t in raw:
         opened = pd.Timestamp(t["open_date"]).to_pydatetime()
         closed = pd.Timestamp(t["close_date"]).to_pydatetime()
-        regime, risk = "UNKNOWN", None
+        regime, volatility, risk = "UNKNOWN", "UNCERTAIN", None
         key = TradeProposal.key_for(
             t["enter_tag"],
             strat.registry[t["enter_tag"]].definition.version,
@@ -594,7 +595,10 @@ def run_backtest(
         if proposal is not None:
             decision = ledger.latest(RiskDecision, proposal_id=proposal.id)
             if decision is not None:
-                regime = ledger.lineage(decision.id).regime.label.value
+                record = ledger.lineage(decision.id).regime
+                regime = record.label.value
+                if record.volatility is not None:
+                    volatility = record.volatility.value
             risk = float(t["amount"]) * float(proposal.entry_price - proposal.stop_price)
         fees = float(t.get("fee_open", 0) or 0) * float(t["stake_amount"]) + float(
             t.get("fee_close", 0) or 0
@@ -604,6 +608,7 @@ def run_backtest(
                 pair=t["pair"],
                 strategy_key=t["enter_tag"],
                 regime=regime,
+                volatility=volatility,
                 opened=opened,
                 closed=closed,
                 profit_abs=float(t["profit_abs"]),
@@ -715,9 +720,16 @@ def _first_date(datadir: Path, pairs: Iterable[str]) -> datetime:
 
 
 def _r_rows(trades: Sequence[TradeResult]) -> list[dict[str, Any]]:
-    """``{pair, closed, r}`` of every trade with an R; trades without one are left out."""
+    """``{pair, closed, r, regime, volatility}`` of every trade with an R; trades without one
+    are left out."""
     return [
-        {"pair": t.pair, "closed": t.closed.isoformat(), "r": r}
+        {
+            "pair": t.pair,
+            "closed": t.closed.isoformat(),
+            "r": r,
+            "regime": t.regime,
+            "volatility": t.volatility,
+        }
         for t in trades
         if (r := t.r_multiple) is not None
     ]

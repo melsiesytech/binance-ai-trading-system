@@ -18,7 +18,8 @@ import pytest
 from trading_system.domain.enums import RegimeLabel
 from trading_system.domain.research import HoldoutAccess, ResearchTrial
 from trading_system.evidence.gate import GateConfig, load_gate
-from trading_system.evidence.inputs import gate_inputs_from
+from trading_system.evidence.inputs import gate_inputs_from, trades_r
+from trading_system.evidence.regime_cells import cell_trades
 from trading_system.evidence.stats import TradeR, expectancy_lower_bound
 from trading_system.evidence.trials import spec_hash
 from trading_system.integrations.freqtrade import validation as v
@@ -332,7 +333,7 @@ def test_report_schema_2_contains_raw_trades(
     assert len(raw["base"]) == len(raw["stressed"]) == len(raw["holdout_stressed"]) == 19
     assert report["missing_r_share"] == pytest.approx(1 / 20)
     first = raw["base"][0]
-    assert set(first) == {"pair", "closed", "r"}
+    assert set(first) == {"pair", "closed", "r", "regime", "volatility"}
     assert datetime.fromisoformat(first["closed"]).tzinfo is not None
     assert first["r"] == pytest.approx((-0.25 - 2 * v.BASE_SLIPPAGE * 20.0) / 0.25)
     stressed_slip = v.BASE_SLIPPAGE * float(gate_cfg.in_sample.stress_slippage_multiplier)
@@ -832,3 +833,14 @@ def test_markdown_shows_parity_row_without_command_when_measured() -> None:
     md = _md_with_parity({"match_share": 1.0, "expectancy_diff_r": 0.0}, True)
     assert "| parity |" in md
     assert "research parity" not in md
+
+
+def test_r_rows_carry_regime_and_volatility() -> None:
+    labelled = dataclasses.replace(tr(1, 0.5), volatility="HIGH_VOLATILITY")
+    rows = v._r_rows([labelled, tr(2, -0.25, "RANGE"), tr(3, 0.5, risk=0.0)])
+    assert [(r["regime"], r["volatility"]) for r in rows] == [
+        ("TREND_UP", "HIGH_VOLATILITY"),
+        ("RANGE", "UNCERTAIN"),
+    ]
+    assert [t.r for t in trades_r(rows)] == [2.0, -1.0]  # the gate ignores the extra keys
+    assert [c.volatility.value for c in cell_trades(rows)] == ["HIGH_VOLATILITY", "UNCERTAIN"]

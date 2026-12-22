@@ -360,9 +360,16 @@ def _paper_ledger(url: str) -> Ledger:
         item.definition.model_copy(update={"recorded_at": at, "config_version_id": cv.id})
     )
     stamp = RuleStamp(rules_sha256=None, rules_signed=False, gate_thresholds_sha256=None)
-    evidence = [
-        {"strategy_key": "trend-pullback", "regime": regime, "expectancy_r": 2.0, "trades": 100}
+    cells = [
+        {
+            "trend": regime,
+            "volatility": volatility,
+            "mean_r": 2.0,
+            "trades": 100,
+            "lower_bound_r": 2.0,
+        }
         for regime in ("TREND_UP", "BREAKOUT")
+        for volatility in ("LOW_VOLATILITY", "HIGH_VOLATILITY")
     ]
     for step, status in enumerate(
         (StrategyStatus.SCREENED, StrategyStatus.CONFIRMED, StrategyStatus.PAPER), start=1
@@ -378,7 +385,7 @@ def _paper_ledger(url: str) -> Ledger:
             evidence={},
             stamp=stamp,
             event_kind=PROMOTED if promoted else "strategy.advanced",
-            event_payload={"evidence": evidence} if promoted else None,
+            event_payload={"cells": cells} if promoted else None,
             now=at + timedelta(seconds=step),
         )
     return ledger

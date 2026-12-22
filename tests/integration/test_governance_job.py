@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import insert
-from test_promotion_flow import ITEM, SPEC, STAMP, T0, seed, write_report
+from test_promotion_flow import CELLS, ITEM, SPEC, STAMP, T0, seed, write_report
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.decisions import RiskDecision, TradeProposal
@@ -55,7 +55,15 @@ OTHER = "range-reversion"
 ALLOW = load_allowlist(ROOT / "config/freqtrade/pairs.json")
 PAPER_AT = T0 + timedelta(seconds=2)
 H = timedelta(hours=1)
-EVIDENCE = [{"strategy_key": KEY, "regime": "TREND_UP", "expectancy_r": 0.2, "trades": 30}]
+CELL_ROWS = [
+    {
+        "trend": "TREND_UP",
+        "volatility": "LOW_VOLATILITY",
+        "mean_r": 0.2,
+        "trades": 30,
+        "lower_bound_r": 0.1,
+    }
+]
 # what research records on a forward test: gate.yaml's in-sample stress multipliers
 STRESS = {"stress_fee_multiplier": 2.0, "stress_slippage_multiplier": 3.0}
 
@@ -223,7 +231,7 @@ def paper(ledger: Ledger, *, with_reference: bool = True) -> StrategyDefinition:
         evidence={},
         stamp=STAMP,
         event_kind=pr.PROMOTED,
-        event_payload={"evidence": EVIDENCE},
+        event_payload={"cells": CELL_ROWS},
         now=PAPER_AT,
     )
     return new
@@ -400,8 +408,8 @@ def test_signed_open_advances_one_step_per_run(
     assert current(ledger).status is StrategyStatus.PAPER
     event = ledger.latest_event([pr.PROMOTED])
     assert event is not None and event.payload["report"] == report.name
-    # dry-run ranking now uses the stored holdout evidence
-    assert [e.strategy_key for e in pr.evidence_for(ledger, [current(ledger)]).entries] == [KEY]
+    # dry-run ranking now uses the stored regime cells
+    assert {e.strategy_key for e in pr.evidence_for(ledger, [current(ledger)]).entries} == {KEY}
     out = run(ledger, paths, T0 + 4 * H)
     assert out.transitions == []  # nothing further: one step per run, and PAPER is the end
 
@@ -1257,6 +1265,7 @@ def test_owner_promotion_refused_when_paper_appears_before_write(
             T0 + timedelta(days=2),
             stamp=STAMP,
             allowlist=ALLOW,
+            cell_params=CELLS,
         )
     assert current(ledger).status is StrategyStatus.CONFIRMED
 

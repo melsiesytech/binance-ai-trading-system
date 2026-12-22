@@ -407,6 +407,7 @@ class PipelineProposalSource:
                     pair=p,
                     strategy_key=str(r[COL_SELECTED]),
                     regime=RegimeLabel(r["regime_label"]),
+                    volatility=RegimeLabel(r["vol_label"]),
                     regime_confidence=float(r["regime_confidence"]),
                     quote_vol_24h=float(r["quote_vol_24h"]),
                     entry_price=float(r["close"]),
@@ -418,7 +419,7 @@ class PipelineProposalSource:
         return top(rank(candidates, self.current_evidence(now), self._research), self._research)
 
     def current_evidence(self, now: datetime) -> Evidence:
-        """Research: the evidence file. Dry-run: only the holdout evidence stored with the
+        """Research: the evidence file. Dry-run: only the regime cells stored with the
         promotion of each currently PAPER (legacy VALIDATED) strategy (never a file). Status
         alone decides: a SUSPENDED strategy has none, scores ≤ 0 and is never selected; its
         open trades keep their exits."""
@@ -528,6 +529,7 @@ class PipelineProposalSource:
             feature_snapshot_id=features.id,
             model_version_id=self._model_version().id,
             label=RegimeLabel(row["regime_label"]),
+            volatility=RegimeLabel(row["vol_label"]),
             confidence=_d(round(float(row["regime_confidence"]), 6)),
             supporting=_finite_values(evidence_for(row), list(evidence_for(row))),
             valid_until=candle_open + 2 * self._candle,

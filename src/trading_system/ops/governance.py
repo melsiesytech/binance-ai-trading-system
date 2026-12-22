@@ -495,6 +495,9 @@ class _Run:
         if config is None:
             self.notes.append(f"{d.strategy_key}: stays CONFIRMED (config version missing)")
             return
+        rules = self.state.current
+        section = None if rules is None else rules.regime_cells
+        cell_params = None if section is None else section.params()
         try:
             report, digest = read_report(path)
             reasons = check_promotion(
@@ -506,12 +509,21 @@ class _Run:
                 risk.max_drawdown,
                 risk.risk_per_trade,
                 allowlist=self.allowlist(),
+                cell_params=cell_params,
             )
             if reasons:
                 self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {'; '.join(reasons)}")
                 return
             evidence, payload = promotion_record(
-                self.ledger, d, spec, report, digest, path.name, gate, allowlist=self.allowlist()
+                self.ledger,
+                d,
+                spec,
+                report,
+                digest,
+                path.name,
+                gate,
+                allowlist=self.allowlist(),
+                cell_params=cell_params,
             )
         except PromotionRefused as exc:
             self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {exc}")

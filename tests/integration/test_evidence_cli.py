@@ -231,3 +231,46 @@ def test_cli_trials_without_database(
     monkeypatch.chdir(tmp_path)
     assert main(["evidence", "trials"]) == 1
     assert "configuration" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_evidence_cells_cli(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)  # read only: no ledger needed
+    monkeypatch.chdir(tmp_path)
+    rules = config_dir / "intelligence/governance.yaml"
+    shutil.copy(ROOT / "config/intelligence/governance.yaml", rules)
+    rows = [
+        {
+            "pair": "BTC/USDT",
+            "closed": f"2024-{1 + i % 12:02d}-{1 + i % 28:02d}T00:00:00+00:00",
+            "r": -1.0 if i % 3 == 2 else 2.0,
+            "regime": "TREND_UP",
+            "volatility": "LOW_VOLATILITY",
+        }
+        for i in range(60)
+    ]
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps({"trades_r": {"stressed": rows}}))
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    assert main(["evidence", "cells", "--report", str(report)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    (cell,) = out["cells"]
+    assert (cell["trend"], cell["volatility"], cell["trades"]) == ("TREND_UP", "LOW_VOLATILITY", 60)
+    assert cell["group"] == "pooled" and out["tested"] == 0
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+    for bad in ('{"trades_r": {"stressed": [{"pair": "x"}]}}', "{}", "[1]", "{nope"):
+        report.write_text(bad)
+        assert main(["evidence", "cells", "--report", str(report)]) == 1
+        assert set(json.loads(capsys.readouterr().out)) == {"error"}
+    assert main(["evidence", "cells", "--report", str(tmp_path / "missing.json")]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)
+    report.write_text(json.dumps({"trades_r": {"stressed": rows}}))
+    text = rules.read_text()
+    rules.write_text(text[: text.index("\nregime_cells:")] + text[text.index("\nmodels:") :])
+    assert main(["evidence", "cells", "--report", str(report)]) == 1
+    assert "regime_cells" in json.loads(capsys.readouterr().out)["error"]

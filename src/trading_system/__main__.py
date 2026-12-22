@@ -23,6 +23,7 @@ from trading_system.persistence.ledger import Ledger
 if TYPE_CHECKING:
     from trading_system.config.risk import RiskConfig
     from trading_system.evidence.gate import GateConfig, ParityGate
+    from trading_system.evidence.regime_cells import CellParams
     from trading_system.governance.states import RuleStamp
 
 
@@ -201,6 +202,15 @@ def _rule_stamp(ledger: Ledger, config_dir: Path) -> RuleStamp:
     return gr.stamp(gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger), gate)
 
 
+def _cell_params(ledger: Ledger, config_dir: Path) -> CellParams | None:
+    """The ``regime_cells`` section of governance.yaml for ``strategy promote``. The promotion
+    also needs the file signed (``_rule_stamp``). None refuses the promotion."""
+    from trading_system.governance import rules as gr
+
+    rules = gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger).current
+    return None if rules is None or rules.regime_cells is None else rules.regime_cells.params()
+
+
 def _demote(
     ledger: Ledger, key: str, to: Literal["SUSPENDED", "RETIRED"], reason: str, now: datetime
 ) -> dict[str, str]:
@@ -311,6 +321,7 @@ def _strategy(args: argparse.Namespace) -> int:
                 now,
                 stamp=_rule_stamp(ledger, _config_dir()),
                 allowlist=allowlist,
+                cell_params=_cell_params(ledger, _config_dir()),
             )
         else:  # suspend | retire: the same forced demotion as `governance demote`
             to: Literal["SUSPENDED", "RETIRED"] = (
@@ -578,8 +589,37 @@ def _governance(args: argparse.Namespace) -> int:
     return 0
 
 
+def _evidence_cells(report_path: Path, config_dir: Path) -> int:
+    """``evidence cells``: the regime cells a promotion on this report would store, from the
+    current gate.yaml and governance.yaml. Read only; no ledger."""
+    import yaml
+
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance.rules import load_rules
+    from trading_system.strategies import promotion as pr
+
+    intelligence = config_dir / "intelligence"
+    try:
+        cfg = load_gate(intelligence / "gate.yaml")
+        section = load_rules(intelligence / "governance.yaml").regime_cells
+        if section is None:
+            raise ValueError(pr.NO_CELL_RULE)
+        report, _ = pr.read_report(report_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    try:
+        cells = pr.cells_for(report, cfg, section.params())
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as exc:
+        print(json.dumps({"error": f"{pr.NO_CELLS}: {type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps({"cells": cells.to_json(), "alpha": cells.alpha, "tested": cells.tested}))
+    return 0
+
+
 def _evidence(args: argparse.Namespace) -> int:
-    """Gate calibration, the owner's signature, the trial registry and legacy imports.
+    """Gate calibration, the owner's signature, the trial registry, regime cells and legacy
+    imports.
     An unusable gate.yaml or risk file prints a JSON error and exits 1 (as ``validate`` and
     ``strategy promote`` do)."""
     from datetime import timedelta
@@ -600,6 +640,8 @@ def _evidence(args: argparse.Namespace) -> int:
         print(json.dumps({"error": f"gate or risk config unusable: {type(exc).__name__}: {exc}"}))
         return 1
 
+    if args.evidence_command == "cells":
+        return _evidence_cells(args.report, _config_dir())
     if args.evidence_command == "calibrate":
         try:
             cfg = load_gate(gate_path)
@@ -2474,6 +2516,10 @@ def main(argv: list[str] | None = None) -> int:
     sign.add_argument("--result", type=Path, required=True, help="calibration .json report")
     trials = evid_sub.add_parser("trials", help="selecting trials in the registry (JSON)")
     trials.add_argument("--family", default=None)
+    cells = evid_sub.add_parser(
+        "cells", help="the regime cells of a validation report (changes nothing)"
+    )
+    cells.add_argument("--report", type=Path, required=True, help="the report's .json file")
     legacy = evid_sub.add_parser(
         "import-legacy", help="register pre-Phase-8 reports and holdout-log.jsonl"
     )

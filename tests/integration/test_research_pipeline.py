@@ -16,9 +16,16 @@ import pytest
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.decisions import TradeProposal
-from trading_system.domain.enums import DataQualityStatus, OrderSide, PositionStatus, RiskOutcome
+from trading_system.domain.enums import (
+    DataQualityStatus,
+    OrderSide,
+    PositionStatus,
+    RegimeLabel,
+    RiskOutcome,
+)
 from trading_system.domain.execution import Order, Position
 from trading_system.domain.fundamentals import FundamentalAssessment
+from trading_system.domain.intelligence import RegimeClassification
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.integrations.freqtrade import pipeline as pl
 from trading_system.intelligence.fundamentals import (
@@ -645,6 +652,7 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     from trading_system.domain.versions import ConfigVersion
     from trading_system.evidence.gate import load_gate
     from trading_system.evidence.inputs import perturbations
+    from trading_system.evidence.regime_cells import CellParams
     from trading_system.evidence.trials import spec_hash
     from trading_system.governance import owner
     from trading_system.strategies import promotion as pr
@@ -717,6 +725,8 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
                 "pair": f"P{i % 8}/USDT",
                 "closed": (start + timedelta(hours=step_hours * i)).isoformat(),
                 "r": -1.0 if i % 3 == 2 else 2.0,
+                "regime": "TREND_UP",
+                "volatility": "LOW_VOLATILITY",
             }
             for i in range(n)
         ]
@@ -778,10 +788,12 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
         t + timedelta(seconds=2),
         stamp=STAMP,
         allowlist=["BTC/USDT"],
+        cell_params=CellParams(Decimal("0.95"), 30),
     )
     ev = src.current_evidence(t + timedelta(seconds=3))
     assert [e.strategy_key for e in ev.entries] == ["trend-pullback"]
-    assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 30  # type: ignore[union-attr]
+    assert ev.basis == "regime-cells"
+    assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 400  # type: ignore[union-attr]
     assert source(ledger, evidence=file_evidence).current_evidence(t) == file_evidence  # research
     # Status alone decides: a SUSPENDED strategy has no evidence (no entries).
     owner.demote(ledger, "trend-pullback", "SUSPENDED", "test", t + timedelta(seconds=4), STAMP)
@@ -894,3 +906,22 @@ def test_wallet_float_noise_does_not_stop_snapshots(ledger: Ledger) -> None:
         assert isinstance(exponent, int) and exponent >= -18, field
     assert s.fees_paid == Decimal("0.007046520000000001")
     assert abs(s.equity - (w.cash_value + w.positions[0].value)) < Decimal("1e-17")
+
+
+def test_regime_record_carries_volatility(ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> None:
+    ranked: list[Any] = []
+    real = pl.rank
+
+    def spy(candidates: Any, evidence: Evidence, research: bool) -> Any:
+        ranked.extend(candidates)
+        return real(ranked, evidence, research)
+
+    monkeypatch.setattr(pl, "rank", spy)
+    row = first_selected("BTC/USDT", "trend-pullback")
+    src = source(ledger, frames=lone("BTC/USDT"))
+    at = row["date"].to_pydatetime()
+    assert src.decision_for("BTC/USDT", at, at + timedelta(hours=1, seconds=5)) is not None
+    assert row["vol_label"] in ("LOW_VOLATILITY", "HIGH_VOLATILITY", "UNCERTAIN")
+    regime = ledger.latest(RegimeClassification)
+    assert regime is not None and regime.volatility is RegimeLabel(row["vol_label"])
+    assert [c.volatility for c in ranked] == [RegimeLabel(row["vol_label"])]

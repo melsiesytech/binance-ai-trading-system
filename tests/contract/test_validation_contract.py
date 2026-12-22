@@ -11,10 +11,14 @@ import pytest
 
 pytest.importorskip("freqtrade")
 
-from trading_system.domain.enums import RegimeLabel  # noqa: E402
+from trading_system.domain.enums import (
+    VOLATILITY_LABELS,
+    RegimeLabel,  # noqa: E402
+)
 from trading_system.domain.research import HoldoutAccess, ResearchTrial  # noqa: E402
 from trading_system.evidence.gate import load_gate  # noqa: E402
 from trading_system.evidence.holdout import HoldoutRefused  # noqa: E402
+from trading_system.evidence.regime_cells import cell_trades
 from trading_system.integrations.freqtrade import validation as v  # noqa: E402
 from trading_system.intelligence.selection import Candidate, load_evidence, rank  # noqa: E402
 from trading_system.persistence.db import make_engine, run_migrations  # noqa: E402
@@ -79,7 +83,7 @@ def test_validate_writes_a_complete_report(
     assert first["schema"] == 2
     assert first["trades_r"]["base"] and first["trades_r"]["stressed"]
     assert first["trades_r"]["holdout_stressed"] is not None
-    assert set(first["trades_r"]["base"][0]) == {"pair", "closed", "r"}
+    assert set(first["trades_r"]["base"][0]) == {"pair", "closed", "r", "regime", "volatility"}
     assert Path(first["daily_r_path"]).is_file()
     assert first["gate_v2"]["verdict"] in {"PASS", "FAIL", "INSUFFICIENT"}
     assert set(first["in_sample_checks"]) == {"all_passed", "passed", "failed"}
@@ -93,7 +97,8 @@ def test_validate_writes_a_complete_report(
     from decimal import Decimal
 
     from trading_system.domain.enums import StrategyStatus
-    from trading_system.strategies.promotion import check_promotion
+    from trading_system.evidence.regime_cells import CellParams
+    from trading_system.strategies.promotion import NO_CELLS, check_promotion
 
     current = registry["trend-pullback"].definition.model_copy(
         update={"status": StrategyStatus.BACKTESTED}
@@ -107,7 +112,9 @@ def test_validate_writes_a_complete_report(
         Decimal("0.05"),
         Decimal("0.0025"),
         allowlist=research_config["exchange"]["pair_whitelist"],
+        cell_params=CellParams(Decimal("0.95"), 30),
     )
+    assert NO_CELLS not in reasons, reasons
     assert not any("malformed" in r or "does not match" in r for r in reasons), reasons
     assert not any("holdout access" in r for r in reasons), reasons
     # a real report holds exactly the expected perturbations, in-range trades, the granted
@@ -159,6 +166,18 @@ def test_validate_writes_a_complete_report(
     )
     assert second["holdout"] is None
     assert load_evidence(out / "evidence.json").basis == "in-sample"
+
+
+def test_validate_rows_have_regime_and_volatility(
+    research_config: dict[str, Any],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    out = v.run_backtest(research_config, "trend-pullback", "20250201-20250312")
+    assert out.trades
+    rows = v._r_rows(out.trades)
+    trades = cell_trades(rows)  # refuses a missing or unknown label
+    assert len(trades) == len(rows) > 0
+    assert {t.volatility for t in trades} & VOLATILITY_LABELS
 
 
 def test_parallel_backtests_give_the_same_report(
