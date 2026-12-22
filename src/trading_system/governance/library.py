@@ -7,7 +7,9 @@ belong to the current spec hash. ``suspensions`` counts that spec's suspensions,
 retirement rule does. ``by_market_state`` is by strategy key. Only selecting trials are
 shown: a perturbed or cost-stress run is not the strategy's result. The dry-run numbers
 are every closed dry-run trade of the spec, over all its periods in PAPER; the suspension
-rule judges only those since the newest entry. A note is one line; a database error is
+rule judges only those since the newest entry. ``cells`` are the regime cells stored with
+the current spec's newest promotion. ``model`` is the current spec's newest trade filter
+that is not RETIRED. A note is one line; a database error is
 named by its type only (its text can hold the query and connection details)."""
 
 from __future__ import annotations
@@ -22,23 +24,31 @@ from typing import Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from trading_system.domain.enums import StrategyStatus
+from trading_system.domain.enums import ModelStatus, StrategyStatus
+from trading_system.domain.events import SystemEvent
 from trading_system.domain.governance import GovernanceEvidence, StrategyTransition
 from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.models import RUNGS, ModelArtefact
 from trading_system.domain.research import ResearchTrial
 from trading_system.evidence.gate import ParityGate
 from trading_system.evidence.inputs import SCHEMA, latest_full_parity, report_spec_hash
 from trading_system.evidence.trials import family_of, selecting_trials
 from trading_system.governance import owner
+from trading_system.governance.adoption import ladder_decision
 from trading_system.governance.decisions import confirm_check
-from trading_system.governance.rules import RuleState
+from trading_system.governance.models import adoption_for
+from trading_system.governance.rules import ModelRule, RuleState
 from trading_system.governance.states import identity
 from trading_system.intelligence.evaluation.ledger_view import trade_outcomes
 from trading_system.intelligence.evaluation.trades import TradeOutcome
+from trading_system.models.registry import model_status
 from trading_system.persistence.ledger import Ledger
+from trading_system.strategies.promotion import PROMOTED
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _NOTE_MAX = 200
+# how far a model is in its life: the tie-break between the rungs of one ladder
+_PROGRESS = (ModelStatus.RESEARCH, ModelStatus.CANDIDATE, ModelStatus.VALIDATED, ModelStatus.ACTIVE)
 
 
 @dataclass(frozen=True)
@@ -62,6 +72,8 @@ class LibraryRow:
     by_market_state: dict[str, dict[str, Any]] = field(default_factory=dict)
     dry_run_trades: int | None = None
     dry_run_mean_r: float | None = None
+    cells: list[dict[str, Any]] | None = None
+    model: dict[str, Any] | None = None
     notes: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
@@ -181,6 +193,87 @@ def _reference_trades(ledger: Ledger, spec: str) -> int | None:
     return None if ref is None else len(ref.trade_rs())
 
 
+def _cells(ledger: Ledger, key: str, spec: str) -> list[dict[str, Any]] | None:
+    """The cells of the newest promotion of any row of ``spec``, or None without one (or
+    when it was recorded without cells). Malformed cells raise."""
+    rows = ledger.recorded_since(StrategyDefinition, _EPOCH, strategy_key=key)
+    same = {str(r.id) for r in rows if identity(ledger, r) == spec}
+    events = ledger.recorded_since(SystemEvent, _EPOCH, kind=PROMOTED)  # newest first
+    event = next((e for e in events if e.payload.get("definition_id") in same), None)
+    cells = None if event is None else event.payload.get("cells")
+    if not cells:
+        return None
+    for cell in cells:
+        bound = cell["lower_bound_r"]
+        names = (cell["trend"], cell["volatility"], cell["group"])
+        if not all(isinstance(n, str) for n in names) or not (
+            bound is None or isinstance(bound, int | float)
+        ):
+            raise ValueError("malformed cell")
+    return [dict(cell) for cell in cells]
+
+
+def _raised_folds(
+    ledger: Ledger, art: ModelArtefact, rule: ModelRule | None, notes: list[str]
+) -> tuple[int | None, bool]:
+    """How many folds the model's rung raised under ``rule``, and whether its ladder adopts
+    that rung. None with a note when that cannot be judged."""
+
+    def unknown(why: str) -> tuple[None, bool]:
+        notes.append(_note(f"model {art.name} {art.version}: raised folds unknown: {why}"))
+        return None, False
+
+    if rule is None:
+        return unknown("no usable models section in governance.yaml")
+    try:
+        adoption = adoption_for(ledger, art)
+        if adoption is None:
+            return unknown("no adoption record names this model")
+        decision = ladder_decision(adoption.folds, rule)
+    except Exception as exc:  # fail soft
+        return unknown(_failure(exc))
+    judged = decision.folds.get(art.rung)
+    if judged is None:
+        return unknown("; ".join(decision.reasons) or "the rung was not judged")
+    return sum(f.raised for f in judged), decision.adopted == art.rung
+
+
+def _model(
+    ledger: Ledger, spec: str, rule: ModelRule | None, notes: list[str]
+) -> dict[str, Any] | None:
+    """The newest trade filter of ``spec`` that is not RETIRED. Between the rungs of one
+    ladder: the furthest in its life, then the adopted one, then the higher rung. An ACTIVE
+    filter that is not the one shown is named in a note."""
+    records = ledger.recorded_since(ModelArtefact, _EPOCH, spec_hash=spec, use="trade_filter")
+    live = [(art, model_status(ledger, art.model_version_id)) for art in records]
+    live = [(art, status) for art, status in live if status is not ModelStatus.RETIRED]
+    if not live:
+        return None
+    newest = max(art.recorded_at for art, _ in live)
+    judged = []
+    for art, status in live:
+        if art.recorded_at != newest:
+            continue
+        why: list[str] = []
+        raised, adopted = _raised_folds(ledger, art, rule, why)
+        order = (_PROGRESS.index(status), adopted, RUNGS.index(art.rung))
+        judged.append((order, art, status, raised, why))
+    _, art, status, raised, why = max(judged, key=lambda j: j[0])
+    notes.extend(why)
+    notes.extend(
+        _note(f"active filter is {other.name} {other.version}, not the model shown")
+        for other, other_status in live
+        if other_status is ModelStatus.ACTIVE and other.id != art.id
+    )
+    return {
+        "name": art.name,
+        "version": art.version,
+        "rung": art.rung,
+        "status": status.value,
+        "raised_folds": raised,
+    }
+
+
 def _row(
     ledger: Ledger,
     key: str,
@@ -188,6 +281,7 @@ def _row(
     validation_dir: Path,
     allowlist: Sequence[str] | None,
     gate: ParityGate | None,
+    model_rule: ModelRule | None,
     outcomes: list[TradeOutcome] | None,
     trials: list[ResearchTrial] | None,
     notes: list[str],
@@ -204,6 +298,7 @@ def _row(
         names = {key, family}
         count = sum(t.family in names for t in trials)
     suspensions = dry = mean = trial = parity = verdict = reference = None
+    cells = model = None
     if spec is not None:
         if history is not None:
             suspensions = sum(
@@ -217,6 +312,8 @@ def _row(
             lambda: _gate_verdict(validation_dir, key, spec, notes),
         )
         reference = _attempt(notes, "reference", lambda: _reference_trades(ledger, spec))
+        cells = _attempt(notes, "regime cells", lambda: _cells(ledger, key, spec))
+        model = _attempt(notes, "model", lambda: _model(ledger, spec, model_rule, notes))
 
         def mine() -> list[float]:
             if outcomes is None:
@@ -247,6 +344,8 @@ def _row(
         or {},
         dry_run_trades=dry,
         dry_run_mean_r=mean,
+        cells=cells,
+        model=model,
         notes=notes,
     )
 
@@ -258,9 +357,12 @@ def library_view(
     *,
     allowlist: Sequence[str] | None,
     parity_gate: ParityGate | None,
+    model_rule: ModelRule | None,
 ) -> list[LibraryRow]:
     """One row per key with a ledger row (or that cannot be read). ``allowlist`` (the full
-    pair allowlist) and ``parity_gate`` are None when unusable: parity is then not judged."""
+    pair allowlist) and ``parity_gate`` are None when unusable: parity is then not judged.
+    ``model_rule`` (the ``models`` section of governance.yaml) is None when missing or
+    unusable: a model's ``raised_folds`` is then None."""
     shared: list[str] = []
     outcomes = _attempt(shared, "closed trades", lambda: trade_outcomes(ledger))
     trials = _attempt(shared, "family trials", lambda: selecting_trials(ledger))  # read once
@@ -272,7 +374,16 @@ def library_view(
             if d is None:
                 continue
             row = _row(
-                ledger, key, d, validation_dir, allowlist, parity_gate, outcomes, trials, notes
+                ledger,
+                key,
+                d,
+                validation_dir,
+                allowlist,
+                parity_gate,
+                model_rule,
+                outcomes,
+                trials,
+                notes,
             )
         except Exception as exc:  # fail soft
             notes.append(_note(f"strategy unreadable: {_failure(exc)}"))

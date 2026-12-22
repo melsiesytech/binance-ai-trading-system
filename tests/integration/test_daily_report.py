@@ -10,6 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from models import modelkit
 from test_ledger import T0, build_chain
 from test_promotion_flow import APPROVED, STAMP, promote, write_report
 from test_promotion_flow import T0 as PROMOTION_T0
@@ -17,8 +18,12 @@ from test_promotion_flow import seed as seed_confirmed
 
 from trading_system.config.safety import SafetySettings
 from trading_system.domain.decisions import RiskCheckResult, RiskDecision
-from trading_system.domain.enums import PositionStatus, RiskOutcome
+from trading_system.domain.enums import ModelStatus, PositionStatus, RiskOutcome
+from trading_system.domain.events import SystemEvent
+from trading_system.governance import models as gm
 from trading_system.governance import owner
+from trading_system.governance.library import LibraryRow
+from trading_system.governance.states import RuleStamp
 from trading_system.ops.alerts import Alerter, CheckState, LogSink
 from trading_system.ops.config import load_ops_config
 from trading_system.ops.report import daily_report, render_markdown, telegram_summary
@@ -186,3 +191,95 @@ def test_report_job_wires_the_library(ledger: Ledger, ledger_url: str, tmp_path:
     [md] = (tmp_path / "daily").glob("*.md")
     text = md.read_text()
     assert "## Governance" in text and "| trend-pullback |" in text
+
+
+def test_daily_report_models_section(ledger: Ledger, tmp_path: Path) -> None:
+    built = modelkit.ladder(ledger, tmp_path / "models", at=T0)
+    art = built.artefacts["linear"]
+    for hours, to in ((1, ModelStatus.CANDIDATE), (25, ModelStatus.RETIRED)):  # 25 h: next day
+        gm.apply_model_transition(
+            ledger,
+            built.versions["linear"],
+            art,
+            to,
+            trigger="rules",
+            rule="model.test",
+            reason="test  reason",
+            evidence={},
+            stamp=RuleStamp(rules_sha256=None, rules_signed=False, gate_thresholds_sha256=None),
+            now=T0 + timedelta(hours=hours),
+        )
+    events = [
+        (1, True, None),
+        (2, False, None),
+        (3, False, None),
+        (4, False, "ArtefactError: gone"),
+        (5, False, "inputs: a model input is missing or not finite"),
+        (6, False, "boom"),
+        (25, True, None),  # next Cairo day
+    ]
+    for hours, kept, fallback in events:
+        ledger.record(
+            SystemEvent(
+                recorded_at=T0 + timedelta(hours=hours),
+                kind="model.filter",
+                payload={"kept": kept, "fallback": fallback},
+            )
+        )
+
+    def build_report(library: list[LibraryRow]) -> str:
+        r = daily_report(
+            ledger,
+            DAY,
+            CAIRO,
+            strategy_keys=[],
+            health={},
+            library=library,
+            governance=OPEN_HEADER,
+            now=T0 + timedelta(hours=12),
+        )
+        assert r.model_filter == {"kept": 1, "vetoed": 2, "blocked": 3}
+        assert [t["to"] for t in r.model_changes] == ["CANDIDATE"]
+        r.to_json()
+        return render_markdown(r)
+
+    pooled = {"group": "pooled", "lower_bound_r": -0.05}
+    row = LibraryRow(
+        key="trend-pullback",
+        cells=[
+            {"trend": "RANGE", "volatility": "LOW_VOLATILITY", **pooled},
+            {
+                "trend": "TREND_UP",
+                "volatility": "LOW_VOLATILITY",
+                "group": "TREND_UP/LOW_VOLATILITY",
+                "lower_bound_r": 0.12,
+            },
+            {"trend": "TREND_UP", "volatility": "HIGH_VOLATILITY", **pooled},
+        ],
+        model={
+            "name": art.name,
+            "version": art.version,
+            "rung": "linear",
+            "status": "CANDIDATE",
+            "raised_folds": None,
+        },
+    )
+    md = build_report([row, LibraryRow(key="other")])
+    assert "## Models today" in md
+    assert (
+        f"- 15:00 trend-pullback {art.name} {art.version}: RESEARCH → CANDIDATE (model.test): "
+        "test reason"
+    ) in md
+    assert "- Model filter: kept 1, vetoed 2, blocked (model failed) 3" in md
+    assert "| TREND_UP/LOW_VOLATILITY +0.120 R; pooled -0.050 R |" in md
+    assert f"| {art.name} {art.version} (linear) CANDIDATE, raised folds n/a |" in md
+    assert md.count("| n/a | n/a |\n") >= 1
+
+
+def test_daily_report_without_models(ledger: Ledger) -> None:
+    r = daily_report(
+        ledger, DAY, CAIRO, strategy_keys=[], health={}, library=[], governance=OPEN_HEADER, now=T0
+    )
+    md = render_markdown(r)
+    assert "- No model changes" in md
+    assert "- Model filter: kept 0, vetoed 0, blocked (model failed) 0" in md

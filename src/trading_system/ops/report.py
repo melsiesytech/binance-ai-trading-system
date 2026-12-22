@@ -13,10 +13,12 @@ from typing import Any
 
 from trading_system.domain.decisions import RiskDecision
 from trading_system.domain.enums import PositionStatus, RiskOutcome
+from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Position
 from trading_system.domain.fundamentals import FundamentalAssessment
 from trading_system.domain.governance import StrategyTransition
 from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
+from trading_system.domain.models import ModelTransition
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.governance.library import LibraryRow
 from trading_system.intelligence.evaluation.ledger_view import outcome_of
@@ -29,6 +31,8 @@ DISCLAIMER = (
     "Results are not evidence of future profit."
 )
 DRY_RUN_WEEKS = 8
+# the event the trading pipeline records when it applies an ACTIVE model to a candidate
+_FILTER_EVENT = "model.filter"
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,8 @@ class DailyReport:
     library: list[dict[str, Any]]
     governance: dict[str, Any]
     transitions: list[dict[str, str]]
+    model_changes: list[dict[str, str]]
+    model_filter: dict[str, int]
     notes: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
@@ -65,6 +71,35 @@ def _bounds(day: date, tz: tzinfo) -> tuple[datetime, datetime]:
 
 def _within(rows: Sequence[Any], end: datetime) -> list[Any]:
     return [r for r in rows if r.recorded_at < end]
+
+
+def _model_changes(ledger: Ledger, start: datetime, end: datetime, tz: tzinfo) -> list[Any]:
+    return [
+        {
+            "time": f"{t.recorded_at.astimezone(tz):%H:%M}",
+            "strategy": t.strategy_key,
+            "model": t.name,
+            "version": t.version,
+            "from": t.from_status.value,
+            "to": t.to_status.value,
+            "rule": t.rule,
+            "reason": " ".join(t.reason.split()),
+        }
+        for t in reversed(_within(ledger.recorded_since(ModelTransition, start), end))
+    ]
+
+
+def _model_filter(ledger: Ledger, start: datetime, end: datetime) -> dict[str, int]:
+    """The day's ``model.filter`` events. A dropped candidate with a ``fallback`` reason was
+    blocked because the model failed (D-95); without one the model vetoed it. Anything but
+    ``kept: true`` counts as dropped."""
+    counts = {"kept": 0, "vetoed": 0, "blocked": 0}
+    for e in _within(ledger.recorded_since(SystemEvent, start, kind=_FILTER_EVENT), end):
+        if e.payload.get("kept") is True:
+            counts["kept"] += 1
+        else:
+            counts["blocked" if e.payload.get("fallback") else "vetoed"] += 1
+    return counts
 
 
 def daily_report(
@@ -167,6 +202,8 @@ def daily_report(
         library=[row.to_json() for row in library],
         governance=dict(governance),
         transitions=transitions,
+        model_changes=_model_changes(ledger, start, end, tz),
+        model_filter=_model_filter(ledger, start, end),
     )
 
 
@@ -206,6 +243,26 @@ def _governance_lines(g: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _regime_cells(cells: Sequence[Mapping[str, Any]] | None) -> str:
+    """``<trend>/<vol> <bound> R`` per cell with its own bound; the pooled cells once."""
+    if not cells:
+        return "n/a"
+    shown: dict[str, str] = {}
+    for c in sorted(cells, key=lambda c: c["group"] == "pooled"):  # pooled last
+        name = "pooled" if c["group"] == "pooled" else f"{c['trend']}/{c['volatility']}"
+        shown[name] = f"{name} {_r(c['lower_bound_r'])}"
+    return "; ".join(shown.values())
+
+
+def _model_text(model: Mapping[str, Any] | None) -> str:
+    if model is None:
+        return "n/a"
+    return (
+        f"{model['name']} {model['version']} ({model['rung']}) {model['status']}, "
+        f"raised folds {_text(model['raised_folds'])}"
+    )
+
+
 def _library_cells(row: Mapping[str, Any]) -> list[str]:
     status = _text(row["status"]) + (" (owner-forced)" if row["owner_forced"] else "")
     trial, parity = row["latest_trial"], row["parity"]
@@ -230,6 +287,8 @@ def _library_cells(row: Mapping[str, Any]) -> list[str]:
         _text(row["gate_verdict"]),
         _text(row["reference_trades"]),
         f"{_text(row['dry_run_trades'])} trades, mean {_r(row['dry_run_mean_r'])}",
+        _regime_cells(row["cells"]),
+        _model_text(row["model"]),
     ]
 
 
@@ -246,6 +305,8 @@ _COLUMNS = (
     "Gate",
     "Reference trades",
     "Dry-run",
+    "Cells",
+    "Model",
 )
 
 
@@ -269,6 +330,20 @@ def _library_lines(rows: Sequence[Mapping[str, Any]]) -> list[str]:
             for state, v in sorted(row["by_market_state"].items())
         ]
     return lines
+
+
+def _model_lines(r: DailyReport) -> list[str]:
+    changes = [
+        f"- {t['time']} {t['strategy']} {t['model']} {t['version']}: {t['from']} → {t['to']} "
+        f"({t['rule']}): {t['reason']}"
+        for t in r.model_changes
+    ]
+    counts = r.model_filter
+    return [
+        *(changes or ["- No model changes"]),
+        f"- Model filter: kept {counts['kept']}, vetoed {counts['vetoed']}, "
+        f"blocked (model failed) {counts['blocked']}",
+    ]
 
 
 def render_markdown(r: DailyReport) -> str:
@@ -321,6 +396,9 @@ def render_markdown(r: DailyReport) -> str:
             ]
             or ["- None"]
         ),
+        "",
+        "## Models today",
+        *_model_lines(r),
         "",
         "## Strategies",
         *(

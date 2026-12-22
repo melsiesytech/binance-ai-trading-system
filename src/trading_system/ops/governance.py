@@ -705,12 +705,16 @@ def library_rows(ledger: Ledger, keys: Sequence[str], paths: GovernancePaths) ->
     except (OSError, ValueError):
         allowlist = None
     gate, _ = _load(load_gate, paths.config_dir / "intelligence" / "gate.yaml", "gate.yaml")
+    rules, _ = _load(
+        gr.load_rules, paths.config_dir / "intelligence" / "governance.yaml", "governance.yaml"
+    )
     return library_view(
         ledger,
         keys,
         paths.reports_dir / "validation",
         allowlist=allowlist,
         parity_gate=None if gate is None else gate.parity,
+        model_rule=None if rules is None else rules.models,
     )
 
 
