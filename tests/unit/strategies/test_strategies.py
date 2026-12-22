@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 from framekit import make_frame
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -211,6 +212,17 @@ def test_regime_mismatch_refused(tmp_path: Path) -> None:
     f = d / "range-reversion.yaml"
     f.write_text(f.read_text().replace("[RANGE]", "[RANGE, TREND_UP]"))
     with pytest.raises(RegistryError):
+        load_registry(d)
+
+
+@pytest.mark.parametrize("label", ["LOW_VOLATILITY", "HIGH_VOLATILITY"])
+def test_supported_regimes_refuse_volatility_labels(tmp_path: Path, label: str) -> None:
+    d = _copy(tmp_path)
+    path = d / "trend-pullback.yaml"
+    data = yaml.safe_load(path.read_text())
+    data["supported_regimes"].append(label)
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(RegistryError, match=r"volatility labels are a separate axis \(D-87\)"):
         load_registry(d)
 
 

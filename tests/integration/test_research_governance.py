@@ -130,7 +130,9 @@ def test_research_governance_cli_records_evidence(
         seen.update(pairs=sorted(bases), start=start, end=end, costs=costs)
         t = START + timedelta(days=1)
         return [
-            SimTrade("ETH/USDT", KEY, "TREND_UP", t, t, t, 1.0, 1.0, 0.9, 0.1, 0.5, "stop")
+            SimTrade(
+                "ETH/USDT", KEY, "TREND_UP", "UNCERTAIN", t, t, t, 1.0, 1.0, 0.9, 0.1, 0.5, "stop"
+            )
         ] * 20
 
     monkeypatch.setattr(gov, "one_slot", fake_one_slot)

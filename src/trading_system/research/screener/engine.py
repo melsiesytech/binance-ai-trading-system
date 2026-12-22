@@ -62,6 +62,7 @@ class SimTrade:
     pair: str
     strategy_key: str
     regime: str
+    volatility: str
     signal_at: datetime
     entry_at: datetime
     exit_at: datetime
@@ -324,6 +325,7 @@ def _simulate(
             pair=_pair(base.symbol),
             strategy_key=strategy.key,
             regime=str(cols["regime_label"][i]),
+            volatility=str(cols["vol_label"][i]),
             signal_at=_dt(dates[i]),
             entry_at=_dt(trade.entry_ns),
             exit_at=_dt(dates[exit_row]),

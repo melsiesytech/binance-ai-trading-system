@@ -19,6 +19,10 @@ class RegimeLabel(StrEnum):
     UNCERTAIN = "UNCERTAIN"  # the classifier abstained
 
 
+# The volatility axis: recorded beside the trend label, never a trend label or an entry filter.
+VOLATILITY_LABELS = frozenset({RegimeLabel.LOW_VOLATILITY, RegimeLabel.HIGH_VOLATILITY})
+
+
 class StrategyStatus(StrEnum):
     DRAFT = "DRAFT"
     # Legacy (Phase 6). Stored rows are append-only, so the values stay readable; no
@@ -65,4 +69,5 @@ __all__ = [
     "RegimeLabel",
     "RiskOutcome",
     "StrategyStatus",
+    "VOLATILITY_LABELS",
 ]

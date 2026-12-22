@@ -15,9 +15,16 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
-from trading_system.domain.enums import RegimeLabel, StrategyStatus
+from trading_system.domain.enums import VOLATILITY_LABELS, RegimeLabel, StrategyStatus
 from trading_system.domain.intelligence import StrategyDefinition
 from trading_system.domain.versions import ConfigVersion
 from trading_system.strategies.base import StrategySpec
@@ -62,6 +69,15 @@ class _File(BaseModel):
     status: Literal["DRAFT", "BACKTESTED"]
     enabled: bool
     parameters: dict[str, _Param] = Field(min_length=1)
+
+    @field_validator("supported_regimes")
+    @classmethod
+    def _trend_axis_only(cls, v: list[RegimeLabel]) -> list[RegimeLabel]:
+        if VOLATILITY_LABELS.intersection(v):
+            raise ValueError(
+                "volatility labels are a separate axis (D-87); use a volatility feature condition"
+            )
+        return v
 
 
 @dataclass(frozen=True)

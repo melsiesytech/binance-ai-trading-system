@@ -444,3 +444,10 @@ def test_family_of_fails_closed_without_library(
     monkeypatch.setattr(model, "LIBRARY_DIR", tmp_path / "missing")
     with pytest.raises(FileNotFoundError):
         family_of("trend-pullback")  # never silently the key
+
+
+@pytest.mark.parametrize("label", ["LOW_VOLATILITY", "HIGH_VOLATILITY"])
+def test_market_state_refuses_volatility_labels(label: str) -> None:
+    raw = _raw()
+    raw["market_state"]["regimes"] = [*raw["market_state"]["regimes"], label]
+    _refused(raw, "volatility labels are a separate axis \\(D-87\\)")

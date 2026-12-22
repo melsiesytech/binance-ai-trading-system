@@ -1,6 +1,8 @@
-# Regime ruleset regime-rules 1.0.0 thresholds (AI_INTELLIGENCE_SPECIFICATION.md).
+# Regime ruleset regime-rules 1.1.0 thresholds (AI_INTELLIGENCE_SPECIFICATION.md).
 # All values are PROVISIONAL (Claude Code recommendation, Phase 5); calibrate with the
 # validation reports. Changes need owner review and bump the ruleset version.
+# 1.1.0 adds the volatility axis (vol_rank_window, vol_high_above): provisional, owner review
+# on merge.
 min_confidence: "0.6"
 trend_adx_min: "25"
 range_adx_max: "20"
@@ -8,3 +10,5 @@ trend_ema_separation_full: "0.02"   # |EMA50/EMA200 - 1| that gives full confide
 stress_ref_return_z: "3"            # BTC 1h return beyond 3 standard deviations
 stress_own_return_z: "4"            # the pair's own 1h return beyond 4 standard deviations
 min_quote_volume_24h: "5000000"     # USDT traded in the last 24 candles
+vol_rank_window: 720                # 30 days of 1h candles for the ATR% percentile rank
+vol_high_above: "0.5"               # rank above this is HIGH_VOLATILITY, else LOW_VOLATILITY
