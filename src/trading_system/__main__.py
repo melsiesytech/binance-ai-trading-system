@@ -260,6 +260,26 @@ def _strategy(args: argparse.Namespace) -> int:
     return 0
 
 
+def _governance_replay(args: argparse.Namespace) -> int:
+    """``governance replay``: the suspension and retirement rules on synthetic trades. It
+    changes nothing; exit 1 when a target is missed or the rules are unusable."""
+    import yaml
+
+    from trading_system.governance.replay import replay, write_replay
+    from trading_system.governance.rules import load_rules
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    try:
+        rules = load_rules(_config_dir() / "intelligence" / "governance.yaml")
+    except (OSError, ValueError, yaml.YAMLError) as exc:  # this file holds no secrets
+        print(json.dumps({"error": f"governance rules unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+    result = replay(rules, runs=args.runs, seed=args.seed)
+    write_replay(result, args.out)
+    print(json.dumps(result.to_json()))
+    return 0 if result.passed else 1
+
+
 def _governance(args: argparse.Namespace) -> int:
     """``governance status``: the rule set's hash and signature, and why promotion is frozen.
     Read only. Unusable governance rules are a freeze reason; an unusable gate or risk file
@@ -1056,6 +1076,13 @@ def _positive_int(value: str) -> int:
         number = 0
     if number < 1:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return number
+
+
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
     return number
 
 
@@ -2147,6 +2174,12 @@ def main(argv: list[str] | None = None) -> int:
     gov_sub.add_parser(
         "status", help="rules hash, signature and why promotion is frozen (changes nothing)"
     )
+    greplay = gov_sub.add_parser(
+        "replay", help="suspension and retirement on synthetic trades (changes nothing)"
+    )
+    greplay.add_argument("--out", type=Path, default=Path("reports/governance"))
+    greplay.add_argument("--runs", type=_positive_int, help="default: governance.yaml")
+    greplay.add_argument("--seed", type=_non_negative_int, help="default: governance.yaml")
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
     calib = evid_sub.add_parser(
@@ -2336,6 +2369,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "evidence":
         return _evidence(args)
     if args.command == "governance":
+        if args.governance_command == "replay":
+            return _governance_replay(args)
         return _governance(args)
     return 2  # pragma: no cover
 

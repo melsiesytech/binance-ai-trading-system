@@ -106,3 +106,47 @@ def test_governance_status_unreadable_ledger(
     monkeypatch.chdir(tmp_path)
     assert main(["governance", "status"]) == 1
     assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_replay_cli_writes_reports(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "reports"
+    code = main(["governance", "replay", "--out", str(out_dir)])
+    out = json.loads(capsys.readouterr().out)
+    # whether the shipped rules meet their targets is the unit tests' question
+    assert code == (0 if out["passed"] else 1)
+    assert (out["runs"], out["seed"], out["trades_per_run"]) == (100, 0, 312)
+    stem = f"replay-{out['rules_sha256'][:8]}"
+    assert json.loads((out_dir / f"{stem}.json").read_text()) == out
+    assert (out_dir / f"{stem}.md").is_file()
+
+
+def test_replay_cli_exits_zero_on_pass(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = config_dir / "intelligence/governance.yaml"  # the tmp copy: an easy target
+    text = path.read_text()
+    assert "min_detections: 80" in text
+    path.write_text(text.replace("min_detections: 80", "min_detections: 1"))
+    assert main(["governance", "replay", "--out", str(tmp_path / "r")]) == 0
+    assert json.loads(capsys.readouterr().out)["passed"] is True
+
+
+def test_replay_cli_reduced_runs_and_failure(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 5 runs can never reach the 80 detections of the shipped targets
+    args = ["governance", "replay", "--out", str(tmp_path / "r"), "--runs", "5", "--seed", "2"]
+    assert main(args) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert (out["runs"], out["seed"], out["passed"]) == (5, 2, False)
+
+
+def test_replay_cli_unusable_rules(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (config_dir / "intelligence/governance.yaml").write_text("screen: {}\n")
+    assert main(["governance", "replay", "--out", str(tmp_path / "r")]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)
+    assert not (tmp_path / "r").exists()
