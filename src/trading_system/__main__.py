@@ -259,6 +259,50 @@ def _strategy(args: argparse.Namespace) -> int:
     return 0
 
 
+def _governance(args: argparse.Namespace) -> int:
+    """``governance status``: the rule set's hash and signature, and why promotion is frozen.
+    Read only. Unusable governance rules are a freeze reason; an unusable gate or risk file
+    or ledger is an error (exit 1)."""
+    from trading_system.config.risk import load_risk_config
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance import rules as gr
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.risk import controls
+
+    config_dir = _config_dir()
+    try:
+        gate = load_gate(config_dir / "intelligence" / "gate.yaml")
+        risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
+    except Exception as exc:  # these files hold no secrets
+        print(json.dumps({"error": f"gate or risk config unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        state = gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger)
+        kill_switch = controls.emergency_stop_active(ledger)
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"ledger unreadable: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    frozen = gr.freeze_reasons(state, gate, risk.max_drawdown, risk.risk_per_trade, kill_switch)
+    print(
+        json.dumps(
+            {
+                "rules_sha256": gr.stamp(state, gate).rules_sha256,
+                "signed": state.signed,
+                "frozen": frozen,
+                "kill_switch": kill_switch,
+                "gate_signed": gate.owner_approved,
+            }
+        )
+    )
+    return 0
+
+
 def _evidence(args: argparse.Namespace) -> int:
     """Gate calibration, the owner's signature, the trial registry and legacy imports.
     An unusable gate.yaml or risk file prints a JSON error and exits 1 (as ``validate`` and
@@ -1818,6 +1862,11 @@ def main(argv: list[str] | None = None) -> int:
                 default=None,
                 help="window in days (default: ops.yaml, 30)",
             )
+    gov = sub.add_parser("governance", help="autonomous governance rules (Phase 11)")
+    gov_sub = gov.add_subparsers(dest="governance_command", required=True)
+    gov_sub.add_parser(
+        "status", help="rules hash, signature and why promotion is frozen (changes nothing)"
+    )
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
     calib = evid_sub.add_parser(
@@ -1985,6 +2034,8 @@ def main(argv: list[str] | None = None) -> int:
         return _fundamentals(args)
     if args.command == "evidence":
         return _evidence(args)
+    if args.command == "governance":
+        return _governance(args)
     return 2  # pragma: no cover
 
 

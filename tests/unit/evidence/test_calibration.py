@@ -458,3 +458,13 @@ def test_calibration_inputs_carry_passing_parity() -> None:
         inputs = build()
         n = len(inputs.in_sample)
         assert inputs.parity == ParityResult(n, n, n, 1.0, 0.0, 0.0, 0.0, [], [])
+
+
+def test_set_hash_line_other_fields(tmp_path: Path) -> None:
+    path = tmp_path / "other.yaml"
+    path.write_text("# kept\napproved_sha256: null\nx: 1\n")
+    set_hash_line(path, "approved_sha256", "c" * 64, fields=("approved_sha256",))
+    assert path.read_text() == f"# kept\napproved_sha256: {'c' * 64}\nx: 1\n"
+    with pytest.raises(ValueError, match="hash field"):
+        set_hash_line(path, "calibration_sha256", "c" * 64, fields=("approved_sha256",))
+    assert calibration._stored_result is calibration.stored_result

@@ -1,0 +1,90 @@
+"""`governance status`: it reads and reports; it changes nothing."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from trading_system.__main__ import main
+from trading_system.integrations.freqtrade import launch
+from trading_system.persistence.db import make_engine, run_migrations
+from trading_system.persistence.ledger import Ledger
+from trading_system.risk import controls
+
+ROOT = Path(__file__).resolve().parents[2]
+FILES = ("intelligence/governance.yaml", "intelligence/gate.yaml", "risk/provisional.yaml")
+
+
+@pytest.fixture
+def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    cfg = tmp_path / "config"
+    (cfg / "intelligence").mkdir(parents=True)
+    (cfg / "risk").mkdir()
+    for name in FILES:
+        shutil.copy(ROOT / "config" / name, cfg / name)
+    monkeypatch.setattr(launch, "CONFIG_DIR", cfg)
+    return cfg
+
+
+@pytest.fixture
+def url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    url = f"sqlite:///{tmp_path / 'ledger.db'}"
+    run_migrations(url)
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.chdir(tmp_path)  # no .env
+    return url
+
+
+def test_governance_status_reports_frozen(
+    config_dir: Path, url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = {name: (config_dir / name).read_text() for name in FILES}
+    assert main(["governance", "status"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert set(out) == {"rules_sha256", "signed", "frozen", "kill_switch", "gate_signed"}
+    assert len(out["rules_sha256"]) == 64
+    assert (out["signed"], out["kill_switch"], out["gate_signed"]) == (False, False, False)
+    assert len(out["frozen"]) == 3
+    assert {name: (config_dir / name).read_text() for name in FILES} == before
+
+    engine = make_engine(url)
+    controls.set_emergency_stop(Ledger(engine), True, "test", datetime.now(UTC))
+    engine.dispose()
+    assert main(["governance", "status"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["kill_switch"] is True and out["frozen"][-1] == "kill switch is on"
+
+
+def test_governance_status_unusable_rules_is_a_freeze_reason(
+    config_dir: Path, url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (config_dir / "intelligence/governance.yaml").unlink()
+    assert main(["governance", "status"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["rules_sha256"] is None
+    assert out["frozen"][0].startswith("governance rules unusable: ")
+
+
+@pytest.mark.parametrize("name", ["intelligence/gate.yaml", "risk/provisional.yaml"])
+def test_governance_status_configuration_error(
+    config_dir: Path, url: str, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (config_dir / name).unlink()
+    assert main(["governance", "status"]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_governance_status_unreadable_ledger(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'empty.db'}")  # no schema
+    monkeypatch.chdir(tmp_path)
+    assert main(["governance", "status"]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)
