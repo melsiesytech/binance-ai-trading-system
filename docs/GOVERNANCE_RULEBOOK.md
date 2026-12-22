@@ -6,8 +6,8 @@ The state machine is an owner decision (spec 6.5). Every value is a recommendati
 
 ```
 rulebook_version: 1
-governance_code_version: 11.0
-rules_sha256: 43f01ad2fb949fa523f0fed3f4a8304e8c08e30cf0ed9d754f9d5d927bf01588
+governance_code_version: 12.0
+rules_sha256: 7db409f27c24ba5ee76b0ffca66c003cd9ce95891563ce68bd9a2f32af87324e
 gate_thresholds_sha256: f7c241c33a9b385d47a941ee11839de27b4a1f6763b81259d5873579e81c9318
 gate_code_version: 10.0
 calibration_file: none
@@ -129,6 +129,40 @@ What the replay of synthetic trades must show before the rules can be signed.
 - 80 — at least 80 decaying runs are detected — 6.5: the suspension rule must catch decay (`governance.replay.min_detections`)
 - 10 — at most 10 stable runs are suspended — 6.5: the suspension rule must not stop strategies that work (`governance.replay.max_false_suspensions`)
 
+## Regime cells (6.6)
+
+Which regimes (trend and volatility) a strategy's expectancy is kept apart for, from in-sample trades at stressed costs.
+
+- 0.95 — a regime cell keeps its own expectancy only if it differs from the other cells at confidence 0.95, Holm-corrected across the strategy's cells; otherwise it is merged — 6.6: a regime distinction must be shown, not assumed (`governance.regime_cells.confidence`)
+- 30 — a cell is tested only with at least 30 in-sample trades in it and in the other cells — 6.6, recommendation: a few trades cannot show a difference (`governance.regime_cells.min_cell_trades`)
+- Merged cells share one expectancy. Ranking uses the lower bound of the cell's group, never the point estimate.
+
+## Models (6.6)
+
+A model is a trade filter. It moves RESEARCH -> CANDIDATE -> VALIDATED -> ACTIVE on the adoption test, recomputed from raw trades.
+
+- 4 — a model ladder is judged on 4 walk-forward folds — 6.6: the model is tested period by period, out of sample (`governance.models.folds`)
+- 3 — a model is adopted only if it raises the out-of-sample expectancy lower bound in at least 3 folds — 6.6: provisional, one good period is not evidence (`governance.models.min_folds_improved`)
+- 168 — 168 hours are left out between each training range and its test fold — 6.6: purged and embargoed splits, so that training does not see the test (`governance.models.embargo_hours`)
+- 30 — a fold counts only if the model keeps at least 30 trades in it — 6.6, recommendation: a model that keeps almost nothing is not judged on the rest (`governance.models.min_fold_trades`)
+- 0.80 — the out-of-sample lower bound is one-sided at confidence 0.80 — 6.6: as the gate's holdout bound (`governance.models.lower_bound_confidence`)
+- 2000 — each bound uses 2000 bootstrap samples of whole calendar weeks — 6.6: the same method as the gate's bounds (`governance.models.bootstrap_samples`)
+- 0 — the adoption bootstrap seed is 0 — 6.6: the same trades give the same decision (`governance.models.seed`)
+- 1 — at most 1 model ladder per strategy and in-sample window counts — 6.6, recommendation: training again until a fold looks better is mining (`governance.models.max_ladders_per_window`)
+- 100 — the adoption test itself is calibrated with 100 simulated runs per scenario — 6.6: the same calibration rule as the gate (`governance.models.calibration.runs`)
+- 0 — the adoption calibration seed is 0 — 6.6: the calibration is reproducible (`governance.models.calibration.seed`)
+- 150 — each simulated fold has 150 trades — 6.6, assumption: the sample the claim holds for (`governance.models.calibration.trades_per_fold`)
+- 13 — each simulated fold covers 13 weeks — 6.6, assumption: about a quarter (`governance.models.calibration.weeks_per_fold`)
+- 2 — a simulated winning trade is 2 R — 6.6, assumption: a fixed win size (`governance.models.calibration.win_r`)
+- -1 — a simulated losing trade is -1 R — 6.6, assumption: a fixed stop loss (`governance.models.calibration.loss_r`)
+- 0.3 — in the power scenario half the trades have a true edge of plus 0.3 R and half of minus it — 6.6, assumption: a difference a filter could find (`governance.models.calibration.planted_edge_r`)
+- 0.8 — the power scenario's model keeps a good trade with probability 0.8 and a bad one with one minus it — 6.6, assumption: a model with real but imperfect skill (`governance.models.calibration.planted_accuracy`)
+- 0.5 — the null scenario's model keeps each trade at random with probability 0.5 — 6.6, assumption: a model with no skill (`governance.models.calibration.keep_share`)
+- 5 — a model without skill is adopted at most 5 times — 6.6: the adoption test must refuse luck (`governance.models.calibration.max_null_adoptions`)
+- 80 — a model that finds the planted edge is adopted at least 80 times — 6.6: a test that refuses everything proves nothing (`governance.models.calibration.min_power_adoptions`)
+- A model can only veto a candidate: it never adds one and never changes a stop, size or score. Without an ACTIVE model the rules alone decide.
+- Forward model steps need signed rules and open promotion. Retiring a model reduces risk and needs no signature.
+
 ## What always works unsigned
 
 These reduce risk, so they need no signature.
@@ -161,8 +195,15 @@ A calibration counts only for risk max_drawdown 0.05 and risk_per_trade 0.0025.
 - detections 61 < 80
 - false suspensions 58 > 10
 
+### model_adoption_calibration: failing
+
+- models without skill adopted: 12 of 100
+- models that find the planted edge adopted: 96 of 100
+- null adoptions 12 > 5
+
 ## What signing authorises
 
 - Autonomous promotion of strategies up to PAPER, under the governance values (`rules_sha256`) and the gate thresholds as they stand at signing (`gate_thresholds_sha256`, both shown in the header). A change of a governance value, of the governance code version, or of the gate thresholds freezes promotion until the owner signs again.
+- Model status changes under these rules; a model can only veto a candidate.
 - Never LIVE: live trading needs a separate owner authorisation.
 - Nothing about risk limits: no limit is set, changed or approved by this signature.

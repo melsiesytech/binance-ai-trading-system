@@ -128,6 +128,7 @@ def test_trading_path_never_imports_research() -> None:
 
 GOVERNANCE_AND_OPS = {
     "governance/__init__.py",
+    "governance/adoption.py",
     "governance/decisions.py",
     "governance/library.py",
     "governance/owner.py",

@@ -75,13 +75,14 @@ def sign_rules(
     if reasons:
         raise SignRefused(reasons)
 
-    calibration_sha = next(i.sha256 for i in book.evidence if i.name == "gate_calibration")
+    shas = {item.name: item.sha256 for item in book.evidence}
     payload = signed_payload(rules) | {
         "rulebook_sha256": hashlib.sha256(data).hexdigest(),
-        "calibration_file_sha256": calibration_sha,
+        "calibration_file_sha256": shas["gate_calibration"],
         # a passing replay item means the replay ran for exactly these rules
         "replay_rules_sha256": book.rules_sha256,
         "gate_thresholds_sha256": gate_sha,
+        "adoption_calibration_sha256": shas["model_adoption_calibration"],
     }
     _write_signature(path, rules, payload, ledger, now)
     return rules.rules_sha256()

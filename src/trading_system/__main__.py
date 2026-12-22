@@ -362,6 +362,30 @@ def _governance_replay(args: argparse.Namespace) -> int:
     return 0 if result.passed else 1
 
 
+def _governance_adoption_calibration(args: argparse.Namespace) -> int:
+    """``governance adoption-calibration``: the model adoption test on synthetic trades. It
+    changes nothing; exit 1 when a target is missed or the rules are unusable."""
+    import yaml
+
+    from trading_system.governance.adoption import calibrate_adoption, write_adoption
+    from trading_system.governance.rules import load_rules
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    try:
+        rules = load_rules(_config_dir() / "intelligence" / "governance.yaml")
+        result = calibrate_adoption(rules)
+    except (OSError, ValueError, yaml.YAMLError) as exc:  # this file holds no secrets
+        print(json.dumps({"error": f"governance rules unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+    try:
+        write_adoption(result, args.out)
+    except OSError as exc:
+        print(json.dumps({"error": f"cannot write the report: {type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps(result.to_json()))
+    return 0 if result.passed else 1
+
+
 def _governance_rulebook(args: argparse.Namespace) -> int:
     """``governance rulebook``: write the rulebook, or with ``--check`` exit 1 when the file
     differs from a fresh generation. Incomplete evidence is shown in it, not an error."""
@@ -2404,6 +2428,11 @@ def main(argv: list[str] | None = None) -> int:
     greplay.add_argument("--out", type=Path, default=Path("reports/governance"))
     greplay.add_argument("--runs", type=_positive_int, help="default: governance.yaml")
     greplay.add_argument("--seed", type=_non_negative_int, help="default: governance.yaml")
+    gadopt = gov_sub.add_parser(
+        "adoption-calibration",
+        help="the model adoption test on synthetic trades (changes nothing)",
+    )
+    gadopt.add_argument("--out", type=Path, default=Path("reports/governance"))
     gbook = gov_sub.add_parser("rulebook", help="the rules in plain words with their test evidence")
     gbook.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
     gbook.add_argument("--out", type=Path, default=Path("docs/GOVERNANCE_RULEBOOK.md"))
@@ -2622,6 +2651,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "governance":
         if args.governance_command == "replay":
             return _governance_replay(args)
+        if args.governance_command == "adoption-calibration":
+            return _governance_adoption_calibration(args)
         if args.governance_command == "rulebook":
             return _governance_rulebook(args)
         if args.governance_command == "sign":

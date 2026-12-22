@@ -2,9 +2,10 @@
 test evidence for it, generated from the rule files.
 
 The text is a pure function of governance.yaml, gate.yaml, the risk values, an optional
-calibration result and the replay: no clock and no absolute paths, so a committed rulebook
-can be checked against a fresh generation. Evidence is recomputed here, never taken on the
-word of a stored ``passed``. Nothing here changes a status, a signature or a config file."""
+calibration result, the replay and the model adoption calibration: no clock and no absolute
+paths, so a committed rulebook can be checked against a fresh generation. Evidence is
+recomputed here, never taken on the word of a stored ``passed``. Nothing here changes a status,
+a signature or a config file."""
 
 from __future__ import annotations
 
@@ -19,6 +20,11 @@ from typing import Literal
 from trading_system.config.risk import load_risk_config
 from trading_system.evidence.calibration import SignRefused, failed_targets, stored_result
 from trading_system.evidence.gate import GATE_CODE_VERSION, GateConfig, load_gate
+from trading_system.governance.adoption import (
+    AdoptionCalibration,
+    calibrate_adoption,
+    missed_targets,
+)
 from trading_system.governance.replay import ReplayResult, replay
 from trading_system.governance.rules import GOVERNANCE_CODE_VERSION, GovernanceRules, load_rules
 
@@ -38,7 +44,7 @@ class RuleText:
 
 @dataclass(frozen=True)
 class EvidenceItem:
-    name: Literal["gate_calibration", "governance_replay"]
+    name: Literal["gate_calibration", "governance_replay", "model_adoption_calibration"]
     status: Literal["passing", "failing", "missing"]
     lines: list[str]
     sha256: str | None
@@ -380,6 +386,115 @@ RULES: tuple[RuleText, ...] = (
         "at most {value} stable runs are suspended",
         "6.5: the suspension rule must not stop strategies that work",
     ),
+    _g(
+        "regime_cells.confidence",
+        "a regime cell keeps its own expectancy only if it differs from the other cells at "
+        "confidence {value}, Holm-corrected across the strategy's cells; otherwise it is merged",
+        "6.6: a regime distinction must be shown, not assumed",
+    ),
+    _g(
+        "regime_cells.min_cell_trades",
+        "a cell is tested only with at least {value} in-sample trades in it and in the other cells",
+        "6.6, recommendation: a few trades cannot show a difference",
+    ),
+    _g(
+        "models.folds",
+        "a model ladder is judged on {value} walk-forward folds",
+        "6.6: the model is tested period by period, out of sample",
+    ),
+    _g(
+        "models.min_folds_improved",
+        "a model is adopted only if it raises the out-of-sample expectancy lower bound in at "
+        "least {value} folds",
+        "6.6: provisional, one good period is not evidence",
+    ),
+    _g(
+        "models.embargo_hours",
+        "{value} hours are left out between each training range and its test fold",
+        "6.6: purged and embargoed splits, so that training does not see the test",
+    ),
+    _g(
+        "models.min_fold_trades",
+        "a fold counts only if the model keeps at least {value} trades in it",
+        "6.6, recommendation: a model that keeps almost nothing is not judged on the rest",
+    ),
+    _g(
+        "models.lower_bound_confidence",
+        "the out-of-sample lower bound is one-sided at confidence {value}",
+        "6.6: as the gate's holdout bound",
+    ),
+    _g(
+        "models.bootstrap_samples",
+        "each bound uses {value} bootstrap samples of whole calendar weeks",
+        "6.6: the same method as the gate's bounds",
+    ),
+    _g(
+        "models.seed",
+        "the adoption bootstrap seed is {value}",
+        "6.6: the same trades give the same decision",
+    ),
+    _g(
+        "models.max_ladders_per_window",
+        "at most {value} model ladder per strategy and in-sample window counts",
+        "6.6, recommendation: training again until a fold looks better is mining",
+    ),
+    _g(
+        "models.calibration.runs",
+        "the adoption test itself is calibrated with {value} simulated runs per scenario",
+        "6.6: the same calibration rule as the gate",
+    ),
+    _g(
+        "models.calibration.seed",
+        "the adoption calibration seed is {value}",
+        "6.6: the calibration is reproducible",
+    ),
+    _g(
+        "models.calibration.trades_per_fold",
+        "each simulated fold has {value} trades",
+        "6.6, assumption: the sample the claim holds for",
+    ),
+    _g(
+        "models.calibration.weeks_per_fold",
+        "each simulated fold covers {value} weeks",
+        "6.6, assumption: about a quarter",
+    ),
+    _g(
+        "models.calibration.win_r",
+        "a simulated winning trade is {value} R",
+        "6.6, assumption: a fixed win size",
+    ),
+    _g(
+        "models.calibration.loss_r",
+        "a simulated losing trade is {value} R",
+        "6.6, assumption: a fixed stop loss",
+    ),
+    _g(
+        "models.calibration.planted_edge_r",
+        "in the power scenario half the trades have a true edge of plus {value} R and half of "
+        "minus it",
+        "6.6, assumption: a difference a filter could find",
+    ),
+    _g(
+        "models.calibration.planted_accuracy",
+        "the power scenario's model keeps a good trade with probability {value} and a bad one "
+        "with one minus it",
+        "6.6, assumption: a model with real but imperfect skill",
+    ),
+    _g(
+        "models.calibration.keep_share",
+        "the null scenario's model keeps each trade at random with probability {value}",
+        "6.6, assumption: a model with no skill",
+    ),
+    _g(
+        "models.calibration.max_null_adoptions",
+        "a model without skill is adopted at most {value} times",
+        "6.6: the adoption test must refuse luck",
+    ),
+    _g(
+        "models.calibration.min_power_adoptions",
+        "a model that finds the planted edge is adopted at least {value} times",
+        "6.6: a test that refuses everything proves nothing",
+    ),
 )
 
 # Spec 6.5 order: (heading, what happens, the rule paths of the section, further rules that
@@ -463,6 +578,28 @@ _SECTIONS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("governance.replay.",),
         (),
     ),
+    (
+        "Regime cells (6.6)",
+        "Which regimes (trend and volatility) a strategy's expectancy is kept apart for, from "
+        "in-sample trades at stressed costs.",
+        ("governance.regime_cells.",),
+        (
+            "Merged cells share one expectancy. Ranking uses the lower bound of the cell's "
+            "group, never the point estimate.",
+        ),
+    ),
+    (
+        "Models (6.6)",
+        "A model is a trade filter. It moves RESEARCH -> CANDIDATE -> VALIDATED -> ACTIVE on "
+        "the adoption test, recomputed from raw trades.",
+        ("governance.models.",),
+        (
+            "A model can only veto a candidate: it never adds one and never changes a stop, "
+            "size or score. Without an ACTIVE model the rules alone decide.",
+            "Forward model steps need signed rules and open promotion. Retiring a model "
+            "reduces risk and needs no signature.",
+        ),
+    ),
 )
 
 _UNSIGNED = (
@@ -495,6 +632,7 @@ _SIGNING = (
     "(`gate_thresholds_sha256`, both shown in the header). A change of a governance value, "
     "of the governance code version, or of the gate thresholds freezes promotion until the "
     "owner signs again.",
+    "- Model status changes under these rules; a model can only veto a candidate.",
     "- Never LIVE: live trading needs a separate owner authorisation.",
     "- Nothing about risk limits: no limit is set, changed or approved by this signature.",
 )
@@ -572,11 +710,43 @@ def replay_evidence(result: ReplayResult, rules: GovernanceRules) -> EvidenceIte
     )
 
 
+def adoption_evidence(result: AdoptionCalibration, rules: GovernanceRules) -> EvidenceItem:
+    """Passing only for a full, passed calibration of exactly these rules. The targets are
+    judged again from the counts."""
+    lines = [
+        f"models without skill adopted: {result.null_adoptions} of {result.runs}",
+        f"models that find the planted edge adopted: {result.power_adoptions} of {result.runs}",
+    ]
+    problems: list[str] = []
+    if rules.models is None:
+        problems.append("the rules have no models section")
+    else:
+        target = rules.models.calibration
+        problems += missed_targets(target, result.null_adoptions, result.power_adoptions)
+        if result.runs != target.runs:
+            problems.append(
+                f"the adoption calibration ran {result.runs} runs, the rules require {target.runs}"
+            )
+    if not result.passed and not problems:
+        problems.append("the adoption calibration did not pass")
+    if result.rules_sha256 != rules.rules_sha256():
+        problems.append("the adoption calibration was run for other rules")
+    sha = hashlib.sha256(json.dumps(result.to_json(), sort_keys=True).encode()).hexdigest()
+    status: Literal["passing", "failing"] = "failing" if problems else "passing"
+    return EvidenceItem("model_adoption_calibration", status, lines + problems, sha)
+
+
+def _adoption_item(rules: GovernanceRules) -> EvidenceItem:
+    if rules.models is None:
+        lines = ["the rules have no models section"]
+        return EvidenceItem("model_adoption_calibration", "missing", lines, None)
+    return adoption_evidence(calibrate_adoption(rules), rules)
+
+
 def _complete(evidence: Sequence[EvidenceItem]) -> bool:
     passing = {item.name for item in evidence if item.status == "passing"}
-    return passing == {"gate_calibration", "governance_replay"} and all(
-        item.status == "passing" for item in evidence
-    )
+    needed = {"gate_calibration", "governance_replay", "model_adoption_calibration"}
+    return passing == needed and all(item.status == "passing" for item in evidence)
 
 
 def render(
@@ -625,7 +795,9 @@ def render(
                 continue
             node = values[rule.source]
             for part in rule.path.split("."):
-                node = node[part]
+                node = None if node is None else node[part]
+            if node is None:  # a section the rules lack: signing is refused by its evidence
+                continue
             words = rule.words.format(value=node)
             lines.append(f"- {node} — {words} — {rule.rationale} (`{label}`)")
         lines += [f"- {text}" for text in extra]
@@ -652,14 +824,15 @@ class Rulebook:
 
 
 def build(config_dir: Path, calibration: Path | None) -> Rulebook:
-    """The rulebook of the files in ``config_dir``. Runs the replay. Unusable rule or risk
-    files raise."""
+    """The rulebook of the files in ``config_dir``. Runs the replay and the adoption
+    calibration. Unusable rule or risk files raise."""
     rules = load_rules(config_dir / "intelligence" / "governance.yaml")
     gate = load_gate(config_dir / "intelligence" / "gate.yaml")
     risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
     evidence = [
         calibration_evidence(calibration, gate, risk.max_drawdown, risk.risk_per_trade),
         replay_evidence(replay(rules), rules),
+        _adoption_item(rules),
     ]
     name = None if calibration is None else calibration.name
     text = render(rules, gate, risk.max_drawdown, risk.risk_per_trade, evidence, name)

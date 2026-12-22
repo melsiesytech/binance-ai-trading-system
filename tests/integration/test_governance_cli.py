@@ -118,6 +118,38 @@ def test_governance_status_unreadable_ledger(
     assert "error" in json.loads(capsys.readouterr().out)
 
 
+def test_adoption_cli_writes_reports(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "reports"
+    args = ["governance", "adoption-calibration", "--out", str(out_dir)]
+    code = main(args)
+    out = json.loads(capsys.readouterr().out)
+    # the shipped values miss the null target (tests/unit/governance/test_adoption.py)
+    assert (code, out["passed"], out["runs"], out["seed"]) == (1, False, 100, 0)
+    stem = f"adoption-{out['rules_sha256'][:8]}"
+    assert json.loads((out_dir / f"{stem}.json").read_text()) == out
+    assert "- Result: FAIL" in (out_dir / f"{stem}.md").read_text()
+
+    path = config_dir / "intelligence/governance.yaml"  # the tmp copy: an easy target
+    text = path.read_text()
+    assert "max_null_adoptions: 5" in text
+    path.write_text(text.replace("max_null_adoptions: 5", "max_null_adoptions: 100"))
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["passed"] is True
+
+
+def test_adoption_cli_unusable_rules(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = config_dir / "intelligence/governance.yaml"
+    path.write_text(path.read_text().split("\nmodels:")[0])  # no models section
+    args = ["governance", "adoption-calibration", "--out", str(tmp_path / "r")]
+    assert main(args) == 1
+    assert "models section" in json.loads(capsys.readouterr().out)["error"]
+    assert not (tmp_path / "r").exists()
+
+
 def test_replay_cli_writes_reports(
     config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -201,7 +233,11 @@ def test_committed_rulebook_current(
     assert main(["governance", "rulebook", "--check"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["current"] is True and out["evidence_complete"] is False
-    assert out["evidence"] == {"gate_calibration": "missing", "governance_replay": "failing"}
+    assert out["evidence"] == {
+        "gate_calibration": "missing",
+        "governance_replay": "failing",
+        "model_adoption_calibration": "failing",
+    }
 
 
 def test_rulebook_cli_writes_and_checks(

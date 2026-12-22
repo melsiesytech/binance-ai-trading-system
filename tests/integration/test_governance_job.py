@@ -37,6 +37,7 @@ from trading_system.evidence.trials import spec_hash
 from trading_system.governance import owner, signing
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
+from trading_system.governance.adoption import AdoptionCalibration
 from trading_system.governance.replay import ReplayResult
 from trading_system.governance.states import TransitionRefused, apply_transition
 from trading_system.integrations.freqtrade.guard import load_allowlist
@@ -312,6 +313,10 @@ def _passing_replay(rules: gr.GovernanceRules) -> ReplayResult:
     )
 
 
+def _passing_adoption(rules: gr.GovernanceRules) -> AdoptionCalibration:
+    return AdoptionCalibration(rules.rules_sha256(), 100, 0, 0, 100, True, [])
+
+
 def test_signed_but_gate_unsigned_still_frozen(
     ledger: Ledger,
     paths: gov.GovernancePaths,
@@ -320,6 +325,7 @@ def test_signed_but_gate_unsigned_still_frozen(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(rb, "replay", _passing_replay)
+    monkeypatch.setattr(rb, "calibrate_adoption", _passing_adoption)
     gate_path = config_dir / "intelligence/gate.yaml"
     gate = load_gate(gate_path)
     max_dd, per_trade = _risk(config_dir)

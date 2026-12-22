@@ -14,6 +14,7 @@ import yaml
 
 from trading_system.config.risk import load_risk_config
 from trading_system.evidence.gate import GateConfig, load_gate
+from trading_system.governance import adoption as ad
 from trading_system.governance import rulebook as rb
 from trading_system.governance.replay import ReplayResult, replay
 from trading_system.governance.rules import GovernanceRules, load_rules
@@ -38,6 +39,17 @@ def gate() -> GateConfig:
 @pytest.fixture(scope="module")
 def result(rules: GovernanceRules) -> ReplayResult:
     return replay(rules)
+
+
+@pytest.fixture(scope="module")
+def adopted(rules: GovernanceRules) -> ad.AdoptionCalibration:
+    return ad.calibrate_adoption(rules)
+
+
+def _adoption(rules: GovernanceRules, **changes: Any) -> rb.EvidenceItem:
+    """A calibration that meets every target, then ``changes``."""
+    result = ad.AdoptionCalibration(rules.rules_sha256(), 100, 0, 5, 80, True, [])
+    return rb.adoption_evidence(replace(result, **changes), rules)
 
 
 def _passing(result: ReplayResult) -> ReplayResult:
@@ -131,6 +143,8 @@ def test_sections_follow_the_state_machine(rules: GovernanceRules, gate: GateCon
         "## SUSPENDED to PAPER",
         "## To RETIRED",
         "## Test targets for suspension and retirement",
+        "## Regime cells (6.6)",
+        "## Models (6.6)",
         "## What always works unsigned",
         "## Evidence",
         "## What signing authorises",
@@ -148,6 +162,7 @@ def test_signing_scope_covers_rules_and_gate_thresholds(
         "thresholds freezes promotion until the owner signs again." in signing
     )
     assert "Never LIVE" in signing and "Nothing about risk limits" in signing
+    assert "Model status changes under these rules; a model can only veto a candidate" in signing
 
 
 def test_unsigned_protection_is_limited_to_governance_values(
@@ -179,7 +194,7 @@ def test_missing_calibration_is_incomplete(
         item = _calibration(path, gate)
         assert (item.status, item.sha256) == ("missing", None)
         assert str(tmp_path) not in " ".join(item.lines)
-    evidence = [item, rb.replay_evidence(_passing(result), rules)]
+    evidence = [item, rb.replay_evidence(_passing(result), rules), _adoption(rules)]
     assert "evidence_complete: false" in _render(rules, gate, evidence, None)
 
 
@@ -187,8 +202,12 @@ def test_passing_evidence_is_complete(
     rules: GovernanceRules, gate: GateConfig, result: ReplayResult, tmp_path: Path
 ) -> None:
     path, calibrated = _calibration_file(tmp_path, gate)
-    items = [_calibration(path, calibrated), rb.replay_evidence(_passing(result), rules)]
-    assert [item.status for item in items] == ["passing", "passing"]
+    items = [
+        _calibration(path, calibrated),
+        rb.replay_evidence(_passing(result), rules),
+        _adoption(rules),
+    ]
+    assert [item.status for item in items] == ["passing", "passing", "passing"]
     assert items[0].sha256 is not None and len(items[0].sha256) == 64
     text = _render(rules, calibrated, items, path.name)
     assert "evidence_complete: true" in text
@@ -251,6 +270,63 @@ def test_reduced_replay_runs_fail(rules: GovernanceRules, result: ReplayResult) 
     item = rb.replay_evidence(replace(_passing(result), runs=5), rules)
     assert item.status == "failing"
     assert "the replay ran 5 runs, the rules require 100" in item.lines
+
+
+def test_rulebook_every_leaf_has_text() -> None:
+    documented = {path for source, path in _shipped() if source == "governance"}
+    texts = {rule.path for rule in rb.RULES if rule.source == "governance"}
+    new = {p for p in documented if p.startswith(("regime_cells.", "models."))}
+    assert len(new) == 2 + 8 + 11 and new <= texts
+    assert all("6.6" in r.rationale for r in rb.RULES if r.path in new)
+
+
+def test_rulebook_needs_three_items(
+    rules: GovernanceRules, gate: GateConfig, result: ReplayResult, tmp_path: Path
+) -> None:
+    path, calibrated = _calibration_file(tmp_path, gate)
+    items = [
+        _calibration(path, calibrated),
+        rb.replay_evidence(_passing(result), rules),
+        _adoption(rules),
+    ]
+    for missing in range(3):
+        two = items[:missing] + items[missing + 1 :]
+        assert "evidence_complete: false" in _render(rules, calibrated, two, path.name)
+
+
+def test_adoption_evidence_for_other_rules_fails(rules: GovernanceRules) -> None:
+    item = _adoption(rules, rules_sha256="0" * 64)
+    assert (item.name, item.status) == ("model_adoption_calibration", "failing")
+    assert "the adoption calibration was run for other rules" in item.lines
+
+
+@pytest.mark.parametrize(
+    ("changes", "line"),
+    [
+        ({"runs": 5}, "the adoption calibration ran 5 runs, the rules require 100"),
+        ({"null_adoptions": 6}, "null adoptions 6 > 5"),  # recomputed, not trusted
+        ({"power_adoptions": 79}, "power adoptions 79 < 80"),
+        ({"passed": False}, "the adoption calibration did not pass"),
+    ],
+)
+def test_adoption_evidence_fails(
+    rules: GovernanceRules, changes: dict[str, Any], line: str
+) -> None:
+    item = _adoption(rules, **changes)
+    assert item.status == "failing" and line in item.lines
+
+
+def test_shipped_rules_adoption_evidence_fails(
+    rules: GovernanceRules, adopted: ad.AdoptionCalibration
+) -> None:
+    item = rb.adoption_evidence(adopted, rules)
+    assert item.status == "failing" and "null adoptions 12 > 5" in item.lines
+
+
+def test_rulebook_without_model_sections(rules: GovernanceRules, gate: GateConfig) -> None:
+    old = rules.model_copy(update={"regime_cells": None, "models": None})
+    text = _render(old, gate, [], None)
+    assert "## Models (6.6)" in text and "(`governance.models.folds`)" not in text
 
 
 def test_rules_edit_makes_rulebook_stale(

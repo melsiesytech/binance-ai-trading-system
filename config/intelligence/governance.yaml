@@ -1,5 +1,5 @@
-# Governance rules (Phase 11; spec docs/superpowers/specs/
-# 2026-12-12-autonomous-research-design.md sections 6.4, 6.5 and 6.7).
+# Governance rules (Phase 11; regime cells and models: Phase 12; spec docs/superpowers/specs/
+# 2026-12-12-autonomous-research-design.md sections 6.4, 6.5, 6.6 and 6.7).
 # NOT SIGNED. ALL VALUES ARE PROVISIONAL. approved_sha256 is the owner's signature over every
 # other value in this file plus the governance code version; only the owner writes it, through
 # the CLI, and it counts only together with a `governance.signed` ledger event for the same
@@ -39,3 +39,18 @@ replay:                            # targets the suspension and retirement rules
   max_trades_to_suspend: 100
   min_detections: 80
   max_false_suspensions: 10
+regime_cells:                    # spec 6.6
+  confidence: "0.95"             # differs at 95%, Holm-corrected across the strategy's cells
+  min_cell_trades: 30
+models:                          # spec 6.6 ML track
+  folds: 4
+  min_folds_improved: 3
+  embargo_hours: 168
+  min_fold_trades: 30
+  lower_bound_confidence: "0.80" # out-of-sample bound, as the gate's holdout bound
+  bootstrap_samples: 2000
+  seed: 0
+  max_ladders_per_window: 1
+  calibration: {runs: 100, seed: 0, trades_per_fold: 150, weeks_per_fold: 13, win_r: "2",
+                loss_r: "-1", planted_edge_r: "0.3", planted_accuracy: "0.8",
+                keep_share: "0.5", max_null_adoptions: 5, min_power_adoptions: 80}
