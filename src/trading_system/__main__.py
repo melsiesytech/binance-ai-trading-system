@@ -294,6 +294,7 @@ def _governance(args: argparse.Namespace) -> int:
             {
                 "rules_sha256": gr.stamp(state, gate).rules_sha256,
                 "signed": state.signed,
+                "snapshot_unusable": state.snapshot_unusable,
                 "frozen": frozen,
                 "kill_switch": kill_switch,
                 "gate_signed": gate.owner_approved,

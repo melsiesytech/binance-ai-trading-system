@@ -74,11 +74,15 @@ def _sign_event(
     *,
     digest: str | None = None,
 ) -> None:
-    payload = {
-        "rules_sha256": digest or rules.rules_sha256(),
-        "rules": rules.model_dump(mode="json"),
-    }
+    payload = gr.signed_payload(rules)
+    if digest is not None:
+        payload["rules_sha256"] = digest
     ledger.record(SystemEvent(recorded_at=at, kind=gr.SIGNED, payload=payload))
+
+
+def _unapproved(rules: gr.GovernanceRules) -> gr.GovernanceRules:
+    """As a snapshot holds them: without approved_sha256."""
+    return rules.model_copy(update={"approved_sha256": None})
 
 
 def _approved(tmp_path: Path) -> tuple[Path, gr.GovernanceRules]:
@@ -165,7 +169,7 @@ def test_signed_needs_matching_file_and_ledger_event(tmp_path: Path, ledger: Led
 
     _sign_event(ledger, rules)
     both = gr.rule_state(path, ledger)
-    assert both.signed and both.current == rules and both.signed_snapshot == rules
+    assert both.signed and both.current == rules and both.signed_snapshot == _unapproved(rules)
 
     _file(tmp_path, _shipped())  # event only
     assert not gr.rule_state(path, ledger).signed
@@ -179,22 +183,73 @@ def test_signed_needs_matching_file_and_ledger_event(tmp_path: Path, ledger: Led
     assert not state.signed and state.signed_snapshot == other
 
 
-@pytest.mark.parametrize("tamper", ["value", "shape"])
-def test_tampered_snapshot_ignored(tmp_path: Path, ledger: Ledger, tamper: str) -> None:
+def test_signed_payload_format() -> None:
+    rules = gr.load_rules(RULES_YAML)
+    payload = gr.signed_payload(rules)
+    assert set(payload) == {"rules_sha256", "governance_code_version", "rules"}
+    assert payload["governance_code_version"] == gr.GOVERNANCE_CODE_VERSION
+    assert "approved_sha256" not in payload["rules"]
+    assert payload["rules_sha256"] == rules.rules_sha256()
+    assert gr.snapshot_sha256(payload["rules"], "11.0") == rules.rules_sha256()
+
+
+def test_snapshot_survives_code_upgrade(
+    tmp_path: Path, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path, rules = _approved(tmp_path)
-    stored = rules.model_dump(mode="json")
-    if tamper == "value":
-        stored["suspension"]["min_dry_run_trades"] = 500
+    _sign_event(ledger, rules)
+    monkeypatch.setattr(gr, "GOVERNANCE_CODE_VERSION", "11.1")
+
+    # unchanged values, but the signature is for the old code
+    state = gr.rule_state(path, ledger)
+    assert not state.signed and not state.snapshot_unusable
+    assert _reasons(state)[:-1] == [NOT_SIGNED, NO_EVENT]
+    # writing the new hash into the file does not replace the signed event
+    _approved(tmp_path)
+    state = gr.rule_state(path, ledger)
+    assert not state.signed and _reasons(state)[:-1] == [NO_EVENT]
+
+    loosened = _shipped()
+    loosened["suspension"]["min_dry_run_trades"] = 500
+    _file(tmp_path, loosened)
+    state = gr.rule_state(path, ledger)
+    assert not state.signed and not state.snapshot_unusable
+    assert state.signed_snapshot == _unapproved(rules)
+    assert state.signed_snapshot.suspension.min_dry_run_trades == 20
+
+
+@pytest.mark.parametrize(
+    "damage", ["tampered", "no_version", "not_a_dict", "missing_field", "no_hash"]
+)
+def test_unusable_snapshot(tmp_path: Path, ledger: Ledger, damage: str) -> None:
+    path, rules = _approved(tmp_path)
+    payload = gr.signed_payload(rules)
+    if damage == "tampered":
+        payload["rules"]["suspension"]["min_dry_run_trades"] = 500
+    elif damage == "no_version":
+        del payload["governance_code_version"]
+    elif damage == "not_a_dict":
+        payload["rules"] = None
+    elif damage == "missing_field":  # intact, but the current models require more
+        del payload["rules"]["suspension"]["seed"]
+        payload["rules_sha256"] = gr.snapshot_sha256(payload["rules"], "11.0")
     else:
-        del stored["suspension"]
-    ledger.record(
-        SystemEvent(
-            recorded_at=T0,
-            kind=gr.SIGNED,
-            payload={"rules_sha256": rules.rules_sha256(), "rules": stored},
-        )
-    )
-    assert gr.rule_state(path, ledger).signed_snapshot is None
+        del payload["rules_sha256"]
+    ledger.record(SystemEvent(recorded_at=T0, kind=gr.SIGNED, payload=payload))
+    state = gr.rule_state(path, ledger)
+    assert state.signed_snapshot is None and state.snapshot_unusable and not state.signed
+    assert _reasons(state)[-2] == gr.UNUSABLE_SNAPSHOT  # after the signature reasons, before gate
+
+
+def test_damaged_snapshot_is_not_signed(tmp_path: Path, ledger: Ledger) -> None:
+    """File and event both carry the current hash; only the stored rules are damaged."""
+    path, rules = _approved(tmp_path)
+    payload = gr.signed_payload(rules)
+    payload["rules"]["screen"]["min_trades"] = 1
+    ledger.record(SystemEvent(recorded_at=T0, kind=gr.SIGNED, payload=payload))
+    state = gr.rule_state(path, ledger)
+    assert not state.signed
+    assert _reasons(state) == ["last signed rules unusable: re-sign required", promotion.UNSIGNED]
 
 
 def _reasons(state: gr.RuleState, *, kill: bool = False) -> list[str]:
@@ -204,6 +259,7 @@ def _reasons(state: gr.RuleState, *, kill: bool = False) -> list[str]:
 
 def test_freeze_reasons_today(ledger: Ledger) -> None:
     state = gr.rule_state(RULES_YAML, ledger)
+    assert not state.snapshot_unusable  # nothing was ever signed
     assert _reasons(state) == [NOT_SIGNED, NO_EVENT, promotion.UNSIGNED]
     assert not gr.promotion_open(
         state, load_gate(GATE_YAML), RISK.max_drawdown, RISK.risk_per_trade, False
@@ -244,7 +300,7 @@ def test_unreadable_rules_reason(tmp_path: Path, ledger: Ledger, content: str | 
         path.write_text(content)
     state = gr.rule_state(path, ledger)
     assert state.current is None and state.error and not state.signed
-    assert state.signed_snapshot == rules  # still there for suspension
+    assert state.signed_snapshot == _unapproved(rules)  # still there for suspension
     assert _reasons(state)[0] == f"governance rules unusable: {state.error}"
     assert _reasons(state)[1:] == [promotion.UNSIGNED]
     assert gr.stamp(state, None).rules_sha256 is None

@@ -2,8 +2,9 @@
 
 The rules are signed only when the file's ``approved_sha256`` is the hash of its current
 values and the newest ``governance.signed`` ledger event is for that same hash. That event
-also holds the signed rule set, which suspension and retirement keep using while the file
-is unsigned or unusable. Promotion is open only when ``freeze_reasons`` is empty. Nothing
+(``signed_payload``) also holds the signed rule set and the code version it was signed with,
+which suspension and retirement keep using while the file is unsigned or unusable, also after
+a code upgrade. Promotion is open only when ``freeze_reasons`` is empty. Nothing
 here writes the file or the ledger."""
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -27,6 +29,16 @@ from trading_system.strategies import promotion
 GOVERNANCE_CODE_VERSION = "11.0"
 SIGNED = "governance.signed"
 _APPROVED = "approved_sha256"
+UNUSABLE_SNAPSHOT = "last signed rules unusable: re-sign required"
+
+
+def snapshot_sha256(rules: dict[str, Any], code_version: str) -> str:
+    """The rules hash of a raw rules dict under ``code_version``: sha256 over every value
+    except ``approved_sha256``, plus the version. A stored snapshot is checked with the
+    version it was signed with, not the current one."""
+    block = {key: value for key, value in rules.items() if key != _APPROVED}
+    block["governance_code_version"] = code_version
+    return hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
 
 
 class _Strict(BaseModel):
@@ -92,9 +104,31 @@ class GovernanceRules(_Strict):
     def rules_sha256(self) -> str:
         """sha256 over every value except ``approved_sha256``, plus
         ``GOVERNANCE_CODE_VERSION``."""
-        block = self.model_dump(mode="json", exclude={_APPROVED})
-        block["governance_code_version"] = GOVERNANCE_CODE_VERSION
-        return hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
+        return snapshot_sha256(self.model_dump(mode="json"), GOVERNANCE_CODE_VERSION)
+
+
+def signed_payload(rules: GovernanceRules) -> dict[str, Any]:
+    """The rule part of a ``governance.signed`` event's payload (the signing command may add
+    further keys)."""
+    return {
+        "rules_sha256": rules.rules_sha256(),
+        "governance_code_version": GOVERNANCE_CODE_VERSION,
+        "rules": rules.model_dump(mode="json", exclude={_APPROVED}),
+    }
+
+
+def _snapshot(payload: dict[str, Any]) -> GovernanceRules | None:
+    """The rules stored in a signed event, or None if they do not hash to what the event
+    says under its own code version, or no longer validate."""
+    raw, version = payload.get("rules"), payload.get("governance_code_version")
+    if not isinstance(raw, dict) or not isinstance(version, str):
+        return None
+    if snapshot_sha256(raw, version) != payload.get("rules_sha256"):
+        return None
+    try:
+        return GovernanceRules.model_validate(raw)
+    except ValueError:
+        return None
 
 
 def load_rules(path: Path) -> GovernanceRules:
@@ -104,13 +138,17 @@ def load_rules(path: Path) -> GovernanceRules:
 @dataclass(frozen=True)
 class RuleState:
     """``current``: the file's rules, or None with ``error``. ``signed_snapshot``: the rules
-    stored in the newest ``governance.signed`` event, only if they still hash to what that
-    event says. ``signed``: file and newest event both carry the current hash."""
+    stored in the newest ``governance.signed`` event (``approved_sha256`` is None there), only
+    if intact and still valid. ``signed``: file and newest event both carry the current hash
+    and the snapshot is usable. ``snapshot_unusable``: a signed event exists but its snapshot
+    is not usable. ``signed_sha256``: the hash that event names."""
 
     current: GovernanceRules | None
     error: str | None
     signed_snapshot: GovernanceRules | None
     signed: bool
+    snapshot_unusable: bool
+    signed_sha256: str | None
 
 
 def rule_state(path: Path, ledger: Ledger) -> RuleState:
@@ -123,19 +161,16 @@ def rule_state(path: Path, ledger: Ledger) -> RuleState:
         error = f"{type(exc).__name__}: {exc}"
     event = ledger.latest_event([SIGNED])
     stored_hash = None if event is None else event.payload.get("rules_sha256")
-    snapshot: GovernanceRules | None = None
-    if event is not None:
-        try:
-            stored = GovernanceRules.model_validate(event.payload.get("rules"))
-        except ValueError:
-            pass
-        else:
-            if stored.rules_sha256() == stored_hash:
-                snapshot = stored
+    if not isinstance(stored_hash, str):
+        stored_hash = None
+    snapshot = None if event is None else _snapshot(event.payload)
     signed = (
-        current is not None and current.approved_sha256 == current.rules_sha256() == stored_hash
+        current is not None
+        and snapshot is not None
+        and current.approved_sha256 == current.rules_sha256() == stored_hash
     )
-    return RuleState(current, error, snapshot, signed)
+    unusable = event is not None and snapshot is None
+    return RuleState(current, error, snapshot, signed, unusable, stored_hash)
 
 
 def stamp(state: RuleState, gate: GateConfig | None) -> RuleStamp:
@@ -164,8 +199,10 @@ def freeze_reasons(
             reasons.append(
                 "governance rules not signed (approved_sha256 does not match the current rules)"
             )
-        if state.signed_snapshot is None or state.signed_snapshot.rules_sha256() != current:
+        if state.signed_sha256 != current:
             reasons.append("no governance.signed ledger event for the current rules")
+    if state.snapshot_unusable:
+        reasons.append(UNUSABLE_SNAPSHOT)
     if gate is None or not (
         gate.owner_approved and gate.calibrated_for(risk_max_drawdown, risk_per_trade)
     ):
