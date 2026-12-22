@@ -26,6 +26,7 @@ from trading_system.persistence.ledger import Ledger
 from trading_system.research.ml.config import load_model_training_config
 from trading_system.research.ml.dataset import LabelledTrade, labelled_trades
 from trading_system.research.ml.ladder import LadderRefused, train_ladder
+from trading_system.research.screener.trials import in_sample_end
 
 ROOT = Path(__file__).resolve().parents[3]
 CFG = load_model_training_config(ROOT / "config" / "research" / "models.yaml")
@@ -119,6 +120,13 @@ def test_ladder_refuses_range_into_holdout(ledger: Ledger, models_dir: Path) -> 
     _nothing_recorded(ledger, models_dir)
 
 
+def test_ladder_refuses_end_before_in_sample_end(ledger: Ledger, models_dir: Path) -> None:
+    """One window is the current in-sample end: moving the end back would mine the folds."""
+    with pytest.raises(LadderRefused, match="in-sample end"):
+        _train(ledger, _Spy(), models_dir, end=LIMIT - timedelta(days=7))
+    _nothing_recorded(ledger, models_dir)
+
+
 def test_ladder_without_holdout_anchor_refused(tmp_path: Path, models_dir: Path) -> None:
     url = f"sqlite:///{tmp_path / 'bare.db'}"
     run_migrations(url)
@@ -137,9 +145,11 @@ def test_second_ladder_in_window_refused(ledger: Ledger, models_dir: Path, needs
         _train(ledger, _Spy(), models_dir)
     assert sorted(models_dir.iterdir()) == files
     assert len(ledger.recorded_since(ModelAdoption, EVER)) == 1
-    # another window is another trial: allowed, and the next version of each model
-    earlier = LIMIT - timedelta(days=7)
-    result = _train(ledger, _trades(end=earlier), models_dir, end=earlier)
+    # a later window is another trial: allowed, and the next version of each model
+    later = NOW + timedelta(days=100)
+    end = in_sample_end(ledger, later)
+    assert end > LIMIT
+    result = _train(ledger, _trades(end=end), models_dir, end=end, now=later)
     ids = result.adoption.model_version_ids.values()
     versions = [ledger.get(ModelVersion, uuid.UUID(v)) for v in ids]
     assert [v.version for v in versions if v is not None] == ["2.0.0", "2.0.0"]

@@ -80,6 +80,8 @@ services:
       - ftfund:/freqtrade/user_data/fundamentals
       # curated fundamentals files: edits apply without rebuilding the image
       - ./config/fundamentals:/freqtrade/config/fundamentals:ro
+      # model artefacts the research job writes (Phase 12); read-only here
+      - models:/freqtrade/user_data/models:ro
     ports:
       - "127.0.0.1:8080:8080"
 
@@ -108,6 +110,7 @@ services:
       - ./reports:/freqtrade/reports
       # capture status and disk usage for health checks; read-only
       - marketdata:/freqtrade/user_data/marketdata:ro
+      - models:/freqtrade/user_data/models:ro
 
   # Live book capture (Phase 9): bookTicker summarised per minute and a depth-20 snapshot
   # each minute for the universe pairs, from Binance's PUBLIC market-data stream. No API
@@ -149,6 +152,8 @@ services:
     volumes:
       - marketdata:/freqtrade/user_data/marketdata
       - ./reports:/freqtrade/reports
+      # model artefacts; only this service writes them
+      - models:/freqtrade/user_data/models
 
   # Daily ledger dump (postgres:17's own pg_dump) into ./backups on this computer,
   # verified, 14 kept. Dumps as the app role: it can read everything and change nothing.
@@ -178,3 +183,4 @@ volumes:
   ftdb:
   ftfund:
   marketdata:
+  models:

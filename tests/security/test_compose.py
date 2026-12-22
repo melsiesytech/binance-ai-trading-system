@@ -226,6 +226,7 @@ def test_research_service() -> None:
     assert set(vols) == {
         "marketdata:/freqtrade/user_data/marketdata",
         "./reports:/freqtrade/reports",
+        "models:/freqtrade/user_data/models",
     }
 
 
@@ -291,3 +292,29 @@ def test_research_dockerfile_installs_extra_and_git() -> None:
     assert "/freqtrade/user_data/marketdata" in text  # volume mount point owned by ftuser
     assert 'ENTRYPOINT ["python", "-m", "trading_system"]' in lines
     assert 'CMD ["research", "run"]' in lines
+
+
+MODELS_DIR = "/freqtrade/user_data/models"
+
+
+def test_models_volume_read_only_for_trading() -> None:
+    """Only research writes model artefacts; the trading side reads them read-only, and both
+    images own the mount point so a fresh named volume is writable by research."""
+    data = _compose()
+    services = data["services"]
+    assert "models" in data["volumes"]
+    mounts = {
+        name: [str(v) for v in svc.get("volumes", []) if "models" in str(v)]
+        for name, svc in services.items()
+    }
+    assert {name: found for name, found in mounts.items() if found} == {
+        "research": [f"models:{MODELS_DIR}"],
+        "freqtrade": [f"models:{MODELS_DIR}:ro"],
+        "ops": [f"models:{MODELS_DIR}:ro"],
+    }
+    for name in ("Dockerfile", "Dockerfile.research"):
+        lines = _instructions(name).splitlines()
+        mkdir = next(i for i, x in enumerate(lines) if x.startswith("RUN mkdir -p"))
+        assert MODELS_DIR in lines[mkdir].split(), name
+        users = [x for x in lines[:mkdir] if x.startswith("USER")]
+        assert users[-1] == "USER ftuser", name  # created, so owned, by the runtime user

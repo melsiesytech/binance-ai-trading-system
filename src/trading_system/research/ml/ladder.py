@@ -77,7 +77,8 @@ def check_window(
     rule: ModelRule,
     now: datetime,
 ) -> uuid.UUID | None:
-    """Refuse a range that reaches the holdout window or a window that already holds
+    """Refuse a range that does not end at the in-sample end in force at ``now`` (one window:
+    a moved end would mine the folds) or a window that already holds
     ``max_ladders_per_window`` ladders. Reads the ledger only; call it before any data is
     read. Returns the newest ladder of the window (for the write's newest-row check)."""
     for name, moment in (("start", start), ("end", end), ("now", now)):
@@ -92,6 +93,10 @@ def check_window(
     if end > limit:
         raise LadderRefused(
             f"end {end.isoformat()} reaches the holdout window (in-sample ends {limit.isoformat()})"
+        )
+    if end != limit:
+        raise LadderRefused(
+            f"end {end.isoformat()} is not the in-sample end in force ({limit.isoformat()})"
         )
     filters = _window_filters(key, spec, end)
     ladders = ledger.recorded_since(ModelAdoption, _EVER, **filters)

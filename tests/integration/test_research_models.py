@@ -14,8 +14,10 @@ from research.helpers import put_hourly  # pythonpath = tests/unit (pyproject)
 from research.screenkit import save_week
 
 import trading_system.__main__ as cli
+from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.models import ModelAdoption, ModelArtefact, ModelTransition
 from trading_system.evidence.holdout import anchor_end
+from trading_system.governance.states import RuleStamp, apply_transition
 from trading_system.models.artefact import MODELS_DIR_ENV
 from trading_system.models.inputs import MODEL_FEATURES
 from trading_system.persistence.db import make_engine, run_migrations
@@ -25,6 +27,8 @@ from trading_system.research.ml import dataset as dataset_module
 from trading_system.research.ml.dataset import LabelledTrade
 from trading_system.research.screener import data as data_module
 from trading_system.research.universe import select as select_module
+from trading_system.strategies import registry as registry_module
+from trading_system.strategies.registry import load_registry
 
 START = datetime(2025, 1, 6, tzinfo=UTC)
 NOW = datetime(2025, 9, 1, 12, tzinfo=UTC)  # holdout window starts 2025-03-03
@@ -141,3 +145,46 @@ def test_unknown_strategy_is_refused(env: tuple[Ledger, Path, Path], capsys: Any
     _, root, _ = env
     code, out = _run(capsys, root, "train", "--strategy", "nope", "--now", NOW.isoformat())
     assert code == 1 and "unknown strategy" in out["refused"]
+
+
+def test_models_job_uses_the_cli_path(
+    env: tuple[Ledger, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The research service's job trains through the same code as the command, over
+    ``[history_from, in_sample_end(now))``."""
+    ledger, root, models = env
+    config_dir = Path(__file__).resolve().parents[2] / "config"
+    item = load_registry(config_dir / "strategies", START)[KEY]
+    ledger.record(item.config_version)
+    row = ledger.record(item.definition)
+    for hours, to in enumerate((StrategyStatus.SCREENED, StrategyStatus.CONFIRMED), 1):
+        row = apply_transition(
+            ledger,
+            row,
+            to,
+            trigger="rules",
+            rule="test.rule",
+            reason="test",
+            evidence={},
+            stamp=RuleStamp(None, False, None),
+            event_kind="strategy.changed",
+            now=START + timedelta(hours=hours),
+        )[0]
+    seen: dict[str, datetime] = {}
+
+    def fake(bases: Any, strategy: Any, params: Any, costs: Any, start: datetime,
+             end: datetime, fundamentals: Any) -> list[LabelledTrade]:  # fmt: skip
+        seen.update(start=start, end=end)
+        return _synthetic()
+
+    monkeypatch.setattr(dataset_module, "labelled_trades", fake)
+    monkeypatch.setattr(data_module, "load_bases", lambda *a, **k: {})
+    monkeypatch.setattr(registry_module, "load_registry", lambda _dir: {KEY: item})
+    job = cli._models_evidence_job(config_dir, ledger, ResearchStore(root))
+    result = job(NOW)
+    assert result.ok and not result.alerts, result.summary
+    adoption = ledger.latest(ModelAdoption, strategy_key=KEY)
+    assert adoption is not None and adoption.data_to == END
+    assert seen == {"start": datetime(2023, 1, 2, tzinfo=UTC), "end": END}
+    assert len(list(models.iterdir())) == 2
+    assert job(NOW).summary == "recorded: nothing"  # once per window

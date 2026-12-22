@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from trading_system.evidence.gate import GateConfig, ParityGate
     from trading_system.evidence.regime_cells import CellParams
     from trading_system.governance.states import RuleStamp
+    from trading_system.research.ml.ladder import LadderResult
 
 
 def _health() -> int:
@@ -2215,7 +2216,7 @@ def _research_models(args: argparse.Namespace, store: Any, config_dir: Path) -> 
         return 1
     ledger, engine = opened
     try:
-        out = _models_train(args, store, config_dir, ledger)
+        result, trades = _models_train(args, store, config_dir, ledger)
     except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
         from trading_system.research.ml.ladder import LadderRefused
 
@@ -2224,15 +2225,21 @@ def _research_models(args: argparse.Namespace, store: Any, config_dir: Path) -> 
         return 1
     finally:
         engine.dispose()
+    out = {
+        "ladder_id": str(result.adoption.ladder_id),
+        "trades": trades,
+        "folds": len(result.adoption.folds),
+        "models": {rung: f"{a.name}@{a.version}" for rung, a in result.artefacts.items()},
+    }
     print(json.dumps(out))
     return 0
 
 
 def _models_train(
     args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger
-) -> dict[str, Any]:
-    """The ladder over the point-in-time universe members, at the gate's stressed costs,
-    over ``[--from or history_from, in_sample_end)``."""
+) -> tuple[LadderResult, int]:
+    """The ladder (and how many labelled trades it was given) over the point-in-time universe
+    members, at the gate's stressed costs, over ``[--from or history_from, in_sample_end)``."""
     from trading_system.evidence.gate import load_gate
     from trading_system.governance.rules import load_rules
     from trading_system.intelligence.regime.rules import load_regime_config
@@ -2295,12 +2302,41 @@ def _models_train(
         models_dir=default_models_dir(),
         now=args.now,
     )
-    return {
-        "ladder_id": str(result.adoption.ladder_id),
-        "trades": len(trades),
-        "folds": len(result.adoption.folds),
-        "models": {rung: f"{a.name}@{a.version}" for rung, a in result.artefacts.items()},
-    }
+    return result, len(trades)
+
+
+def _models_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> Any:
+    """The research service's model job: ``research models train`` for the registry strategies
+    without a ladder for the current in-sample window."""
+    from trading_system.research.service import models_job, under_store_lock
+    from trading_system.strategies.registry import load_registry
+
+    def train(key: str, now: datetime) -> LadderResult:
+        _ledger_target(config_dir, ledger, key)
+        options = argparse.Namespace(
+            strategy=key, start=None, now=now, user_data_dir=Path("user_data")
+        )
+        return _models_train(options, store, config_dir, ledger)[0]
+
+    def run(now: datetime) -> Any:
+        keys = lambda: sorted(load_registry(config_dir / "strategies"))  # noqa: E731
+        return models_job(ledger, keys, train)(now)
+
+    return under_store_lock(store, run)
+
+
+def _ledger_target(config_dir: Path, ledger: Ledger, key: str) -> _ParityTarget:
+    """The registry module of ``key``, refused unless it is still the spec of the ledger row:
+    its evidence would be recorded under another hash and computed again every day."""
+    from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.governance.states import identity
+    from trading_system.research import governance as gov
+
+    target = _registry_target(config_dir, key)
+    row = ledger.latest(StrategyDefinition, strategy_key=key)
+    if row is None or identity(ledger, row) != target.spec_hash:
+        raise gov.EvidenceRefused(f"the registry module of {key} is no longer the ledger's spec")
+    return target
 
 
 FORWARD_EVERY_DAYS = 7
@@ -2311,13 +2347,10 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
     """The research service's daily evidence job: ``research governance reference | forward``
     and ``research parity --strategy`` for the registry strategies that need them."""
     from trading_system.domain.governance import GovernanceEvidence
-    from trading_system.domain.intelligence import StrategyDefinition
     from trading_system.domain.research import ParityCheck
     from trading_system.evidence.gate import load_gate
     from trading_system.governance.rules import load_rules
-    from trading_system.governance.states import identity
     from trading_system.integrations.freqtrade.guard import load_allowlist  # pure Python
-    from trading_system.research import governance as gov
     from trading_system.research.config import load_research_data_config
     from trading_system.research.screener.trials import in_sample_end
     from trading_system.research.service import governance_job, under_store_lock
@@ -2336,19 +2369,8 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
             out=Path("reports"),
         )
 
-    def target_of_row(key: str) -> _ParityTarget:
-        """The registry module, refused unless it is still the spec of the ledger row: its
-        evidence would be recorded under another hash and computed again every day."""
-        target = _registry_target(config_dir, key)
-        row = ledger.latest(StrategyDefinition, strategy_key=key)
-        if row is None or identity(ledger, row) != target.spec_hash:
-            raise gov.EvidenceRefused(
-                f"the registry module of {key} is no longer the ledger's spec"
-            )
-        return target
-
     def reference(key: str, now: datetime) -> GovernanceEvidence:
-        target_of_row(key)
+        _ledger_target(config_dir, ledger, key)
         record: GovernanceEvidence = _reference_run(options(key, now), store, config_dir, ledger)
         return record
 
@@ -2357,7 +2379,7 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
         return record
 
     def parity(key: str, now: datetime) -> ParityCheck:
-        target = target_of_row(key)
+        target = _ledger_target(config_dir, ledger, key)
         data = load_research_data_config(config_dir / "research" / "data.yaml")
         first = data.universe.history_from
         start = datetime(first.year, first.month, first.day, tzinfo=UTC)
@@ -2393,8 +2415,8 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
 
 def _research_run(config_dir: Path) -> int:
     """The research service: weekly universe and archive update jobs (Phase 9), the hypothesis
-    inbox and the governance evidence job. Public market data only; ledger as the app role;
-    alerts to Telegram (send-only) or the log."""
+    inbox, the governance evidence job and the model job. Public market data only; ledger as the
+    app role; alerts to Telegram (send-only) or the log."""
     import os
 
     from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
@@ -2448,6 +2470,7 @@ def _research_run(config_dir: Path) -> int:
         alerter.send,
         inbox=run_inbox,
         governance=_governance_evidence_job(config_dir, ledger, store),
+        models=_models_evidence_job(config_dir, ledger, store),
     )
     _run_service(scheduler)
     return 0
