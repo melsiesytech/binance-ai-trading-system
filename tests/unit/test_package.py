@@ -306,3 +306,51 @@ def test_image_check_rejects_the_research_package_and_llm_sdk(tmp_path: Path) ->
     assert "trading_system.research is importable" in problems
     assert "trading_system.research was imported" in problems
     assert "langchain-core" in problems
+
+
+# --- models (Phase 12): read-only loading on the trading path, training only in research ---
+
+TRAINING_LIBRARIES = {"lightgbm", "sklearn"}
+MODELS_MAY_IMPORT = (
+    "numpy",
+    "pydantic",
+    "trading_system.domain",
+    "trading_system.models",
+    "trading_system.persistence",
+)
+
+
+def test_models_package_imports_no_training_or_research() -> None:
+    """Stdlib, numpy, pydantic and our domain and ledger only: an allow list, so no training
+    library, research code or LLM SDK can come in."""
+    files = list((SRC / "models").rglob("*.py"))
+    assert files
+    offenders = []
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, f"{path}: relative import"
+                names = [node.module or ""]
+            else:
+                continue
+            offenders += [
+                f"{path}:{n}"
+                for n in names
+                if n.split(".")[0] not in sys.stdlib_module_names
+                and not any(n == ok or n.startswith(f"{ok}.") for ok in MODELS_MAY_IMPORT)
+            ]
+    assert offenders == []
+
+
+def test_training_libraries_only_in_research_ml() -> None:
+    ml = SRC / "research" / "ml"
+    offenders = [
+        f"{path}:{n}"
+        for path in SRC.rglob("*.py")
+        if ml not in path.parents
+        for n in _imports(path)
+        if n.split(".")[0] in TRAINING_LIBRARIES
+    ]
+    assert offenders == []
