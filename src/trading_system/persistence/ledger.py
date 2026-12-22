@@ -4,18 +4,20 @@ refuses both (migration 0002).
 * ``record`` writes one record in its own transaction. A trade proposal whose
   idempotency key is already stored is not written again; the stored one is returned.
   A feature snapshot must be dated exactly at its observation's candle close.
+* ``record_all`` writes several records in one transaction, optionally only if a given
+  row is still the newest one (compare-and-append).
 * ``lineage`` rebuilds how a risk decision was reached and refuses partial answers.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, TypeVar
 
-from sqlalchemy import JSON, Engine, Table, and_, insert, or_, select
+from sqlalchemy import JSON, Engine, Table, and_, insert, or_, select, text
 from sqlalchemy.exc import IntegrityError
 
 from trading_system.data.quality import timeframe_delta
@@ -40,6 +42,10 @@ _RENAME: dict[type[Record], dict[str, str]] = {SystemEvent: {"recorded_at": "occ
 
 class LookAheadError(ValueError):
     """A record would use information from after its decision time."""
+
+
+class StaleState(ValueError):
+    """The row a change was based on is no longer the newest one."""
 
 
 class LineageBroken(LookupError):
@@ -115,6 +121,47 @@ class Ledger:
                     return existing  # type: ignore[return-value]
             raise
         return item
+
+    def record_all(
+        self,
+        items: Sequence[Record],
+        *,
+        newest_check: tuple[type[Record], dict[str, Any], uuid.UUID] | None = None,
+    ) -> list[Record]:
+        """Write every item in one transaction, or none.
+
+        ``newest_check`` is (model, filters, id): refuse with ``StaleState`` unless the
+        newest row of ``model`` matching ``filters`` was ``id`` before this write. The
+        filters must name a ``strategy_key``, which is the PostgreSQL advisory lock that
+        serialises concurrent writers. Proposals and feature snapshots have checks of their
+        own and go through ``record``."""
+        for item in items:
+            if isinstance(item, TradeProposal | FeatureSnapshot):
+                raise TypeError(f"{type(item).__name__} must be written with record()")
+        checked = [type(i).model_validate(i.model_dump()) for i in items]
+        rows = [(_table(type(i)), to_row(i)) for i in checked]
+        with self._engine.begin() as conn:
+            if newest_check is not None and self._engine.dialect.name == "postgresql":
+                conn.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                    {"key": newest_check[1]["strategy_key"]},
+                )
+            for table, row in rows:
+                conn.execute(insert(table).values(**row))
+            if newest_check is not None:
+                # Checked after the inserts, leaving them out: on SQLite the first insert
+                # takes the database write lock, so no other writer can commit between
+                # this read and our commit. Raising rolls the inserts back.
+                model, filters, expected = newest_check
+                table = _table(model)
+                query = select(table.c.id).where(table.c.id.not_in([i.id for i in checked]))
+                for name, value in filters.items():
+                    query = query.where(table.c[name] == value)
+                at = table.c[_RENAME.get(model, {}).get("recorded_at", "recorded_at")]
+                query = query.order_by(at.desc(), table.c.id.desc()).limit(1)
+                if conn.execute(query).scalar() != expected:
+                    raise StaleState("status changed meanwhile")
+        return checked
 
     def get(self, model: type[R], record_id: uuid.UUID) -> R | None:
         table = _table(model)

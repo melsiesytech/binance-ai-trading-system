@@ -5,10 +5,20 @@ import uuid
 from pathlib import Path
 
 import pytest
+from alembic import command
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import DBAPIError
+from test_ledger import build_chain
 
-from trading_system.persistence.db import downgrade_base, make_engine, run_migrations
+from trading_system.domain.enums import StrategyStatus
+from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.persistence.db import (
+    alembic_config,
+    downgrade_base,
+    make_engine,
+    run_migrations,
+)
+from trading_system.persistence.ledger import Ledger
 
 
 def _url(tmp_path: Path) -> str:
@@ -162,3 +172,47 @@ def test_hypotheses_table_is_append_only(tmp_path: Path) -> None:
     assert "hypotheses" not in _tables(url)
     run_migrations(url)
     assert "hypotheses" in _tables(url)
+
+
+def test_migration_0008_upgrade_downgrade(ledger_url: str) -> None:
+    cfg = alembic_config(ledger_url)
+    command.downgrade(cfg, "0007")  # round trip on an empty ledger
+    assert "strategy_transitions" not in _tables(ledger_url)
+    assert "governance_evidence" not in _tables(ledger_url)
+    run_migrations(ledger_url)
+    assert {"strategy_transitions", "governance_evidence"} <= set(_tables(ledger_url))
+
+    # a populated ledger: rows in other tables reference strategy_definitions, so the
+    # SQLite table rebuild must keep them
+    command.downgrade(cfg, "0007")
+    engine = make_engine(ledger_url)
+    try:
+        ledger = Ledger(engine)
+        chain = build_chain()
+        old = chain.records()[:-2]
+        for record in old:
+            ledger.record(record)
+        run_migrations(ledger_url)
+        for record in old:
+            assert ledger.get(type(record), record.id) == record
+        with engine.connect() as conn:
+            if engine.dialect.name == "sqlite":
+                assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+                assert conn.execute(text("PRAGMA foreign_key_check")).all() == []
+
+        command.downgrade(cfg, "0007")  # legacy statuses only: allowed, rows kept
+        assert ledger.get(StrategyDefinition, chain.strategy.id) == chain.strategy
+        with pytest.raises(DBAPIError, match="append-only"), engine.begin() as conn:
+            conn.execute(text("DELETE FROM strategy_definitions"))
+        run_migrations(ledger_url)
+
+        paper = chain.strategy.model_copy(
+            update={"id": uuid.uuid4(), "status": StrategyStatus.PAPER}
+        )
+        ledger.record(paper)
+        with pytest.raises(RuntimeError, match="cannot downgrade.*PAPER"):
+            command.downgrade(cfg, "0007")
+        assert ledger.get(StrategyDefinition, paper.id) == paper
+        assert "strategy_transitions" in _tables(ledger_url)
+    finally:
+        engine.dispose()

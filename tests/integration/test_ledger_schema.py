@@ -13,8 +13,10 @@ from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import Engine, insert, inspect, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from test_ledger import build_chain
 
 from trading_system.persistence.db import downgrade_base, make_engine
+from trading_system.persistence.ledger import Ledger
 from trading_system.persistence.models import LEDGER_TABLES, Base
 
 T0 = datetime(2026, 1, 1, 12, tzinfo=UTC)
@@ -32,7 +34,7 @@ def test_all_ledger_tables_exist(engine: Engine) -> None:
     names = set(inspect(engine).get_table_names())
     assert set(LEDGER_TABLES) <= names
     assert "system_events" in LEDGER_TABLES
-    assert len(LEDGER_TABLES) == 21
+    assert len(LEDGER_TABLES) == 23
 
 
 def test_orm_matches_migrated_schema(engine: Engine) -> None:
@@ -182,3 +184,38 @@ def test_enum_checks_in_database_match_domain(engine: Engine) -> None:
                 assert _db_check_values(engine, table.name, str(c.name)) == expected, c.name
                 seen += 1
     assert seen >= 10  # every enum/Literal column
+
+
+NEW_TABLES = ("strategy_transitions", "governance_evidence")
+
+
+def test_new_tables_append_only(ledger_url: str, engine: Engine) -> None:
+    ledger = Ledger(engine)
+    for record in build_chain().records():
+        ledger.record(record)
+    indexes = {i["name"] for t in NEW_TABLES for i in inspect(engine).get_indexes(t)}
+    assert indexes == {
+        "ix_strategy_transitions_strategy_key_recorded_at",
+        "ix_strategy_transitions_spec_hash",
+        "ix_governance_evidence_spec_hash_kind_recorded_at",
+    }
+    for table in NEW_TABLES:
+        for stmt in (f"UPDATE {table} SET id = id", f"DELETE FROM {table}"):  # noqa: S608
+            with pytest.raises(DBAPIError, match="append-only"), engine.begin() as conn:
+                conn.execute(text(stmt))
+        with engine.connect() as conn:
+            assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 1  # noqa: S608
+
+
+def test_strategy_definitions_still_append_only_after_0008(engine: Engine) -> None:
+    ledger = Ledger(engine)
+    for record in build_chain().records():
+        ledger.record(record)
+    for stmt in (
+        "UPDATE strategy_definitions SET status = 'PAPER'",
+        "DELETE FROM strategy_definitions",
+    ):
+        with pytest.raises(DBAPIError, match="append-only"), engine.begin() as conn:
+            conn.execute(text(stmt))
+    guarded = _triggers(engine)
+    assert {("strategy_definitions", "UPDATE"), ("strategy_definitions", "DELETE")} <= guarded

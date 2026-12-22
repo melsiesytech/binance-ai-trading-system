@@ -12,6 +12,13 @@ from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.domain.types import Money, Pair, Ratio, Record, Timeframe, UtcDatetime
 from trading_system.domain.versions import SemVer, Sha256Hex, Slug
 
+# May trade in dry-run when enabled (VALIDATED is the legacy name of PAPER).
+LIVE_STATUSES = frozenset({StrategyStatus.PAPER, StrategyStatus.VALIDATED})
+# Entering one of these is a promotion step: never allowed for a spec that was retired.
+FORWARD_STATUSES = frozenset(
+    {StrategyStatus.SCREENED, StrategyStatus.CONFIRMED, StrategyStatus.PAPER}
+)
+
 
 class InvalidTransition(ValueError):
     """A lifecycle change that the rules do not allow."""
@@ -63,7 +70,7 @@ class StrategyDefinition(Record):
 
     @property
     def eligible(self) -> bool:
-        return self.status is StrategyStatus.VALIDATED and self.enabled
+        return self.status in LIVE_STATUSES and self.enabled
 
 
 _S = StrategyStatus
@@ -77,6 +84,15 @@ ALLOWED_TRANSITIONS: frozenset[tuple[StrategyStatus, StrategyStatus]] = frozense
         (_S.BACKTESTED, _S.RETIRED),
         (_S.VALIDATED, _S.RETIRED),
         (_S.SUSPENDED, _S.RETIRED),
+        (_S.DRAFT, _S.SCREENED),
+        (_S.BACKTESTED, _S.SCREENED),
+        (_S.SCREENED, _S.CONFIRMED),
+        (_S.CONFIRMED, _S.PAPER),
+        (_S.PAPER, _S.SUSPENDED),
+        (_S.SUSPENDED, _S.PAPER),
+        (_S.SCREENED, _S.RETIRED),
+        (_S.CONFIRMED, _S.RETIRED),
+        (_S.PAPER, _S.RETIRED),
     }
 )
 

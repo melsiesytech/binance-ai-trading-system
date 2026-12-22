@@ -112,6 +112,9 @@ def test_enums_exact_values() -> None:
         "DRAFT",
         "BACKTESTED",
         "VALIDATED",
+        "SCREENED",
+        "CONFIRMED",
+        "PAPER",
         "SUSPENDED",
         "RETIRED",
     ]

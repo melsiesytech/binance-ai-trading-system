@@ -103,6 +103,15 @@ ALLOWED = [
     (S.BACKTESTED, S.RETIRED),
     (S.VALIDATED, S.RETIRED),
     (S.SUSPENDED, S.RETIRED),
+    (S.DRAFT, S.SCREENED),
+    (S.BACKTESTED, S.SCREENED),
+    (S.SCREENED, S.CONFIRMED),
+    (S.CONFIRMED, S.PAPER),
+    (S.PAPER, S.SUSPENDED),
+    (S.SUSPENDED, S.PAPER),
+    (S.SCREENED, S.RETIRED),
+    (S.CONFIRMED, S.RETIRED),
+    (S.PAPER, S.RETIRED),
 ]
 
 
@@ -146,6 +155,8 @@ def test_revise_resets_to_draft() -> None:
 
 def test_eligibility() -> None:
     assert _strategy(status=S.VALIDATED).eligible
+    assert _strategy(status=S.PAPER).eligible
+    assert not _strategy(status=S.CONFIRMED).eligible
     assert not _strategy(status=S.VALIDATED, enabled=False).eligible
     assert not _strategy(status=S.DRAFT).eligible
 

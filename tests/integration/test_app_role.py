@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from test_ledger import build_chain
 
 from trading_system.config.safety import load_safety_settings
+from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
+from trading_system.domain.intelligence import StrategyDefinition, transition
 from trading_system.monitoring.health import check_health
 from trading_system.persistence.db import downgrade_base, make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
@@ -37,6 +40,21 @@ def app_url() -> Iterator[str]:
         make_url(PG_URL).set(username=ROLE, password=PASSWORD).render_as_string(hide_password=False)
     )
     downgrade_base(PG_URL)
+
+
+def test_app_role_can_insert_governance_rows(app_url: str) -> None:
+    ledger = Ledger(make_engine(app_url))
+    chain = build_chain()
+    for record in chain.records():
+        ledger.record(record)
+    for record in (chain.transition, chain.governance_evidence):
+        assert ledger.get(type(record), record.id) == record
+    current = chain.strategy
+    stored = ledger.record_all(
+        [transition(current, StrategyStatus.SUSPENDED, current.recorded_at + timedelta(1))],
+        newest_check=(StrategyDefinition, {"strategy_key": current.strategy_key}, current.id),
+    )
+    assert stored
 
 
 def test_app_role_can_insert_and_select(app_url: str) -> None:
