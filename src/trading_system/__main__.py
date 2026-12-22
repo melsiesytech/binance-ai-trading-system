@@ -8,7 +8,7 @@ import json
 import sys
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 from sqlalchemy import Engine
@@ -201,9 +201,67 @@ def _rule_stamp(ledger: Ledger, config_dir: Path) -> RuleStamp:
     return gr.stamp(gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger), gate)
 
 
+def _demote(
+    ledger: Ledger, key: str, to: Literal["SUSPENDED", "RETIRED"], reason: str, now: datetime
+) -> dict[str, str]:
+    """The owner's forced demotion, and the strategy's row afterwards. A suspension of an
+    already SUSPENDED strategy writes no new row, only the force."""
+    from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.governance import owner
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    if to == "RETIRED":
+        print(
+            "RETIRED is permanent for this spec: it can never be promoted again.",
+            file=sys.stderr,
+        )
+    owner.demote(ledger, key, to, reason, now, _rule_stamp(ledger, _config_dir()))
+    row = ledger.latest(StrategyDefinition, strategy_key=key)
+    if row is None:  # unreachable: demote refuses an unknown strategy
+        raise RuntimeError(f"no ledger row for {key}")
+    return {"strategy": row.strategy_key, "version": row.version, "status": row.status.value}
+
+
+def _governance_owner(args: argparse.Namespace) -> int:
+    """``governance kill-switch | demote | release``: the owner's commands. They work signed
+    or unsigned and change no limit."""
+    from trading_system.governance import owner
+    from trading_system.governance.states import TransitionRefused
+    from trading_system.risk import controls
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    now = datetime.now(UTC)
+    try:
+        if args.governance_command == "demote":
+            out = _demote(ledger, args.key, args.to, args.reason, now)
+        else:
+            if args.governance_command == "kill-switch":
+                event = owner.kill_switch(ledger, args.state == "on", args.reason, now)
+            else:
+                event = owner.release(ledger, args.key, args.reason, now)
+            out = {"event": event.kind, "at": event.recorded_at.isoformat()}
+    except TransitionRefused as exc:
+        print(json.dumps({"refused": exc.reasons}))
+        return 1
+    except controls.ControlError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"not written: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps(out))
+    return 0
+
+
 def _strategy(args: argparse.Namespace) -> int:
     """Owner-only strategy status changes; nothing here changes a strategy by itself."""
     from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.governance.states import TransitionRefused
     from trading_system.integrations.freqtrade.launch import _config_dir
     from trading_system.strategies import promotion as pr
     from trading_system.strategies.registry import load_registry
@@ -249,13 +307,13 @@ def _strategy(args: argparse.Namespace) -> int:
                 stamp=_rule_stamp(ledger, _config_dir()),
                 allowlist=allowlist,
             )
-        elif args.strategy_command == "suspend":
-            stamp = _rule_stamp(ledger, _config_dir())
-            row = pr.suspend(ledger, args.key, args.reason, now, stamp=stamp)
-        else:
-            stamp = _rule_stamp(ledger, _config_dir())
-            row = pr.retire(ledger, args.key, args.reason, now, stamp=stamp)
-    except pr.PromotionRefused as exc:
+        else:  # suspend | retire: the same forced demotion as `governance demote`
+            to: Literal["SUSPENDED", "RETIRED"] = (
+                "SUSPENDED" if args.strategy_command == "suspend" else "RETIRED"
+            )
+            print(json.dumps(_demote(ledger, args.key, to, args.reason, now)))
+            return 0
+    except (pr.PromotionRefused, TransitionRefused) as exc:
         print(json.dumps({"refused": exc.reasons}))
         return 1
     finally:
@@ -2315,6 +2373,20 @@ def main(argv: list[str] | None = None) -> int:
         help="one pass of the ops governance job: suspend and retire always, promote only "
         "when signed",
     )
+    gkill = gov_sub.add_parser(
+        "kill-switch", help="owner only: the emergency stop (same as risk emergency-stop)"
+    )
+    gkill.add_argument("state", choices=["on", "off"])
+    gkill.add_argument("--reason", required=True)
+    gdemote = gov_sub.add_parser("demote", help="owner only: force SUSPENDED or RETIRED")
+    gdemote.add_argument("key")
+    gdemote.add_argument("--to", required=True, choices=["SUSPENDED", "RETIRED"])
+    gdemote.add_argument("--reason", required=True)
+    grelease = gov_sub.add_parser(
+        "release", help="owner only: hand an owner-forced suspension back to the rules"
+    )
+    grelease.add_argument("key")
+    grelease.add_argument("--reason", required=True)
     gsign = gov_sub.add_parser("sign", help="owner only: sign the rules on passing evidence")
     gsign.add_argument("--rulebook", type=Path, required=True, help="the current rulebook")
     gsign.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
@@ -2515,6 +2587,8 @@ def main(argv: list[str] | None = None) -> int:
             return _governance_sign(args)
         if args.governance_command == "run-once":
             return _governance_run_once()
+        if args.governance_command in ("kill-switch", "demote", "release"):
+            return _governance_owner(args)
         return _governance(args)
     return 2  # pragma: no cover
 

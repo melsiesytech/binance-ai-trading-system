@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
@@ -43,6 +43,7 @@ from trading_system.evidence.inputs import (
     trades_r,
 )
 from trading_system.evidence.trials import selecting_trials, spec_hash
+from trading_system.governance import owner
 from trading_system.governance.states import RuleStamp, TransitionRefused, apply_transition
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
@@ -345,40 +346,32 @@ def promote(
     )
 
 
+def _demote(
+    ledger: Ledger,
+    key: str,
+    to: Literal["SUSPENDED", "RETIRED"],
+    reason: str,
+    now: datetime,
+    stamp: RuleStamp,
+) -> StrategyDefinition:
+    try:
+        owner.demote(ledger, key, to, reason, now, stamp)
+    except TransitionRefused as exc:
+        raise PromotionRefused(exc.reasons) from exc
+    return _current(ledger, key)
+
+
 def suspend(
     ledger: Ledger, key: str, reason: str, now: datetime, *, stamp: RuleStamp = UNSTAMPED
 ) -> StrategyDefinition:
-    """Forced demotion. The rule ``owner.suspend`` marks it as never to be reinstated
-    automatically."""
-    why = _require_reason(reason)
-    return _change(
-        ledger,
-        _current(ledger, key),
-        StrategyStatus.SUSPENDED,
-        rule="owner.suspend",
-        reason=why,
-        evidence={},
-        stamp=stamp,
-        kind="strategy.suspended",
-        now=now,
-    )
+    """Forced demotion (``governance.owner.demote``); returns the current row."""
+    return _demote(ledger, key, "SUSPENDED", reason, now, stamp)
 
 
 def retire(
     ledger: Ledger, key: str, reason: str, now: datetime, *, stamp: RuleStamp = UNSTAMPED
 ) -> StrategyDefinition:
-    why = _require_reason(reason)
-    return _change(
-        ledger,
-        _current(ledger, key),
-        StrategyStatus.RETIRED,
-        rule="owner.retire",
-        reason=why,
-        evidence={},
-        stamp=stamp,
-        kind="strategy.retired",
-        now=now,
-    )
+    return _demote(ledger, key, "RETIRED", reason, now, stamp)
 
 
 def evidence_for(ledger: Ledger, definitions: list[StrategyDefinition]) -> Evidence:

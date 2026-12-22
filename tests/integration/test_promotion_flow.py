@@ -244,7 +244,7 @@ def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
     suspended = pr.suspend(ledger, "trend-pullback", "drift", T0 + 3 * S)
     assert pr.evidence_for(ledger, [suspended]).entries == ()  # not eligible: no evidence
     change = ledger.latest(StrategyTransition, strategy_key="trend-pullback")
-    assert change is not None and (change.trigger, change.rule) == ("owner", "owner.suspend")
+    assert change is not None and (change.trigger, change.rule) == ("owner", "owner.suspended")
 
     back = ledger.record(transition(suspended, StrategyStatus.PAPER, T0 + 4 * S))
     edited = ledger.record(revise(back, T0 + 5 * S, parameters={"changed": True}))
@@ -382,11 +382,11 @@ def test_unknown_strategy_and_bad_report(ledger: Ledger, tmp_path: Path) -> None
     bad.write_text("{nope")
     with pytest.raises(pr.PromotionRefused, match="not valid JSON"):
         promote(ledger, bad, "x", APPROVED, T0 + S)
-    with pytest.raises(pr.PromotionRefused, match="not allowed"):
+    with pytest.raises(pr.PromotionRefused, match="only PAPER or VALIDATED"):
         pr.suspend(ledger, "trend-pullback", "x", T0 + S)  # DRAFT cannot be suspended
     assert pr.retire(ledger, "trend-pullback", "x", T0 + S).status is StrategyStatus.RETIRED
     change = ledger.latest(StrategyTransition, strategy_key="trend-pullback")
-    assert change is not None and (change.trigger, change.rule) == ("owner", "owner.retire")
+    assert change is not None and (change.trigger, change.rule) == ("owner", "owner.retired")
 
 
 def test_missing_config_version_refuses(ledger: Ledger, tmp_path: Path) -> None:
@@ -471,7 +471,7 @@ def test_suspend_and_retire_work_with_unusable_files(
         assert main(["strategy", command, "trend-pullback", "--reason", "x"]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == status
         change = ledger.latest(StrategyTransition, strategy_key="trend-pullback")
-        assert change is not None and change.rule == f"owner.{command}"
+        assert change is not None and change.rule == f"owner.{status.lower()}"
         assert (change.gate_thresholds_sha256 is None) == (name == "gate.yaml")
         assert (change.rules_sha256 is None) == (name == "governance.yaml")
         assert not change.rules_signed

@@ -1,17 +1,23 @@
-"""`governance status`, `replay` and `rulebook`: none of them changes a status."""
+"""`governance` commands: `status`, `replay` and `rulebook` change no status; `kill-switch`,
+`demote` and `release` are the owner's risk commands (as is `strategy suspend|retire`)."""
 
 from __future__ import annotations
 
 import json
 import shutil
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
+from typing import Any
 
 import pytest
+from test_promotion_flow import seed
 
 from trading_system.__main__ import main
+from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
+from trading_system.domain.governance import StrategyTransition
+from trading_system.domain.intelligence import StrategyDefinition, transition
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
 from trading_system.governance import signing
@@ -326,3 +332,106 @@ def test_sign_cli_needs_a_rulebook(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         main(["governance", "sign"])
     assert "--rulebook" in capsys.readouterr().err
+
+
+# --- owner commands ------------------------------------------------------------------------
+
+RETIRE_WARNING = "RETIRED is permanent for this spec: it can never be promoted again."
+
+
+def _paper(url: str) -> None:
+    engine = make_engine(url)
+    ledger = Ledger(engine)
+    row = seed(ledger)
+    at = row.recorded_at + timedelta(seconds=1)
+    ledger.record(transition(row, StrategyStatus.PAPER, at))
+    engine.dispose()
+
+
+def _run(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
+    code = main(list(args))
+    out = capsys.readouterr()
+    return code, json.loads(out.out), out.err
+
+
+def test_kill_switch_cli_sets_the_emergency_stop(
+    url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for state, kind in (("on", controls.STOP_SET), ("off", controls.STOP_CLEARED)):
+        code, out, _ = _run(capsys, "governance", "kill-switch", state, "--reason", "x")
+        assert code == 0 and set(out) == {"event", "at"} and out["event"] == kind
+        engine = make_engine(url)
+        assert controls.emergency_stop_active(Ledger(engine)) is (state == "on")
+        engine.dispose()
+    code, out, _ = _run(capsys, "governance", "kill-switch", "on", "--reason", " ")
+    assert code == 1 and "error" in out
+    # `risk emergency-stop` sets the same state
+    assert _run(capsys, "risk", "emergency-stop", "on", "--reason", "x")[0] == 0
+    engine = make_engine(url)
+    assert controls.emergency_stop_active(Ledger(engine))
+    engine.dispose()
+
+
+def test_demote_and_release_cli(
+    config_dir: Path, url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _paper(url)
+    args = ("governance", "demote", "trend-pullback", "--reason", "x", "--to")
+    code, out, err = _run(capsys, *args, "SUSPENDED")
+    assert (code, out["status"], err) == (0, "SUSPENDED", "")
+    code, out, _ = _run(capsys, *args, "SUSPENDED")  # again: recorded as forced, no new row
+    assert (code, out["status"]) == (0, "SUSPENDED")
+    release = ("governance", "release", "trend-pullback", "--reason", "x")
+    code, out, _ = _run(capsys, *release)
+    assert (code, out["event"]) == (0, "governance.released")
+    code, out, _ = _run(capsys, *release)
+    assert code == 1 and "owner-forced" in out["refused"][0]
+    code, out, err = _run(capsys, *args, "RETIRED")
+    assert (code, out["status"]) == (0, "RETIRED")
+    assert err == RETIRE_WARNING + "\n"
+    code, out, _ = _run(capsys, *args, "RETIRED")
+    assert code == 1 and out["refused"]
+
+
+def test_demote_cli_bad_target(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["governance", "demote", "trend-pullback", "--to", "PAPER", "--reason", "x"])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("kill-switch", "on"),
+        ("demote", "trend-pullback", "--to", "RETIRED"),
+        ("release", "trend-pullback"),
+    ],
+)
+def test_owner_commands_unreadable_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    args: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'empty.db'}")  # no schema
+    monkeypatch.chdir(tmp_path)
+    code, out, _ = _run(capsys, "governance", *args, "--reason", "x")
+    assert code == 1 and "error" in out
+
+
+def test_strategy_suspend_alias_writes_owner_transition(
+    config_dir: Path, url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _paper(url)
+    code, out, _ = _run(capsys, "strategy", "suspend", "trend-pullback", "--reason", "x")
+    assert (code, out["status"]) == (0, "SUSPENDED")
+    engine = make_engine(url)
+    ledger = Ledger(engine)
+    change = ledger.latest(StrategyTransition, strategy_key="trend-pullback")
+    row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+    engine.dispose()
+    assert change is not None and row is not None
+    assert (change.trigger, change.rule, change.definition_id) == (
+        "owner",
+        "owner.suspended",
+        row.id,
+    )

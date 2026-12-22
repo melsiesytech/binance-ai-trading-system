@@ -45,6 +45,7 @@ from trading_system.domain.research import ParityCheck, ResearchTrial
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import GateConfig, ParityGate, load_gate
 from trading_system.evidence.inputs import SCHEMA, latest_full_parity, report_spec_hash
+from trading_system.governance import owner
 from trading_system.governance import rules as gr
 from trading_system.governance.decisions import (
     Check,
@@ -519,9 +520,7 @@ class _Run:
         if suspension is None:
             self.notes.append(f"{d.strategy_key}: stays SUSPENDED (no suspension on record)")
             return
-        # Task 11 adds an owner release; until then every owner suspension is forced.
-        owner_forced = suspension.trigger == "owner"
-        if owner_forced:
+        if owner.owner_forced(self.ledger, d):
             self.notes.append(f"{d.strategy_key}: stays SUSPENDED (suspended by the owner)")
             return
         ref = self.reference(spec)
@@ -551,7 +550,8 @@ class _Run:
             self.sets[0].reinstatement,
             self.sets[1].reinstatement if len(self.sets) > 1 else None,
         )
-        if not may_reinstate(check, owner_forced=owner_forced):
+        # read again: the owner may have forced the suspension while the test ran
+        if not may_reinstate(check, owner_forced=owner.owner_forced(self.ledger, d)):
             self.notes.append(f"{d.strategy_key}: stays SUSPENDED ({check.reason})")
             return
         evidence = {

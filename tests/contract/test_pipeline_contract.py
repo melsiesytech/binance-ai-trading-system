@@ -28,6 +28,7 @@ from trading_system.domain.execution import Position  # noqa: E402
 from trading_system.domain.fundamentals import FundamentalAssessment  # noqa: E402
 from trading_system.domain.intelligence import StrategyDefinition  # noqa: E402
 from trading_system.domain.portfolio import PortfolioSnapshot  # noqa: E402
+from trading_system.governance import owner  # noqa: E402
 from trading_system.governance.states import RuleStamp, apply_transition  # noqa: E402
 from trading_system.integrations.freqtrade.guard import research_allowed  # noqa: E402
 from trading_system.integrations.freqtrade.pipeline import SyntheticBook  # noqa: E402
@@ -209,6 +210,51 @@ def test_emergency_stop_in_the_research_ledger_blocks_every_entry(
         )
     ]
     assert decisions and all(d.outcome is not RiskOutcome.APPROVED for d in decisions)
+
+
+def test_kill_switch_mid_candle_blocks_next_entry(
+    research_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner stops inside candle t, after the stake was approved and decided: that
+    approval is refused at confirmation and nothing is approved afterwards."""
+    base = _conductor(research_config)
+    stopped: list[tuple[str, datetime]] = []
+    filled: list[int] = []
+
+    class Stopping(base):  # type: ignore[valid-type,misc]
+        def order_filled(
+            self, pair: str, trade: Any, order: Any, current_time: Any, **kw: Any
+        ) -> None:
+            super().order_filled(pair, trade, order, current_time, **kw)
+            if order.ft_order_side == trade.entry_side:
+                filled.append(1)
+
+        def _decide_stake(self, **kw: Any) -> float:
+            stake: float = super()._decide_stake(**kw)
+            if filled and stake > 0 and not stopped:  # one trade got through before
+                at = pd.Timestamp(kw["current_time"]).to_pydatetime()
+                owner.kill_switch(self.ledger, True, "contract test", at)
+                stopped.append((kw["pair"], at))
+            return stake
+
+    trades, strat = _run(research_config, Stopping, monkeypatch)
+    assert stopped
+    pair, at = stopped[0]
+    assert len(trades) == 1  # only the one before the stop
+    opened = [pd.Timestamp(t["open_date"]) for t in trades]
+    assert all(o < at for o in opened), (opened, at)
+    assert not [t for t in trades if t["pair"] == pair and pd.Timestamp(t["open_date"]) >= at]
+    decisions = strat.ledger.recorded_since(RiskDecision, at)
+    approved = [d for d in decisions if d.outcome is RiskOutcome.APPROVED]
+    # the one approval at or after the stop time is the one decided just before the stop
+    assert len(approved) == 1 and approved[0].recorded_at == at
+    after = [d for d in decisions if d.id != approved[0].id]
+    assert any(d.proposal_id == approved[0].proposal_id for d in after)  # it was revoked
+    assert all(
+        d.outcome is not RiskOutcome.APPROVED
+        and any(c.code == "EMERGENCY_STOP" and not c.passed for c in d.checks)
+        for d in after
+    )
 
 
 def test_exits_fire_when_the_ledger_is_unreadable(
