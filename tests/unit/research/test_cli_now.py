@@ -41,20 +41,25 @@ def _run(capsys: Any, argv: list[str], tmp_path: Path, now: str) -> tuple[int, d
     return code, json.loads(lines[-1]) if lines else {}
 
 
+def _key(name: str) -> str:
+    """The governance commands report a refusal as ``refused``, the others as ``error``."""
+    return "refused" if name.startswith("governance") else "error"
+
+
 @pytest.mark.parametrize("name", sorted(COMMANDS))
 def test_future_now_is_refused(
     name: str, tmp_path: Path, capsys: Any, no_ledger: list[int]
 ) -> None:
     later = (datetime.now(UTC) + timedelta(days=400)).isoformat()
     code, out = _run(capsys, COMMANDS[name], tmp_path, later)
-    assert code == 1 and "in the future" in out["error"] and "holdout" in out["error"]
+    assert code == 1 and "in the future" in out[_key(name)] and "holdout" in out[_key(name)]
     assert no_ledger == []  # refused before the ledger is opened
 
 
 @pytest.mark.parametrize("name", sorted(COMMANDS))
 def test_naive_now_is_refused(name: str, tmp_path: Path, capsys: Any, no_ledger: list[int]) -> None:
     code, out = _run(capsys, COMMANDS[name], tmp_path, "2025-09-01T12:00:00")
-    assert code == 1 and "timezone" in out["error"]
+    assert code == 1 and "timezone" in out[_key(name)]
     assert no_ledger == []
 
 

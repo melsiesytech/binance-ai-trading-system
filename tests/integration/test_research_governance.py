@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +29,9 @@ from trading_system.strategies.registry import load_registry
 ROOT = Path(__file__).resolve().parents[2]
 START = datetime(2025, 1, 6, tzinfo=UTC)
 NOW = datetime(2025, 9, 1, 12, tzinfo=UTC)  # holdout window starts 2025-03-03
+END = datetime(2025, 3, 3, tzinfo=UTC)  # where the stored candles end (8 weeks)
+PAIRS = sorted(json.loads((ROOT / "config" / "freqtrade" / "pairs.json").read_text())["allowlist"])
+SYMBOLS = [p.replace("/", "") for p in PAIRS]
 KEY = "trend-pullback"
 
 
@@ -35,9 +39,9 @@ KEY = "trend-pullback"
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Ledger, Path]]:
     root = tmp_path / "md"
     store = ResearchStore(root)
-    for symbol in ("BTCUSDT", "ETHUSDT"):
-        put_hourly(store, symbol, START, START + timedelta(days=42), quote_volume=1e7)
-    for week in range(6):
+    for symbol in SYMBOLS:
+        put_hourly(store, symbol, START, END, quote_volume=1e7)
+    for week in range(8):
         save_week(store, (START + timedelta(days=7 * week)).date(), ["ETHUSDT"])
     url = f"sqlite:///{tmp_path / 'ledger.db'}"
     run_migrations(url)
@@ -91,7 +95,7 @@ def test_research_governance_cli_records_evidence(
     ledger, root = env
     suspended_at = START + timedelta(days=20)
     row = _suspend(ledger, suspended_at)
-    code, out = _run(capsys, root, "forward", "--strategy", KEY, "--now", NOW.isoformat())
+    code, out = _run(capsys, root, "forward", "--strategy", KEY, "--now", END.isoformat())
     assert code == 0, out
     record = ledger.latest(GovernanceEvidence, kind="forward_test")
     assert record is not None
@@ -101,7 +105,7 @@ def test_research_governance_cli_records_evidence(
         "trades": len(record.trades),
         "evidence_id": str(record.id),
     }
-    assert record.data_from == suspended_at and record.data_to == NOW
+    assert record.data_from == suspended_at and record.data_to == END
     assert record.pairs == ["ETH/USDT"]  # universe members, not the allowlist
     assert record.costs["stress_fee_multiplier"] == 2.0
     assert record.costs["stress_slippage_multiplier"] == 3.0
@@ -109,7 +113,8 @@ def test_research_governance_cli_records_evidence(
     assert record.costs["slippage_per_side"] == pytest.approx(0.0015)
 
     # the reference needs 20 trades; this flat store has none: refused, nothing recorded
-    code, out = _run(capsys, root, "reference", "--strategy", KEY, "--now", NOW.isoformat())
+    reference = ("reference", "--strategy", KEY, "--from", "20250106", "--now", NOW.isoformat())
+    code, out = _run(capsys, root, *reference)
     assert code == 1 and out == {"refused": "reference has 0 trades; at least 20 needed"}
     assert ledger.latest(GovernanceEvidence, kind="one_slot_reference") is None
 
@@ -127,14 +132,12 @@ def test_research_governance_cli_records_evidence(
         ] * 20
 
     monkeypatch.setattr(gov, "one_slot", fake_one_slot)
-    code, out = _run(
-        capsys, root, "reference", "--strategy", KEY, "--from", "20250106", "--now", NOW.isoformat()
-    )
+    code, out = _run(capsys, root, *reference)
     assert code == 0, out
     record = ledger.latest(GovernanceEvidence, kind="one_slot_reference")
     assert record is not None and out["trades"] == 20 and out["evidence_id"] == str(record.id)
     assert record.spec_hash == identity(ledger, row)
-    assert seen["pairs"] == ["BTC/USDT", "ETH/USDT"] == record.pairs  # allowlist ∩ store
+    assert seen["pairs"] == PAIRS == record.pairs  # the whole allowlist
     assert seen["start"] == START and seen["end"] == datetime(2025, 3, 3, tzinfo=UTC)
     assert seen["costs"].fee_per_side == 0.001
 
@@ -186,3 +189,90 @@ def test_unknown_strategy_is_refused(command: str, env: tuple[Ledger, Path], cap
     _ledger, root = env
     code, out = _run(capsys, root, command, "--strategy", "nope", "--now", NOW.isoformat())
     assert code == 1 and "unknown strategy 'nope'" in out["refused"]
+
+
+def _refused(capsys: Any, ledger: Ledger, root: Path, command: str, now: datetime = END) -> str:
+    argv = [command, "--strategy", KEY]
+    if command == "reference":
+        argv += ["--from", "20250106", "--now", NOW.isoformat()]
+    else:
+        argv += ["--now", now.isoformat()]
+    code, out = _run(capsys, root, *argv)
+    assert code == 1 and list(out) == ["refused"], out
+    assert ledger.latest(GovernanceEvidence) is None
+    return str(out["refused"])
+
+
+def _restore(root: Path, symbol: str, start: datetime, end: datetime) -> None:
+    """Replace the stored candles of ``symbol`` with ``[start, end)``."""
+    shutil.rmtree(root / "klines" / "interval=1h" / f"symbol={symbol}")
+    if start < end:
+        put_hourly(ResearchStore(root), symbol, start, end, quote_volume=1e7)
+
+
+@pytest.mark.parametrize("command", ["reference", "forward"])
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (START, START),  # not stored
+        (START + timedelta(days=30), END),  # begins inside the range
+        (START, END - timedelta(days=2)),  # ends early
+    ],
+)
+def test_btc_must_cover_the_range(
+    command: str,
+    start: datetime,
+    end: datetime,
+    env: tuple[Ledger, Path],
+    capsys: Any,
+) -> None:
+    ledger, root = env
+    _suspend(ledger, START + timedelta(days=20))
+    _restore(root, "BTCUSDT", start, end)
+    assert "BTC/USDT has no candles covering" in _refused(capsys, ledger, root, command)
+
+
+def test_reference_refuses_an_allowlisted_pair_not_stored(
+    env: tuple[Ledger, Path], capsys: Any
+) -> None:
+    ledger, root = env
+    _restore(root, "SOLUSDT", START, START)
+    assert _refused(capsys, ledger, root, "reference") == (
+        "allowlisted pairs not in the store: SOL/USDT"
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "start", "end"),
+    [
+        ("reference", START, END - timedelta(days=1, hours=1)),
+        # stopped before the warm-up window: left out of the frames, still stale
+        ("reference", START - timedelta(days=90), START - timedelta(days=60)),
+        ("forward", START, END - timedelta(days=1, hours=1)),
+    ],
+)
+def test_stale_candles_are_refused(
+    command: str,
+    start: datetime,
+    end: datetime,
+    env: tuple[Ledger, Path],
+    capsys: Any,
+) -> None:
+    ledger, root = env
+    _suspend(ledger, START + timedelta(days=20))
+    _restore(root, "ETHUSDT", start, end)
+    reason = _refused(capsys, ledger, root, command)
+    assert reason.startswith("candles of ETH") and "end more than a day before" in reason
+
+
+def test_a_later_listing_and_a_last_day_gap_are_accepted(
+    env: tuple[Ledger, Path], capsys: Any
+) -> None:
+    ledger, root = env
+    _restore(root, "SOLUSDT", START + timedelta(days=30), END)
+    _restore(root, "ADAUSDT", END, END + timedelta(days=5))  # listed after the range
+    _restore(root, "ETHUSDT", START, END - timedelta(days=1) + timedelta(hours=1))
+    argv = ("reference", "--strategy", KEY, "--from", "20250106", "--now", NOW.isoformat())
+    code, out = _run(capsys, root, *argv)
+    # past every coverage check: only the flat prices give no trades
+    assert code == 1 and out == {"refused": "reference has 0 trades; at least 20 needed"}

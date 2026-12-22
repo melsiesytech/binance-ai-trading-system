@@ -99,7 +99,7 @@ def _reference(ledger: Ledger, bases: Mapping[str, PairBase], **kw: Any) -> Gove
 
 
 def _forward(ledger: Ledger, bases: Mapping[str, PairBase], **kw: Any) -> GovernanceEvidence:
-    strategy = _strategy()
+    strategy = kw.pop("strategy", None) or _strategy()
     args: dict[str, Any] = {
         "suspended_at": S + 40 * H,
         "end": S + N * H,
@@ -107,6 +107,7 @@ def _forward(ledger: Ledger, bases: Mapping[str, PairBase], **kw: Any) -> Govern
         "half_spread": SETTINGS.half_spread,
         "fundamentals": None,
         "now": NOW,
+        "multipliers": {},
     }
     return forward_test(
         ledger,
@@ -171,11 +172,12 @@ def test_reference_is_one_slot_base_costs(ledger: Ledger) -> None:
         now=NOW,
     )
     expected = one_slot(bases, strategy, params, COSTS, start, end, SETTINGS.half_spread, 1.0)
-    assert len(expected) >= 20
-    assert got.trades == _rows(expected)
+    closed = [x for x in expected if x.exit_reason != "end_of_range"]
+    assert len(closed) >= 20
+    assert got.trades == _rows(closed)
     assert got.kind == "one_slot_reference" and got.spec_hash == SPEC
     assert got.pairs == ["BTC/USDT", "ETH/USDT"]
-    assert got.costs == asdict(COSTS)
+    assert got.costs == asdict(COSTS) | {"open_at_end_dropped": len(expected) - len(closed)}
     assert got.trades_sha256 == trades_digest(got.trades)
     assert (got.data_from, got.data_to) == (start, end)
     assert got.engine_version == REFERENCE_ENGINE
@@ -210,14 +212,74 @@ def test_reference_refuses_under_20_trades(ledger: Ledger) -> None:
 
 
 def test_forward_uses_only_post_suspension_signals(ledger: Ledger) -> None:
-    suspended = S + 40 * H + timedelta(minutes=30)
-    got = _forward(ledger, _bases(), suspended_at=suspended)
-    entries = [t for t in _all_standalone(suspended) if t.signal_at >= suspended]
-    assert got.trades == _rows(entries) and got.trades
-    assert all(t.entry_at >= suspended for t in _all_standalone(suspended))
+    # signal candles 39 (before the suspension) and 40 (after it); fill next candle,
+    # time stop two hours later
+    strategy = sk.strategy({39: STOP, 40: STOP}, path="vector", exits=TIME_ONLY, max_hours=2)
+    bases = {"ETH/USDT": sk.base(sk.flat(N), symbol="ETH/USDT")}
+    suspended = S + 39 * H + timedelta(minutes=30)
+    got = _forward(ledger, bases, strategy=strategy, suspended_at=suspended)
+    assert [t["closed"] for t in got.trades] == [(S + 43 * H).isoformat()]  # candle 40's trade
     assert got.data_from == suspended
-    # signals exist before the suspension: they are what was left out
-    assert len(_all_standalone(S)) > len(got.trades)
+    # the boundary candle counts: a signal candle opening exactly at the suspension
+    at = _forward(ledger, bases, strategy=strategy, suspended_at=S + 40 * H)
+    assert at.trades == got.trades
+    # had candle 39 counted, its trade would have been the one taken
+    earlier = _forward(ledger, bases, strategy=strategy, suspended_at=S + 39 * H)
+    assert [t["closed"] for t in earlier.trades] == [(S + 42 * H).isoformat()]
+
+
+def _open_at_end(close: float) -> dict[str, PairBase]:
+    """Flat candles whose last one closes at ``close`` (the stop at 98 is not touched)."""
+    rows = [*sk.flat(N - 1), (100.0, max(close, 100.0) + 0.5, min(close, 100.0) - 0.5, close)]
+    return {s: sk.base(rows, symbol=s) for s in ("BTC/USDT", "ETH/USDT")}
+
+
+def _with_open_trade() -> Any:
+    """Closed trades every four candles and one signal that is still open at the end."""
+    entries = {k: STOP for k in (*range(2, N - 20, 4), N - 2)}
+    return sk.strategy(entries, path="vector", exits=TIME_ONLY, max_hours=2)
+
+
+@pytest.mark.parametrize(("close", "kept"), [(101.0, False), (99.0, True)])
+def test_forward_drops_an_open_winner_and_keeps_an_open_loser(
+    ledger: Ledger, close: float, kept: bool
+) -> None:
+    bases, strategy = _open_at_end(close), _with_open_trade()
+    simulated = standalone(
+        bases,
+        strategy,
+        sk.params(strategy.doc),
+        STRESSED,
+        S + 40 * H,
+        S + N * H,
+        SETTINGS.half_spread,
+    )
+    open_ = [t for t in simulated if t.exit_reason == "end_of_range"]
+    assert len(open_) == 2 and all((t.r <= 0) is kept for t in open_)
+    got = _forward(ledger, bases, strategy=strategy)
+    closed = [t for t in simulated if t.exit_reason != "end_of_range"]
+    assert got.trades == _rows(simulated if kept else closed)
+    assert got.costs["open_at_end_dropped"] == (0 if kept else 2)
+
+
+@pytest.mark.parametrize("close", [101.0, 99.0])
+def test_reference_drops_every_trade_open_at_the_end(ledger: Ledger, close: float) -> None:
+    bases, strategy = _open_at_end(close), _with_open_trade()
+    simulated = one_slot(
+        bases,
+        strategy,
+        sk.params(strategy.doc),
+        COSTS,
+        S,
+        S + N * H,
+        SETTINGS.half_spread,
+        1e6,
+    )
+    assert simulated[-1].exit_reason == "end_of_range"
+    assert (simulated[-1].r > 0) is (close > 100)
+    got = _reference(ledger, bases, strategy=strategy)
+    assert got.trades == _rows(simulated[:-1])
+    assert got.costs["open_at_end_dropped"] == 1
 
 
 def _all_standalone(start: datetime) -> list[Any]:
@@ -239,7 +301,8 @@ def test_forward_is_standalone_at_stressed_costs(ledger: Ledger) -> None:
     assert got.trades == _rows(expected)
     assert len({t.pair for t in expected}) == 2  # unlimited across pairs, unlike one slot
     assert got.kind == "forward_test"
-    assert got.costs == asdict(STRESSED) | {"stress_fee_multiplier": 2.0}
+    extra = {"stress_fee_multiplier": 2.0, "open_at_end_dropped": 0}
+    assert got.costs == asdict(STRESSED) | extra
     assert got.costs["fee_per_side"] == 0.002
     assert got.engine_version == REFERENCE_ENGINE
     assert ledger.get(GovernanceEvidence, got.id) == got

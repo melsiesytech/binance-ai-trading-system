@@ -1108,7 +1108,8 @@ def _research(args: argparse.Namespace) -> int:
         try:  # before anything is read: a later --now would reach the holdout window
             args.now = _past_now(args.now)
         except ValueError as exc:
-            print(json.dumps({"error": str(exc)}))
+            key = "refused" if args.research_command == "governance" else "error"
+            print(json.dumps({key: str(exc)}))
             return 1
     if args.root is None:  # the configured market-data root, as capture and ops health use
         args.root = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.root
@@ -1742,7 +1743,9 @@ def _research_governance(args: argparse.Namespace, store: Any, config_dir: Path)
 
 
 def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger) -> Any:
-    """The one-slot reference on allowlist ∩ store, from ``--from`` to the in-sample end."""
+    """The one-slot reference on the allowlisted pairs, from ``--from`` to the in-sample end.
+    Every allowlisted pair must be stored and no stored one may be stale."""
+    from trading_system.integrations.freqtrade.guard import load_allowlist
     from trading_system.intelligence.regime.rules import load_regime_config
     from trading_system.intelligence.settings import load_research_settings
     from trading_system.research import governance as gov
@@ -1760,7 +1763,28 @@ def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledge
         first = datetime(history.year, history.month, history.day, tzinfo=UTC)
     end = in_sample_end(ledger, args.now)
     gov.check_reference_range(ledger, first, end, args.now)  # before any data is read
-    frames = load_frames(store, _parity_pairs(args, store, config_dir), first, end)
+    pairs = load_allowlist(config_dir / "freqtrade" / "pairs.json")
+    stored = set(store.symbols("1h"))
+    if "BTCUSDT" not in stored:
+        gov.check_btc_coverage(None, None, first, end)
+    missing = [p for p in pairs if p.replace("/", "") not in stored]
+    if missing:
+        raise gov.EvidenceRefused(f"allowlisted pairs not in the store: {', '.join(missing)}")
+    frames = load_frames(store, pairs, first, end)
+    btc = frames.get("BTC/USDT")
+    covered: tuple[Any, Any] = (None, None)
+    if btc is not None:
+        covered = (btc["date"].iloc[0], btc["date"].iloc[-1])
+    gov.check_btc_coverage(*covered, first, end)
+    last_opens = {pair: frame["date"].iloc[-1] for pair, frame in frames.items()}
+    for pair in pairs:
+        if pair not in frames:  # no candle near the range: listed later, or stopped long ago
+            older = store.klines(
+                "1h", [pair.replace("/", "")], datetime(1970, 1, 1, tzinfo=UTC), end, end
+            )
+            if len(older):
+                last_opens[pair] = older["open_time"].max()
+    gov.check_data_end(last_opens, end)
     regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
     settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
     return gov.one_slot_reference(
@@ -1790,7 +1814,7 @@ def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger:
     from trading_system.intelligence.settings import load_research_settings
     from trading_system.research import governance as gov
     from trading_system.research.screener.costs import research_costs
-    from trading_system.research.screener.data import load_bases
+    from trading_system.research.screener.data import WARMUP_CANDLES, load_bases
     from trading_system.research.universe.select import universe_members
 
     target = _registry_target(config_dir, args.strategy)
@@ -1811,6 +1835,13 @@ def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger:
     symbols = universe_members(store)
     if not symbols:
         raise ValueError("no universe members yet: run research universe first")
+    opens: tuple[Any, Any] = (None, None)
+    if "BTCUSDT" in store.symbols("1h"):
+        first = suspended_at - timedelta(hours=WARMUP_CANDLES)
+        btc = store.klines("1h", ["BTCUSDT"], first, end, args.now)["open_time"]
+        if len(btc):
+            opens = (btc.min(), btc.max())
+    gov.check_btc_coverage(*opens, suspended_at, end)
     bases = load_bases(
         store,
         symbols,
@@ -1820,6 +1851,7 @@ def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger:
         regime_cfg,
         _state_columns(target.strategy),
     )
+    gov.check_data_end({s: b.frame["date"].iloc[-1] for s, b in bases.items()}, end)
     return gov.forward_test(
         ledger,
         bases,
@@ -2155,7 +2187,6 @@ def main(argv: list[str] | None = None) -> int:
                 default=None,
                 help="YYYYMMDD (default: universe history_from)",
             )
-            cmd.set_defaults(pairs=None)  # the whole allowlist, as the dry-run trades
         cmd.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
         cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)

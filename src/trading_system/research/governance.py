@@ -8,13 +8,20 @@
   on data that arrived after its suspension is not a selection, so it is neither a trial
   nor a holdout access (D-78).
 
-Every check that can refuse runs before the bases are read."""
+Trades still open at the end of the range (``end_of_range``, marked at the last close) are
+not finished trades. The reference drops all of them; the forward test drops the winners
+(an open winner must never help reinstate) and keeps the others (an open loser, or the last
+mark of a pair whose candles stopped, still counts against). The number dropped is recorded
+as ``costs["open_at_end_dropped"]``.
+
+Range and spec checks run before the bases are read; the data coverage checks run on what was
+read, before anything is computed."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from trading_system.domain.enums import StrategyStatus
@@ -44,6 +51,8 @@ from trading_system.strategies.base import StrategySpec
 
 REFERENCE_ENGINE = f"screener {SCREENER_VERSION}/governance 11.0"
 MIN_REFERENCE_TRADES = 20
+MAX_DATA_LAG = timedelta(days=1)
+"""How far before ``end`` a pair's last stored candle may open."""
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -80,6 +89,32 @@ def check_reference_range(ledger: Ledger, start: datetime, end: datetime, now: d
         raise EvidenceRefused(f"start {start:%Y-%m-%d} is not before the end {end:%Y-%m-%d}")
 
 
+def check_btc_coverage(
+    first_open: datetime | None, last_open: datetime | None, start: datetime, end: datetime
+) -> None:
+    """The BTC reference must cover ``[start, end)``: without it BTC stress never fires.
+    ``None``: no BTC candles at all."""
+    if (
+        first_open is None
+        or last_open is None
+        or first_open > start
+        or last_open < end - MAX_DATA_LAG
+    ):
+        raise EvidenceRefused(
+            f"BTC/USDT has no candles covering {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}"
+        )
+
+
+def check_data_end(last_opens: Mapping[str, datetime], end: datetime) -> None:
+    """Refuse stale candles: they would be recorded as covering the range up to ``end``."""
+    stale = sorted(p for p, last in last_opens.items() if last < end - MAX_DATA_LAG)
+    if stale:
+        raise EvidenceRefused(
+            f"candles of {', '.join(stale)} end more than a day before {end:%Y-%m-%d %H:%M}: "
+            "sync the data first"
+        )
+
+
 def suspension_time(ledger: Ledger, key: str) -> tuple[StrategyDefinition, datetime]:
     """The current row of ``key``, which must be SUSPENDED, and the time of the transition
     that made it so."""
@@ -110,7 +145,7 @@ def one_slot_reference(
     fundamentals: FundamentalsView | None,
     now: datetime,
 ) -> GovernanceEvidence:
-    """The one-slot trades over ``[start, end)``; refused with fewer than 20 of them."""
+    """The one-slot trades closed within ``[start, end)``; refused with fewer than 20."""
     check_screenable(strategy)
     check_reference_range(ledger, start, end, now)
     pairs = _pairs(bases)
@@ -125,6 +160,8 @@ def one_slot_reference(
         min_quote_volume_24h,
         fundamentals,
     )
+    simulated = len(trades)
+    trades = [t for t in trades if t.exit_reason != "end_of_range"]
     if len(trades) < MIN_REFERENCE_TRADES:
         raise EvidenceRefused(
             f"reference has {len(trades)} trades; at least {MIN_REFERENCE_TRADES} needed"
@@ -136,7 +173,7 @@ def one_slot_reference(
         key,
         version,
         (start, end),
-        asdict(costs),
+        asdict(costs) | {"open_at_end_dropped": simulated - len(trades)},
         pairs,
         trades,
         now,
@@ -158,7 +195,7 @@ def forward_test(
     half_spread: float,
     fundamentals: FundamentalsView | None,
     now: datetime,
-    multipliers: Mapping[str, float] | None = None,
+    multipliers: Mapping[str, float],
 ) -> GovernanceEvidence:
     """The standalone trades of signal candles opening at or after ``suspended_at`` and
     before ``end``. ``costs`` are the stressed costs; ``multipliers`` (the gate's stress
@@ -173,6 +210,8 @@ def forward_test(
     trades = standalone(
         bases, strategy, params, costs, suspended_at, end, half_spread, fundamentals
     )
+    simulated = len(trades)
+    trades = [t for t in trades if t.exit_reason != "end_of_range" or t.r <= 0]
     return _record(
         ledger,
         "forward_test",
@@ -180,7 +219,7 @@ def forward_test(
         key,
         version,
         (suspended_at, end),
-        asdict(costs) | dict(multipliers or {}),
+        asdict(costs) | dict(multipliers) | {"open_at_end_dropped": simulated - len(trades)},
         pairs,
         trades,
         now,
