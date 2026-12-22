@@ -223,10 +223,10 @@ def test_no_llm_sdk_dependencies() -> None:
     assert [n for n in [*declared, *locked] if _is_llm_sdk(n)] == []
 
 
-def test_duckdb_is_a_research_extra_only() -> None:
+def test_duckdb_and_lightgbm_are_research_extras_only() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert not [d for d in project["dependencies"] if d.startswith("duckdb")]
-    assert project["optional-dependencies"]["research"] == ["duckdb>=1.4,<2"]
+    assert not [d for d in project["dependencies"] if d.startswith(("duckdb", "lightgbm"))]
+    assert project["optional-dependencies"]["research"] == ["duckdb>=1.4,<2", "lightgbm>=4.6,<5"]
 
 
 def test_research_never_imports_freqtrade_integration() -> None:
@@ -244,13 +244,13 @@ def test_research_never_imports_freqtrade_integration() -> None:
 # --- the trading image, simulated: no research package, no duckdb ------------------------
 
 
-def _run_check(src: Path) -> subprocess.CompletedProcess[str]:
+def _run_check(
+    src: Path, hidden: tuple[str, ...] = ("duckdb", "lightgbm")
+) -> subprocess.CompletedProcess[str]:
     """Run scripts/check_trading_image.py against the trading_system under ``src``, with
-    duckdb unimportable, as in the trading image."""
-    code = (
-        "import runpy, sys; sys.modules['duckdb'] = None; "
-        f"runpy.run_path({str(CHECK_SCRIPT)!r}, run_name='__main__')"
-    )
+    the research-only libraries (duckdb, lightgbm) unimportable, as in the trading image."""
+    hide = "".join(f"sys.modules[{name!r}] = None; " for name in hidden)
+    code = f"import runpy, sys; {hide}runpy.run_path({str(CHECK_SCRIPT)!r}, run_name='__main__')"
     env = {
         **os.environ,
         "PYTHONPATH": str(src),
@@ -308,6 +308,16 @@ def test_image_check_rejects_the_research_package_and_llm_sdk(tmp_path: Path) ->
     assert "langchain-core" in problems
 
 
+def test_image_check_flags_training_library(tmp_path: Path) -> None:
+    src = _without_research(tmp_path)
+    (src / "catboost").mkdir()
+    (src / "catboost" / "__init__.py").write_text("")
+    result = _run_check(src)
+    assert result.returncode == 1
+    assert "FAIL: training library importable: catboost" in result.stdout.splitlines()
+    assert not any("lightgbm" in p for p in _problems(result))  # hidden, as in the image
+
+
 # --- models (Phase 12): read-only loading on the trading path, training only in research ---
 
 TRAINING_LIBRARIES = {"lightgbm", "sklearn"}
@@ -352,5 +362,30 @@ def test_training_libraries_only_in_research_ml() -> None:
         if ml not in path.parents
         for n in _imports(path)
         if n.split(".")[0] in TRAINING_LIBRARIES
+    ]
+    assert offenders == []
+
+
+def test_only_research_and_main_import_research_ml() -> None:
+    """The training code is reached only from research itself and the CLI wiring."""
+    research = SRC / "research"
+    offenders = [
+        str(path)
+        for path in SRC.rglob("*.py")
+        if research not in path.parents and path.name != "__main__.py"
+        for n in _absolute_imports(path.read_text(), _package_of(path))
+        if n == "trading_system.research.ml" or n.startswith("trading_system.research.ml.")
+    ]
+    assert offenders == []
+
+
+def test_lightgbm_never_parses_a_model_or_computes_shap() -> None:
+    """LightGBM is only trained and dumped (``dump_model``): no LightGBM model file or string
+    is ever parsed and no feature contribution (SHAP) is computed, the code paths of
+    CVE-2026-92786 (no fixed release yet). Artefacts are our own JSON, evaluated by
+    ``trading_system.models``."""
+    risky = re.compile(r"\b(model_file|model_str|pred_contrib|model_from_string|load_model)\b")
+    offenders = [
+        f"{path}:{match}" for path in SRC.rglob("*.py") for match in risky.findall(path.read_text())
     ]
     assert offenders == []

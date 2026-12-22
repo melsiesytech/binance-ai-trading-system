@@ -1422,12 +1422,12 @@ def _research(args: argparse.Namespace) -> int:
         return _research_run(config_dir)
     if args.research_command == "inbox" and args.inbox_command == "check":
         return _research_inbox_check(args, config_dir)
-    if args.research_command in ("screen", "parity", "inbox", "governance"):
+    if args.research_command in ("screen", "parity", "inbox", "governance", "models"):
         # (``inbox check`` returned above)
         try:  # before anything is read: a later --now would reach the holdout window
             args.now = _past_now(args.now)
         except ValueError as exc:
-            key = "refused" if args.research_command == "governance" else "error"
+            key = "refused" if args.research_command in ("governance", "models") else "error"
             print(json.dumps({key: str(exc)}))
             return 1
     if args.root is None:  # the configured market-data root, as capture and ops health use
@@ -1439,6 +1439,8 @@ def _research(args: argparse.Namespace) -> int:
         return _research_screen(args, store, config_dir)
     if args.research_command == "governance":
         return _research_governance(args, store, config_dir)
+    if args.research_command == "models":
+        return _research_models(args, store, config_dir)
     if args.research_command == "parity":
         return _research_parity(args, store, config_dir)
     if args.research_command == "inbox":
@@ -2201,6 +2203,106 @@ def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger:
     )
 
 
+def _research_models(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``research models train``: train one model ladder of a registry strategy over the
+    in-sample range and record its artefacts and raw walk-forward evidence. Public market data
+    only; no order, no key, no model status. Every refusal exits 1; the range and the window
+    are checked before any data is read."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        out = _models_train(args, store, config_dir, ledger)
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
+        from trading_system.research.ml.ladder import LadderRefused
+
+        reason = str(exc) if isinstance(exc, LadderRefused) else f"{type(exc).__name__}: {exc}"
+        print(json.dumps({"refused": reason}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps(out))
+    return 0
+
+
+def _models_train(
+    args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger
+) -> dict[str, Any]:
+    """The ladder over the point-in-time universe members, at the gate's stressed costs,
+    over ``[--from or history_from, in_sample_end)``."""
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance.rules import load_rules
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.models.artefact import default_models_dir
+    from trading_system.research import governance as gov
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.ml.config import load_model_training_config
+    from trading_system.research.ml.dataset import labelled_trades
+    from trading_system.research.ml.ladder import LadderRefused, check_window, train_ladder
+    from trading_system.research.screener.costs import research_costs
+    from trading_system.research.screener.data import load_bases
+    from trading_system.research.screener.trials import ScreenRefused, in_sample_end
+    from trading_system.research.universe.select import universe_members
+
+    target = _registry_target(config_dir, args.strategy)
+    gov.check_screenable(target.strategy)
+    rule = load_rules(config_dir / "intelligence" / "governance.yaml").models
+    if rule is None:
+        raise LadderRefused("governance rules have no models section")
+    cfg = load_model_training_config(config_dir / "research" / "models.yaml")
+    try:
+        end = in_sample_end(ledger, args.now)
+    except ScreenRefused as exc:
+        raise LadderRefused(str(exc)) from exc
+    start = args.start
+    if start is None:
+        history = load_research_data_config(config_dir / "research" / "data.yaml")
+        first = history.universe.history_from
+        start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+    check_window(ledger, target.key, target.spec_hash, start, end, rule, args.now)
+    stress = load_gate(config_dir / "intelligence" / "gate.yaml").in_sample
+    costs = research_costs(
+        load_research_settings(config_dir / "intelligence" / "research.yaml")
+    ).stressed(float(stress.stress_fee_multiplier), float(stress.stress_slippage_multiplier))
+    regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+    symbols = universe_members(store)
+    if not symbols:
+        raise ValueError("no universe members yet: run research universe first")
+    bases = load_bases(store, symbols, start, end, end, regime_cfg, _state_columns(target.strategy))
+    trades = labelled_trades(
+        bases,
+        target.strategy,
+        target.params,
+        costs,
+        start,
+        end,
+        _fundamentals_view(config_dir, args.user_data_dir),
+    )
+    result = train_ladder(
+        ledger,
+        trades,
+        key=target.key,
+        version=target.version,
+        spec=target.spec_hash,
+        start=start,
+        end=end,
+        rule=rule,
+        cfg=cfg,
+        models_dir=default_models_dir(),
+        now=args.now,
+    )
+    return {
+        "ladder_id": str(result.adoption.ladder_id),
+        "trades": len(trades),
+        "folds": len(result.adoption.folds),
+        "models": {rung: f"{a.name}@{a.version}" for rung, a in result.artefacts.items()},
+    }
+
+
 FORWARD_EVERY_DAYS = 7
 """Used when ``governance.yaml`` cannot be read: producing evidence promotes nothing."""
 
@@ -2648,6 +2750,24 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
         cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    rmod = research_sub.add_parser(
+        "models", help="the ML model ladder (research only; writes no model status)"
+    )
+    rmod_sub = rmod.add_subparsers(dest="research_models_command", required=True)
+    mtrain = rmod_sub.add_parser(
+        "train", help="train and record one model ladder of a strategy (in-sample)"
+    )
+    mtrain.add_argument("--strategy", required=True, help="registry strategy key")
+    mtrain.add_argument(
+        "--from",
+        dest="start",
+        type=_yyyymmdd,
+        default=None,
+        help="YYYYMMDD (default: universe history_from)",
+    )
+    mtrain.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
+    mtrain.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    mtrain.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     par = research_sub.add_parser(
         "parity",
         help="screener vs Freqtrade on the same candles; records a parity check (gate item 6)",

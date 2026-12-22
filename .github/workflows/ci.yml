@@ -29,7 +29,10 @@ jobs:
         run: uv run pytest -q tests/unit tests/integration --cov=trading_system.risk --cov-branch --cov-fail-under=100 --cov-report=term-missing
       - name: Research modules — 95% branch coverage
         run: uv run pytest -q tests/unit tests/integration --cov=trading_system.features --cov=trading_system.intelligence --cov=trading_system.strategies --cov=trading_system.portfolio --cov=trading_system.integrations.freqtrade.pipeline --cov=trading_system.research --cov-branch --cov-fail-under=95 --cov-report=term-missing
-      - run: uv run pip-audit
+      # CVE-2026-92786 (lightgbm 4.7.0, no fixed release): text-model parsing and SHAP only;
+      # research trains and dumps JSON, never parses a model or computes SHAP
+      # (test_lightgbm_never_parses_a_model_or_computes_shap). Research image only; D-93.
+      - run: uv run pip-audit --ignore-vuln CVE-2026-92786
 
   contract:
     # Contract tests against the pinned Freqtrade release, on the runtime Python.
