@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-22 — Phase 11: autonomous governance (branch `feat/phase-11-governance`, not merged)
+- Verified fact (code and tests). Status state machine `DRAFT` → `SCREENED` → `CONFIRMED` → `PAPER`, `SUSPENDED`, `RETIRED`, with a `strategy_transitions` evidence row per change and a `governance_evidence` table of raw trades (migration 0008). `VALIDATED` and `BACKTESTED` are read as legacy.
+- New package `trading_system.governance`: rule set `config/intelligence/governance.yaml` (ships unsigned), decision rules, two-year replay, generated `GOVERNANCE_RULEBOOK.md`, owner signing, strategy library.
+- Hourly governance job in `ops` replaces the D-39 drift pause; suspension and retirement run signed or unsigned, promotion only with both signatures and the kill switch off. Daily evidence job in `research` (one-slot reference, forward test, quarterly parity).
+- New commands: `governance status|replay|rulebook|sign|library|run-once|kill-switch|demote|release`, `research governance reference|forward`. Removed: `strategy mark-backtested`, `strategy clear-pause`. `strategy promote` is now `CONFIRMED` → `PAPER` and needs a one-slot reference.
+- `ops` mounts `config/intelligence` read-only, so `evidence calibrate` and `evidence sign` now run as one-off containers with it mounted read-write (D-84); the runbook writes calibration reports to `reports/evidence`.
+- Documents: this entry, architecture, strategy engine, validation, risk and security specs, project status, runbook (new §11; §3, §4, §6, §7, §8 and §10 updated), decisions D-72 to D-86; D-39 replaced, D-44, D-45 and D-69 updated.
+- Verified fact (measured): the replay misses its targets (seed 0: 61 detections against at least 80, 58 false suspensions against at most 10), and gate calibration still fails (D-42). **Open questions (owner):** D-82 and D-42; until both are decided neither rule set can be signed and nothing is promoted. D-85 also open.
+- Not verified: Docker images and the new mounts (no CI run; no Docker here), anything on real data or the owner's PC. No change to `config/risk/*`, `config/freqtrade/*`, risk limits, strategy YAML statuses or `dry_run`. No live trading, no API keys.
+
 ## 2026-12-21 — Phase 10: research engine and market-state model (branch `feat/phase-10-research-engine`, not merged)
 - Verified fact (code and tests). State feature library (`features/state`, `st_` columns on 1h, 4h, 1d, generated `MARKET_STATE_FEATURES.md`), including BTC reference, universe cross-section and calendar context.
 - Shared rule blocks; the three strategies rewired onto them with identical signals; JSON rule-block grammar 1.0 with generated `schema.json` and three library specs; `ConductorStrategy` and the pipeline run a grammar spec in research mode only.

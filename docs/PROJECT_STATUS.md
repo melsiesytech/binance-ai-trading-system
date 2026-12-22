@@ -126,5 +126,12 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Gate:** unsigned (D-42); no strategy can be promoted. Nothing here shows that any strategy is profitable.
 - **Open questions:** D-57 (research-only features), D-66 (private inbox access and result return), D-68 (risk refusals in parity), D-69 to D-71 (spec hash alignment before Phase 11, inbox duplicate detection, inbox clone size); D-42 to D-45 and D-55 from earlier phases.
 
+## Phase 11 implementation status (2026-12-22, branch feat/phase-11-governance, not merged)
+- **Verified fact (tests in the build environment):** the status state machine and transition records, rule signature and freeze reasons, suspension, reinstatement and retirement rules, the hourly ops job, owner commands, rulebook and signing refusals, the research evidence job, the library in the daily report.
+- **Verified fact (measured):** the replay of the suspension rule misses its targets (seed 0: 61 detections, target at least 80; 58 false suspensions, target at most 10; seeds 1 to 4 also fail). Gate calibration still fails (D-42).
+- **Consequence:** neither the gate nor the governance rules can be signed; nothing is promoted and every strategy stays DRAFT.
+- **Open questions (owner):** D-82 (replay), D-42 (gate calibration), D-85 (risk-reducing changes while unsigned); to confirm: D-44 (system comparison deferred), D-75 (owner promote without the governance signature).
+- **Not verified:** Docker images and config mounts (CI has not run; no Docker here), real data, the owner's PC (runbook §11). Nothing here shows that any strategy is profitable.
+
 ## Next milestone
-Merge of Phase 10 after the final branch review and CI, then the owner's acceptance (runbook §10). Still open: the first full 1h download on the owner's PC (runbook §9), capture throughput (D-55), D-42 (the gate must pass calibration and be signed before any promotion). The live-readiness assessment (Phase 13) stays separate, blocked on D-09/D-10 and needs explicit owner authorisation. **Owner decision:** D-54 is decided (keep the 10% cost rule, accept fewer than 30 pairs).
+Merge of Phase 10 after the final branch review and CI, then the owner's acceptance (runbook §10); Phase 11 follows after its final whole-branch review and the owner's approval. Still open: the first full 1h download on the owner's PC (runbook §9), capture throughput (D-55), D-42 (the gate must pass calibration and be signed before any promotion). The live-readiness assessment (Phase 13) stays separate, blocked on D-09/D-10 and needs explicit owner authorisation. **Owner decision:** D-54 is decided (keep the 10% cost rule, accept fewer than 30 pairs).
