@@ -6,7 +6,7 @@ import argparse
 import importlib.util
 import json
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1002,8 +1002,6 @@ def _select_week(
 
 
 def _research_universe(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
-    from datetime import date
-
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.store import StoreBusy
     from trading_system.research.universe import select as uni
@@ -1766,16 +1764,13 @@ def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledge
     pairs = load_allowlist(config_dir / "freqtrade" / "pairs.json")
     stored = set(store.symbols("1h"))
     if "BTCUSDT" not in stored:
-        gov.check_btc_coverage(None, None, first, end)
+        gov.check_btc_coverage([], first, end)
     missing = [p for p in pairs if p.replace("/", "") not in stored]
     if missing:
         raise gov.EvidenceRefused(f"allowlisted pairs not in the store: {', '.join(missing)}")
     frames = load_frames(store, pairs, first, end)
     btc = frames.get("BTC/USDT")
-    covered: tuple[Any, Any] = (None, None)
-    if btc is not None:
-        covered = (btc["date"].iloc[0], btc["date"].iloc[-1])
-    gov.check_btc_coverage(*covered, first, end)
+    gov.check_btc_coverage([] if btc is None else btc["date"], first, end)
     last_opens = {pair: frame["date"].iloc[-1] for pair, frame in frames.items()}
     for pair in pairs:
         if pair not in frames:  # no candle near the range: listed later, or stopped long ago
@@ -1803,6 +1798,16 @@ def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledge
         fundamentals=_fundamentals_view(config_dir, args.user_data_dir),
         now=args.now,
     )
+
+
+def _current_members(store: Any, end: datetime) -> list[str]:
+    """The symbols selected in the newest stored universe week that starts before ``end``."""
+    from trading_system.research.universe.select import load_selection, stored_weeks
+
+    last = (end - timedelta(microseconds=1)).date()
+    weeks = stored_weeks(store, date(2017, 1, 1), last)
+    selection = load_selection(store, weeks[-1]) if weeks else None
+    return [] if selection is None else selection.selected
 
 
 def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger) -> Any:
@@ -1835,13 +1840,11 @@ def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger:
     symbols = universe_members(store)
     if not symbols:
         raise ValueError("no universe members yet: run research universe first")
-    opens: tuple[Any, Any] = (None, None)
+    btc: Any = []
     if "BTCUSDT" in store.symbols("1h"):
         first = suspended_at - timedelta(hours=WARMUP_CANDLES)
         btc = store.klines("1h", ["BTCUSDT"], first, end, args.now)["open_time"]
-        if len(btc):
-            opens = (btc.min(), btc.max())
-    gov.check_btc_coverage(*opens, suspended_at, end)
+    gov.check_btc_coverage(btc, suspended_at, end)
     bases = load_bases(
         store,
         symbols,
@@ -1851,7 +1854,14 @@ def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger:
         regime_cfg,
         _state_columns(target.strategy),
     )
-    gov.check_data_end({s: b.frame["date"].iloc[-1] for s, b in bases.items()}, end)
+    # a former member may have stopped for good: only current members must be up to date
+    gov.check_data_end(
+        {
+            s: bases[s].frame["date"].iloc[-1] if s in bases else datetime(1970, 1, 1, tzinfo=UTC)
+            for s in _current_members(store, end)
+        },
+        end,
+    )
     return gov.forward_test(
         ledger,
         bases,

@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from research import screenkit as sk
 from research.helpers import put_hourly  # pythonpath = tests/unit (pyproject)
 from research.screenkit import save_week
 
 import trading_system.__main__ as cli
-from trading_system.domain.enums import StrategyStatus
+from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.domain.governance import GovernanceEvidence
 from trading_system.domain.intelligence import StrategyDefinition
 from trading_system.evidence.holdout import anchor_end
@@ -249,6 +250,8 @@ def test_reference_refuses_an_allowlisted_pair_not_stored(
         # stopped before the warm-up window: left out of the frames, still stale
         ("reference", START - timedelta(days=90), START - timedelta(days=60)),
         ("forward", START, END - timedelta(days=1, hours=1)),
+        # a current member with nothing left in the loaded window
+        ("forward", START - timedelta(days=90), START - timedelta(days=60)),
     ],
 )
 def test_stale_candles_are_refused(
@@ -276,3 +279,54 @@ def test_a_later_listing_and_a_last_day_gap_are_accepted(
     code, out = _run(capsys, root, *argv)
     # past every coverage check: only the flat prices give no trades
     assert code == 1 and out == {"refused": "reference has 0 trades; at least 20 needed"}
+
+
+@pytest.mark.parametrize("command", ["reference", "forward"])
+def test_a_gap_in_btc_inside_the_range_is_refused(
+    command: str, env: tuple[Ledger, Path], capsys: Any
+) -> None:
+    ledger, root = env
+    _suspend(ledger, START + timedelta(days=20))
+    _restore(root, "BTCUSDT", START, START + timedelta(days=30))
+    put_hourly(ResearchStore(root), "BTCUSDT", START + timedelta(days=32), END, quote_volume=1e7)
+    assert "BTC/USDT has a gap of more than a day" in _refused(capsys, ledger, root, command)
+
+
+def test_forward_accepts_a_former_member_that_stopped_and_keeps_its_open_loser(
+    env: tuple[Ledger, Path], capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger, root = env
+    store = ResearchStore(root)
+    _suspend(ledger, START + timedelta(days=20))
+    # SOL was a member until the week before the last one; its candles stop on day 40
+    for week in range(8):
+        monday = (START + timedelta(days=7 * week)).date()
+        select_module._path(store, monday).unlink()
+        save_week(store, monday, ["ETHUSDT", "SOLUSDT"] if week < 7 else ["ETHUSDT"])
+    stopped = START + timedelta(days=40)
+    _restore(root, "SOLUSDT", START, stopped)
+    monkeypatch.setattr(select_module, "universe_members", lambda _store: ["ETHUSDT", "SOLUSDT"])
+    real = cli._registry_target
+    # one signal, ten candles before SOL's last one (rows count from START), held for 24 h
+    scripted = sk.strategy(
+        {950: (98.0, None)},
+        path="vector",
+        exits=[{"block": "time_stop", "args": {"hours": "$max_hours"}}],
+        max_hours=24,
+    )
+    scripted.regimes = frozenset(RegimeLabel)  # flat prices: whatever the regime
+
+    def target_with_script(config_dir: Path, key: str) -> Any:
+        target = real(config_dir, key)
+        target.strategy = scripted
+        target.params = sk.params(scripted.doc)
+        return target
+
+    monkeypatch.setattr(cli, "_registry_target", target_with_script)
+    code, out = _run(capsys, root, "forward", "--strategy", KEY, "--now", END.isoformat())
+    assert code == 0, out
+    record = ledger.latest(GovernanceEvidence, kind="forward_test")
+    assert record is not None and record.costs["open_at_end_dropped"] == 0
+    sol = [t for t in record.trades if t["pair"] == "SOL/USDT"]
+    assert len(sol) == 1 and sol[0]["r"] < 0  # flat prices: the costs make it a loser
+    assert datetime.fromisoformat(sol[0]["closed"]) == stopped - timedelta(hours=1)

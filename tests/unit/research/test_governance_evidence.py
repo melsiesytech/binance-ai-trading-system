@@ -25,6 +25,7 @@ from trading_system.persistence.ledger import Ledger
 from trading_system.research.governance import (
     REFERENCE_ENGINE,
     EvidenceRefused,
+    check_btc_coverage,
     check_screenable,
     forward_test,
     one_slot_reference,
@@ -405,3 +406,23 @@ def test_spec_hash_is_registry_identity(ledger: Ledger) -> None:
     target = _registry_target(ROOT / "config", "trend-pullback")
     assert target.spec_hash == identity(ledger, row)
     assert target.version == row.version
+
+
+@pytest.mark.parametrize(
+    ("missing", "refused"),
+    [
+        (range(50, 73), False),  # opens a day apart
+        (range(50, 74), True),
+        (range(0, 30), True),  # a gap that straddles the start
+        (range(0, 20), False),  # mostly before the start
+    ],
+)
+def test_btc_gap_longer_than_a_day_is_refused(missing: range, refused: bool) -> None:
+    before = [S - 48 * H]  # warm-up history
+    opens = before + [S + i * H for i in range(N) if i not in missing]
+    start = S + 5 * H
+    if not refused:
+        check_btc_coverage(opens, start, S + N * H)
+        return
+    with pytest.raises(EvidenceRefused, match="gap of more than a day"):
+        check_btc_coverage(opens, start, S + N * H)

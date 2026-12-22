@@ -19,9 +19,10 @@ read, before anything is computed."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from typing import Any, Literal
 
 from trading_system.domain.enums import StrategyStatus
@@ -52,7 +53,8 @@ from trading_system.strategies.base import StrategySpec
 REFERENCE_ENGINE = f"screener {SCREENER_VERSION}/governance 11.0"
 MIN_REFERENCE_TRADES = 20
 MAX_DATA_LAG = timedelta(days=1)
-"""How far before ``end`` a pair's last stored candle may open."""
+"""How far before ``end`` a checked pair's last stored candle may open, and the longest step
+between two BTC candle opens inside the range."""
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -89,20 +91,21 @@ def check_reference_range(ledger: Ledger, start: datetime, end: datetime, now: d
         raise EvidenceRefused(f"start {start:%Y-%m-%d} is not before the end {end:%Y-%m-%d}")
 
 
-def check_btc_coverage(
-    first_open: datetime | None, last_open: datetime | None, start: datetime, end: datetime
-) -> None:
-    """The BTC reference must cover ``[start, end)``: without it BTC stress never fires.
-    ``None``: no BTC candles at all."""
-    if (
-        first_open is None
-        or last_open is None
-        or first_open > start
-        or last_open < end - MAX_DATA_LAG
-    ):
+def check_btc_coverage(opens: Iterable[datetime], start: datetime, end: datetime) -> None:
+    """The BTC reference must cover ``[start, end)`` without a hole of more than a day:
+    without it BTC stress never fires. ``opens``: the open times of the BTC candles read."""
+    ordered = sorted(opens)
+    if not ordered or ordered[0] > start or ordered[-1] < end - MAX_DATA_LAG:
         raise EvidenceRefused(
             f"BTC/USDT has no candles covering {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}"
         )
+    for before, after in pairwise(ordered):
+        # only the part of a hole that lies inside the range counts
+        if after > start and after - max(before, start) > MAX_DATA_LAG:
+            raise EvidenceRefused(
+                f"BTC/USDT has a gap of more than a day ({before:%Y-%m-%d %H:%M} to "
+                f"{after:%Y-%m-%d %H:%M}) inside the range"
+            )
 
 
 def check_data_end(last_opens: Mapping[str, datetime], end: datetime) -> None:
