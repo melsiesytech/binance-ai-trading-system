@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.events import SystemEvent
 from trading_system.evidence.gate import GateConfig, load_gate
+from trading_system.evidence.regime_cells import CellParams
 from trading_system.governance import rules as gr
 from trading_system.governance.decisions import risk_rule_sets
 from trading_system.persistence.db import make_engine, run_migrations
@@ -32,6 +33,7 @@ NOT_SIGNED = "governance rules not signed (approved_sha256 does not match the cu
 NO_EVENT = "no governance.signed ledger event for the current rules"
 KILL = "kill switch is on"
 GATE_CHANGED = "gate thresholds changed since governance signing"
+NO_SECTIONS = "governance rules lack the regime_cells or models section"
 GATE_SHA = load_gate(GATE_YAML).thresholds_sha256()
 
 
@@ -104,14 +106,20 @@ def test_shipped_rules_load_and_are_unsigned() -> None:
     assert rules.approved_sha256 is None
     assert rules.screen.min_trades == 30
     assert rules.suspension.min_dry_run_trades == 20
-    assert rules.suspension.percentile == Decimal("0.05")
+    assert rules.suspension.method == "cusum"
+    assert rules.suspension.bar_r == Decimal("0")
+    assert rules.suspension.threshold_sd == Decimal("15.5")
+    assert rules.suspension.min_reference_trades == 30
     assert rules.reinstatement.lower_bound_confidence == Decimal("0.80")
     assert rules.retirement.max_suspended_days == 90
     assert rules.replay.max_false_suspensions == 10
     assert len(rules.rules_sha256()) == 64
 
 
-@pytest.mark.parametrize("leaf", list(_leaves(_shipped())), ids=".".join)
+# suspension.method has a single allowed value; its own test below covers it
+@pytest.mark.parametrize(
+    "leaf", [x for x in _leaves(_shipped()) if x != ("suspension", "method")], ids=".".join
+)
 def test_every_value_is_in_the_hash(leaf: tuple[str, ...]) -> None:
     data = _shipped()
     before = gr.GovernanceRules.model_validate(data).rules_sha256()
@@ -136,19 +144,152 @@ def test_comment_only_edit_keeps_hash(tmp_path: Path) -> None:
     assert gr.load_rules(path).rules_sha256() == gr.load_rules(RULES_YAML).rules_sha256()
 
 
+def test_suspension_method_is_in_the_hash() -> None:
+    data = _shipped()
+    before = gr.snapshot_sha256(data, gr.GOVERNANCE_CODE_VERSION)
+    data["suspension"]["method"] = "percentile"
+    assert gr.snapshot_sha256(data, gr.GOVERNANCE_CODE_VERSION) != before
+    with pytest.raises(ValidationError):
+        gr.GovernanceRules.model_validate(data)
+
+
+def test_code_version_12_1() -> None:
+    assert gr.GOVERNANCE_CODE_VERSION == "12.1"
+
+
+def _percentile_suspension() -> dict[str, Any]:
+    """The suspension block as signed under 12.0 (D-82 replaced it)."""
+    return {"min_dry_run_trades": 20, "percentile": "0.05", "bootstrap_samples": 10000, "seed": 0}
+
+
+def test_12_0_snapshot_fails_closed(ledger: Ledger) -> None:
+    """A rule set signed with the percentile suspension rule cannot be evaluated any more: no
+    rule set at all, so the job suspends every PAPER strategy (suspend.rules_unusable)."""
+    old = _shipped()
+    del old["approved_sha256"]
+    old["suspension"] = _percentile_suspension()
+    payload = {
+        "rules": old,
+        "governance_code_version": "12.0",
+        "rules_sha256": gr.snapshot_sha256(old, "12.0"),
+        "gate_thresholds_sha256": GATE_SHA,
+    }
+    ledger.record(SystemEvent(recorded_at=T0, kind=gr.SIGNED, payload=payload))
+    state = gr.rule_state(RULES_YAML, ledger)
+    assert state.current is not None  # the file itself is fine
+    assert state.snapshot_unusable and state.signed_snapshot is None and not state.signed
+    assert risk_rule_sets(state) == []
+
+
+def test_shipped_rules_have_cells_and_models() -> None:
+    rules = gr.load_rules(RULES_YAML)
+    assert rules.approved_sha256 is None
+    cells, models = rules.regime_cells, rules.models
+    assert cells is not None and models is not None
+    assert cells.params() == CellParams(Decimal("0.95"), 30)
+    assert (models.folds, models.min_folds_improved, models.embargo_hours) == (4, 3, 168)
+    assert (models.min_fold_trades, models.lower_bound_confidence) == (30, Decimal("0.80"))
+    assert (models.bootstrap_samples, models.seed, models.max_ladders_per_window) == (2000, 0, 1)
+    target = models.calibration
+    assert (target.runs, target.seed, target.trades_per_fold) == (100, 0, 150)
+    assert (target.weeks_per_fold, target.win_r, target.loss_r) == (13, Decimal(2), Decimal(-1))
+    assert target.planted_edge_r == Decimal("0.3")
+    assert target.planted_accuracy == Decimal("0.8")
+    assert target.keep_share == Decimal("0.5")
+    assert (target.max_null_adoptions, target.min_power_adoptions) == (5, 80)
+
+
+def test_new_values_in_hash() -> None:
+    leaves = {leaf[0] for leaf in _leaves(_shipped())}
+    assert {"regime_cells", "models"} <= leaves  # test_every_value_is_in_the_hash covers each
+
+
+def _without_new_sections() -> dict[str, Any]:
+    data = _shipped()
+    del data["regime_cells"], data["models"]
+    return data
+
+
+def test_snapshot_without_new_sections_still_validates(tmp_path: Path, ledger: Ledger) -> None:
+    """A rule set signed under 11.0 keeps suspending and retiring."""
+    old = _without_new_sections()
+    del old["approved_sha256"]
+    payload = {
+        "rules": old,
+        "governance_code_version": "11.0",
+        "rules_sha256": gr.snapshot_sha256(old, "11.0"),
+        "gate_thresholds_sha256": GATE_SHA,
+    }
+    ledger.record(SystemEvent(recorded_at=T0, kind=gr.SIGNED, payload=payload))
+    state = gr.rule_state(RULES_YAML, ledger)
+    assert not state.snapshot_unusable and not state.signed
+    snapshot = state.signed_snapshot
+    assert snapshot is not None and snapshot.regime_cells is None and snapshot.models is None
+    assert snapshot in risk_rule_sets(state)
+
+
+@pytest.mark.parametrize("section", ["regime_cells", "models"])
+def test_missing_section_freezes(tmp_path: Path, ledger: Ledger, section: str) -> None:
+    data = _shipped()
+    del data[section]
+    data["approved_sha256"] = gr.GovernanceRules.model_validate(data).rules_sha256()
+    path = _file(tmp_path, data)
+    _sign_event(ledger, gr.load_rules(path))
+    state = gr.rule_state(path, ledger)
+    args = (state, _signed_gate(), RISK.max_drawdown, RISK.risk_per_trade, False)
+    assert gr.freeze_reasons(*args) == [NO_SECTIONS]
+
+
+@pytest.mark.parametrize(
+    ("block", "key", "value"),
+    [
+        (("regime_cells",), "confidence", "1"),
+        (("regime_cells",), "confidence", "0.49"),
+        (("regime_cells",), "min_cell_trades", 1),
+        (("models",), "min_folds_improved", 0),
+        (("models",), "min_folds_improved", 5),
+        (("models",), "extra", 1),
+        (("models", "calibration"), "win_r", "0"),
+        (("models", "calibration"), "loss_r", "0"),
+        (("models", "calibration"), "keep_share", "0"),
+        (("models", "calibration"), "keep_share", "1"),
+        (("models", "calibration"), "planted_accuracy", "0.5"),
+        (("models", "calibration"), "planted_accuracy", "1.01"),
+        (("models", "calibration"), "planted_edge_r", "1"),
+    ],
+)
+def test_new_bounds_refused(block: tuple[str, ...], key: str, value: Any) -> None:
+    data = _shipped()
+    node = data
+    for name in block:
+        node = node[name]
+    node[key] = value
+    with pytest.raises(ValidationError):
+        gr.GovernanceRules.model_validate(data)
+
+
 def test_code_version_in_hash(monkeypatch: pytest.MonkeyPatch) -> None:
     rules = gr.load_rules(RULES_YAML)
-    assert gr.GOVERNANCE_CODE_VERSION == "11.0"
     before = rules.rules_sha256()
-    monkeypatch.setattr(gr, "GOVERNANCE_CODE_VERSION", "11.1")
+    monkeypatch.setattr(gr, "GOVERNANCE_CODE_VERSION", "12.2")
     assert rules.rules_sha256() != before
 
 
 @pytest.mark.parametrize(
     ("block", "key", "value"),
     [
-        ("suspension", "percentile", "0"),
-        ("suspension", "percentile", "0.6"),
+        ("suspension", "threshold_sd", "0"),
+        ("suspension", "threshold_sd", "-1"),
+        ("suspension", "threshold_sd", "NaN"),
+        ("suspension", "bar_r", "Infinity"),
+        ("suspension", "threshold_sd", "100.0001"),
+        ("suspension", "threshold_sd", "1000"),
+        ("suspension", "bar_r", "-1.0001"),
+        ("suspension", "bar_r", "1.0001"),
+        ("suspension", "method", "percentile"),
+        ("suspension", "min_reference_trades", 1),
+        ("suspension", "min_reference_trades", True),
+        ("suspension", "percentile", "0.05"),
         ("suspension", "min_dry_run_trades", 0),
         ("suspension", "min_dry_run_trades", True),
         ("reinstatement", "lower_bound_confidence", "0.49"),
@@ -166,6 +307,22 @@ def test_bounds_refused(block: str, key: str, value: Any) -> None:
     data[block][key] = value
     with pytest.raises(ValidationError):
         gr.GovernanceRules.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("threshold_sd", "100"),
+        ("threshold_sd", "0.0001"),
+        ("bar_r", "-1"),
+        ("bar_r", "1"),
+    ],
+)
+def test_suspension_bounds_inclusive(key: str, value: str) -> None:
+    """threshold_sd in (0, 100] and bar_r in [-1, 1]: the edges themselves are accepted."""
+    data = _shipped()
+    data["suspension"][key] = value
+    assert getattr(gr.GovernanceRules.model_validate(data).suspension, key) == Decimal(value)
 
 
 def test_signed_needs_matching_file_and_ledger_event(tmp_path: Path, ledger: Ledger) -> None:
@@ -196,7 +353,7 @@ def test_signed_payload_format() -> None:
     assert payload["governance_code_version"] == gr.GOVERNANCE_CODE_VERSION
     assert "approved_sha256" not in payload["rules"]
     assert payload["rules_sha256"] == rules.rules_sha256()
-    assert gr.snapshot_sha256(payload["rules"], "11.0") == rules.rules_sha256()
+    assert gr.snapshot_sha256(payload["rules"], "12.1") == rules.rules_sha256()
 
 
 def test_snapshot_survives_code_upgrade(
@@ -204,7 +361,7 @@ def test_snapshot_survives_code_upgrade(
 ) -> None:
     path, rules = _approved(tmp_path)
     _sign_event(ledger, rules)
-    monkeypatch.setattr(gr, "GOVERNANCE_CODE_VERSION", "11.1")
+    monkeypatch.setattr(gr, "GOVERNANCE_CODE_VERSION", "12.2")
 
     # unchanged values, but the signature is for the old code
     state = gr.rule_state(path, ledger)
@@ -237,8 +394,8 @@ def test_unusable_snapshot(tmp_path: Path, ledger: Ledger, damage: str) -> None:
     elif damage == "not_a_dict":
         payload["rules"] = None
     elif damage == "missing_field":  # intact, but the current models require more
-        del payload["rules"]["suspension"]["seed"]
-        payload["rules_sha256"] = gr.snapshot_sha256(payload["rules"], "11.0")
+        del payload["rules"]["suspension"]["threshold_sd"]
+        payload["rules_sha256"] = gr.snapshot_sha256(payload["rules"], "12.1")
     else:
         del payload["rules_sha256"]
     ledger.record(SystemEvent(recorded_at=T0, kind=gr.SIGNED, payload=payload))

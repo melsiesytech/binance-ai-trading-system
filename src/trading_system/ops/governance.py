@@ -25,6 +25,11 @@ multipliers, and a one-slot reference of the current engine over the current all
 write into PAPER re-checks, inside its transaction, that no other strategy is live, the kill
 switch is off and, for a reinstatement, that the owner does not hold the suspension.
 
+After the strategies, ``governance.models.run_models`` takes the model steps (spec 6.6) with
+the same freeze reasons: a model is retired always, signed or not (critical alert for an ACTIVE
+one); it moves forward (RESEARCH -> CANDIDATE -> VALIDATED -> ACTIVE, one step per run) only
+when promotion is open. Its transitions are ``GovernanceRun.model_transitions``.
+
 The job never creates, sizes or approves a trade, never writes ``config/``, and every
 statistic is recomputed here from raw per-trade R. Fail closed: anything doubtful means no
 promotion, and a live strategy that cannot be evaluated is suspended."""
@@ -46,6 +51,7 @@ from trading_system.config.risk import RiskConfig, load_risk_config
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import GovernanceEvidence, StrategyTransition
 from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
+from trading_system.domain.models import ModelTransition
 from trading_system.domain.research import ParityCheck, ResearchTrial
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import GateConfig, ParityGate, load_gate
@@ -55,15 +61,20 @@ from trading_system.governance import rules as gr
 from trading_system.governance.decisions import (
     Check,
     confirm_check,
+    cusum_shortfall,
+    max_shortfall,
     may_reinstate,
-    reference_percentile,
+    reference_problem,
+    reference_sigma,
     reinstatement_check,
     retirement_check,
     risk_rule_sets,
     screen_check,
+    shortfall_threshold,
     suspension_checks,
 )
 from trading_system.governance.library import LibraryRow, governance_header, library_view
+from trading_system.governance.models import run_models
 from trading_system.governance.provenance import forward_mismatch, reference_mismatch
 from trading_system.governance.states import (
     RuleStamp,
@@ -74,6 +85,7 @@ from trading_system.governance.states import (
 from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.intelligence.evaluation.ledger_view import trade_outcomes
 from trading_system.intelligence.evaluation.trades import TradeOutcome
+from trading_system.models.artefact import default_models_dir
 from trading_system.ops.alerts import Alert, CheckState
 from trading_system.ops.scheduler import JobResult
 from trading_system.persistence.ledger import Ledger
@@ -113,10 +125,12 @@ _NO_PARITY = ParityGate(
 
 @dataclass(frozen=True)
 class GovernancePaths:
-    """``reports_dir / "validation"`` holds the ``validate`` reports."""
+    """``reports_dir / "validation"`` holds the ``validate`` reports; ``models_dir`` the model
+    artefacts (read only)."""
 
     config_dir: Path
     reports_dir: Path
+    models_dir: Path = field(default_factory=default_models_dir)
 
 
 @dataclass(frozen=True)
@@ -135,6 +149,7 @@ class GovernanceRun:
     alerts: list[Alert]
     failed: bool = False
     conditions: dict[str, CheckState] = field(default_factory=dict)
+    model_transitions: list[ModelTransition] = field(default_factory=list)
 
 
 def condition_alerts(run: GovernanceRun) -> list[Alert]:
@@ -375,33 +390,44 @@ class _Run:
             "entry_at": entry.isoformat(),
             "n": n,
             "mean_r": mean,
-            "p5_r": None,
+            "cusum_r": None,
+            "threshold_r": None,
+            "sigma_ref": None,
             "reference_id": None if ref is None else str(ref.id),
             "reference_trades": 0 if reference_r is None else len(reference_r),
             "parity_check_id": None if first is None else str(first.id),
             "full_parity_check_id": None if full is None else str(full.id),
             "checks": [{"rule": c.rule, "reason": c.reason, "metrics": c.metrics} for c in checks],
         }
-        if checks:
-            evidence["p5_r"] = self.p5(checks, dry_run_r, reference_r)
+        evidence |= self.shortfall(checks, dry_run_r, reference_r)
         return checks, evidence
 
-    def p5(
+    def shortfall(
         self, checks: list[Check], dry_run_r: list[float], reference_r: list[float] | None
-    ) -> float | None:
-        """The percentile floor the dry-run mean was compared with."""
+    ) -> dict[str, float | None]:
+        """The highest shortfall tally since ``min_dry_run_trades`` (D-82; with fewer trades,
+        the tally so far), its threshold and the reference SD: those of the expectancy check
+        if it fired, otherwise of the first rule set; None where they cannot be
+        computed (no usable reference, or non-finite trades)."""
+        keys = ("cusum_r", "threshold_r", "sigma_ref")
         for c in checks:
             if c.rule == "suspend.expectancy":
-                return float(c.metrics["percentile_r"])
-        usable = bool(reference_r) and all(math.isfinite(r) for r in reference_r or ())
-        if not (usable and reference_r and dry_run_r):
-            return None
-        rule = self.sets[0].suspension
-        return _finite(
-            reference_percentile(
-                reference_r, len(dry_run_r), rule.percentile, rule.bootstrap_samples, rule.seed
-            )
+                return {key: float(c.metrics[key]) for key in keys}
+        rules = [r.suspension for r in self.sets]
+        if reference_r is None or reference_problem(reference_r, rules) is not None:
+            return dict.fromkeys(keys)
+        rule, sigma = rules[0], reference_sigma(reference_r)
+        bar = float(rule.bar_r)
+        tally = (  # before min_dry_run_trades nothing is judged: the tally so far
+            cusum_shortfall(dry_run_r, bar)
+            if len(dry_run_r) < rule.min_dry_run_trades
+            else max_shortfall(dry_run_r, bar, rule.min_dry_run_trades)
         )
+        return {
+            "cusum_r": _finite(tally),
+            "threshold_r": _finite(shortfall_threshold(rule, sigma)),
+            "sigma_ref": _finite(sigma),
+        }
 
     def suspend_live(self, d: StrategyDefinition, spec: str) -> StrategyDefinition:
         """Step 2: returns the current row afterwards (SUSPENDED if a rule fired)."""
@@ -495,6 +521,11 @@ class _Run:
         if config is None:
             self.notes.append(f"{d.strategy_key}: stays CONFIRMED (config version missing)")
             return
+        rules = self.state.current
+        section = None if rules is None else rules.regime_cells
+        cell_params = None if section is None else section.params()
+        # the reference must be long enough for every rule set suspension runs with (D-76)
+        min_reference = max((r.suspension.min_reference_trades for r in self.sets), default=None)
         try:
             report, digest = read_report(path)
             reasons = check_promotion(
@@ -506,12 +537,23 @@ class _Run:
                 risk.max_drawdown,
                 risk.risk_per_trade,
                 allowlist=self.allowlist(),
+                cell_params=cell_params,
+                min_reference_trades=min_reference,
             )
             if reasons:
                 self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {'; '.join(reasons)}")
                 return
             evidence, payload = promotion_record(
-                self.ledger, d, spec, report, digest, path.name, gate, allowlist=self.allowlist()
+                self.ledger,
+                d,
+                spec,
+                report,
+                digest,
+                path.name,
+                gate,
+                allowlist=self.allowlist(),
+                cell_params=cell_params,
+                min_reference_trades=min_reference,
             )
         except PromotionRefused as exc:
             self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {exc}")
@@ -682,12 +724,16 @@ def library_rows(ledger: Ledger, keys: Sequence[str], paths: GovernancePaths) ->
     except (OSError, ValueError):
         allowlist = None
     gate, _ = _load(load_gate, paths.config_dir / "intelligence" / "gate.yaml", "gate.yaml")
+    rules, _ = _load(
+        gr.load_rules, paths.config_dir / "intelligence" / "governance.yaml", "governance.yaml"
+    )
     return library_view(
         ledger,
         keys,
         paths.reports_dir / "validation",
         allowlist=allowlist,
         parity_gate=None if gate is None else gate.parity,
+        model_rule=None if rules is None else rules.models,
     )
 
 
@@ -759,7 +805,24 @@ def run_once(
     for key in names:
         run.strategy(key)
         run.conditions.setdefault(f"governance.check.{key}", CheckState("ok", "ok"))
-    return GovernanceRun(run.transitions, frozen, run.notes, run.alerts, run.failed, run.conditions)
+    models: list[ModelTransition] = []
+    try:  # after the strategies: a model follows its strategy's status of this run
+        rule = None if state.current is None else state.current.models
+        moved = run_models(ledger, paths.models_dir, rule, run.stamp, frozen, now)
+        models = moved.transitions
+        run.notes += moved.notes
+        run.alerts += [Alert(a.level, a.key, a.message) for a in moved.alerts]
+        run.failed |= moved.failed
+        run.conditions |= {
+            key: CheckState("ok", "ok") if detail is None else CheckState("critical", detail)
+            for key, detail in moved.conditions.items()
+        }
+    except Exception as exc:  # the strategy steps above stand; tell the owner
+        run.failed = True
+        run.notes.append(f"model steps failed: {_error(exc)}")
+    return GovernanceRun(
+        run.transitions, frozen, run.notes, run.alerts, run.failed, run.conditions, models
+    )
 
 
 def governance_job(
@@ -777,7 +840,12 @@ def governance_job(
         head = (
             f"promotion frozen: {'; '.join(result.frozen)}" if result.frozen else "promotion open"
         )
-        summary = "; ".join([head, *(result.notes or ([] if result.frozen else ["nothing to do"]))])
+        moved = [
+            f"model {t.name} {t.version} {t.from_status.value} -> {t.to_status.value} ({t.rule})"
+            for t in result.model_transitions
+        ]
+        done = [*moved, *result.notes]
+        summary = "; ".join([head, *(done or ([] if result.frozen else ["nothing to do"]))])
         alerts = list(result.alerts)
         if observe is None:
             alerts += condition_alerts(result)

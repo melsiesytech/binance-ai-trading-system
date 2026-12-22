@@ -3,10 +3,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from features.statekit import synthetic_1h
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from trading_system.domain.enums import RegimeLabel
+from trading_system.domain.enums import VOLATILITY_LABELS, RegimeLabel
+from trading_system.features.pipeline import build_features, resample_4h
 from trading_system.intelligence.regime.rules import (
     RULESET,
     RegimeConfig,
@@ -47,8 +49,8 @@ def label(**kw: float) -> tuple[str, float]:
     return out["regime_label"].iloc[0], float(out["regime_confidence"].iloc[0])
 
 
-def test_ruleset_version() -> None:
-    assert RULESET.name == "regime-rules" and RULESET.version == "1.0.0"
+def test_ruleset_version_is_1_1_0() -> None:
+    assert RULESET.name == "regime-rules" and RULESET.version == "1.1.0"
     assert RULESET.kind == "ruleset" and len(RULESET.code_hash) == 64
 
 
@@ -135,3 +137,86 @@ def test_row_wise_so_no_look_ahead(rows: list[tuple[float, float, float]]) -> No
 
 def test_config_type() -> None:
     assert isinstance(CFG, RegimeConfig)
+
+
+# --- volatility axis (ruleset 1.1.0) -----------------------------------------------------
+
+
+def _atr_frame(values: list[float]) -> pd.DataFrame:
+    return pd.concat([frame(atr_pct=v) for v in values], ignore_index=True)
+
+
+def _features(n: int = 1200) -> pd.DataFrame:
+    raw = synthetic_1h(n, 3, taker=False)
+    return build_features(raw, resample_4h(raw), None)
+
+
+def test_volatility_config_values() -> None:
+    assert CFG.vol_rank_window == 720 and CFG.vol_high_above == 0.5
+    assert frozenset({"LOW_VOLATILITY", "HIGH_VOLATILITY"}) == VOLATILITY_LABELS
+
+
+@pytest.mark.parametrize("window", [23, 901])
+def test_regime_config_refuses_window_out_of_bounds(tmp_path: Path, window: int) -> None:
+    text = (ROOT / "config/intelligence/regime.yaml").read_text()
+    bad = tmp_path / "r.yaml"
+    bad.write_text(text.replace("vol_rank_window: 720", f"vol_rank_window: {window}"))
+    with pytest.raises(ValueError, match="vol_rank_window"):
+        load_regime_config(bad)
+
+
+def test_volatility_axis_median_split() -> None:
+    cfg = CFG.model_copy(update={"vol_rank_window": 24})
+    rising = [0.01 + 0.001 * i for i in range(48)]
+    out = classify(_atr_frame(rising + rising[::-1]), cfg)
+    assert (out["vol_label"].iloc[:23] == RegimeLabel.UNCERTAIN).all()
+    assert (out["vol_label"].iloc[23:48] == RegimeLabel.HIGH_VOLATILITY).all()
+    assert (out["vol_label"].iloc[-20:] == RegimeLabel.LOW_VOLATILITY).all()
+    assert out["vol_rank"].iloc[47] == 1.0
+
+
+def test_volatility_rank_at_the_split_is_low() -> None:
+    cfg = CFG.model_copy(update={"vol_rank_window": 24})
+    # the last value ranks exactly 12 of 24
+    out = classify(_atr_frame([float(i) for i in range(12)] + [100.0] * 11 + [10.5]), cfg)
+    assert out["vol_rank"].iloc[-1] == 0.5
+    assert out["vol_label"].iloc[-1] == RegimeLabel.LOW_VOLATILITY
+
+
+def test_volatility_label_is_causal() -> None:
+    f = _features()
+    full = classify(f, CFG)
+    for t in (740, 900, 1100):
+        part = classify(f.iloc[: t + 1], CFG)
+        pd.testing.assert_frame_equal(
+            full.iloc[: t + 1][["vol_rank", "vol_label"]], part[["vol_rank", "vol_label"]]
+        )
+
+
+def test_volatility_uncertain_before_warmup() -> None:
+    out = classify(_features(), CFG)
+    # atr14 is first known on the 14th candle: the window is full on candle window + 13
+    first = CFG.vol_rank_window + 12
+    assert (out["vol_label"].iloc[:first] == RegimeLabel.UNCERTAIN).all()
+    assert out["vol_label"].iloc[first:].isin([v.value for v in VOLATILITY_LABELS]).all()
+
+
+def test_volatility_missing_atr_is_uncertain() -> None:
+    cfg = CFG.model_copy(update={"vol_rank_window": 24})
+    out = classify(_atr_frame([0.01] * 30 + [np.nan]), cfg)
+    assert out["vol_label"].iloc[-1] == RegimeLabel.UNCERTAIN
+
+
+def test_trend_labels_unchanged_by_volatility_axis() -> None:
+    f = _features()
+    low = classify(f, CFG.model_copy(update={"vol_high_above": 0.1}))
+    high = classify(f, CFG.model_copy(update={"vol_high_above": 0.9}))
+    columns = ["regime_label", "regime_confidence"]
+    pd.testing.assert_frame_equal(low[columns], high[columns])
+    assert (low["vol_label"] != high["vol_label"]).any()
+
+
+def test_evidence_carries_volatility() -> None:
+    cfg = CFG.model_copy(update={"vol_rank_window": 24})
+    ev = evidence_for(classify(_atr_frame([0.01] * 24), cfg).iloc[-1])
+    assert ev["volatility"] == "HIGH_VOLATILITY" and ev["vol_rank"] == "1.0"

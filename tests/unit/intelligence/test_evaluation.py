@@ -41,6 +41,7 @@ def labelled(n: int = 3000, informative: bool = True, seed: int = 1) -> pd.DataF
             "date": pd.date_range("2025-01-01", periods=n, freq="1h", tz="UTC"),
             "close": close,
             "regime_label": label,
+            "vol_label": "UNCERTAIN",
         }
     )
 
@@ -57,6 +58,25 @@ def test_regime_report_separates_informative_labels() -> None:
     assert noise["separation"] < 0.02
     assert noise["flip_rate"] > 0.5
     assert "not evidence of future profit" in good["disclaimer"]
+
+
+def test_regime_report_volatility_axis() -> None:
+    f = labelled()
+    rng = np.random.default_rng(7)
+    f["vol_label"] = np.repeat(
+        rng.choice(["LOW_VOLATILITY", "HIGH_VOLATILITY"], size=len(f) // 48 + 1), 48
+    )[: len(f)]
+    f.loc[:99, "vol_label"] = "UNCERTAIN"
+    logc = np.log(f["close"].to_numpy())
+    drift = np.where(f["vol_label"] == "HIGH_VOLATILITY", 0.004, -0.004)
+    f["close"] = 100 * np.exp(np.cumsum(drift + np.diff(logc, prepend=logc[0]) * 0.1))
+    r = regime_report({"A/USDT": f}, horizon=24)
+    vol = r["volatility"]
+    assert set(vol["by_label"]) == {"LOW_VOLATILITY", "HIGH_VOLATILITY", "UNCERTAIN"}
+    assert vol["by_label"]["HIGH_VOLATILITY"]["mean_forward_return"] > 0
+    assert vol["by_label"]["LOW_VOLATILITY"]["mean_forward_return"] < 0
+    assert vol["separation"] > 0.3
+    assert sum(v["count"] for v in vol["by_label"].values()) == r["candles"]
 
 
 def test_forward_returns_never_cross_the_end() -> None:

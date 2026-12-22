@@ -1,5 +1,6 @@
 """Screener trade summaries: expectancy in R, its weekly block-bootstrap lower bound
-(``evidence.stats``, the gate's statistic) and the per-pair and per-regime breakdowns."""
+(``evidence.stats``, the gate's statistic) and the per-pair, per-regime
+and per-cell (trend and volatility) breakdowns."""
 
 from __future__ import annotations
 
@@ -30,7 +31,8 @@ def summarise(
     trades: Sequence[SimTrade], *, confidence: float = 0.95, n_boot: int = 2000
 ) -> dict[str, Any]:
     """``trades``, ``expectancy_r`` (None without trades), ``lower_bound_r`` (None when the
-    trades span fewer than two weeks), ``per_pair`` and ``by_regime``."""
+    trades span fewer than two weeks), ``per_pair``, ``by_regime``
+    and ``by_cell`` (keys ``<trend>/<volatility>``)."""
     try:
         bound: float | None = expectancy_lower_bound(trades_r(trades), confidence, n_boot=n_boot)
     except Insufficient:
@@ -41,4 +43,5 @@ def summarise(
         "lower_bound_r": bound,
         "per_pair": _groups(trades, lambda t: t.pair),
         "by_regime": _groups(trades, lambda t: t.regime),
+        "by_cell": _groups(trades, lambda t: f"{t.regime}/{t.volatility}"),
     }

@@ -1,4 +1,4 @@
-"""The research service (``python -m trading_system research run``): four scheduled jobs.
+"""The research service (``python -m trading_system research run``): five scheduled jobs.
 
 ``archive_update`` syncs the checksum-verified archive every few hours: 1h klines for every
 USDT symbol and 1m klines for every pair ever selected (``config/research/data.yaml``
@@ -36,6 +36,11 @@ confirmed), a parity check once new in-sample data exists (PAPER or VALIDATED; D
 quarter) and a forward test every ``forward_every_days`` days (SUSPENDED). A refusal is a
 note; any other failure is not ok with a warning. The job changes no status.
 
+``models`` (Phase 12) trains, once a day and after governance, one model ladder for each
+registry strategy that is CONFIRMED, PAPER or VALIDATED and has none for the current in-sample
+end: so once per in-sample window, about once a quarter. A refusal is a note; any other failure
+is not ok with a warning. The job changes no status.
+
 All jobs hold the store lock (``ResearchStore.lock``) while they run; a job that finds it
 held by a manual command returns "busy" (not ok, no alert): the scheduler logs it and runs the
 job again on the next tick.
@@ -56,6 +61,7 @@ from typing import Any
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import GovernanceEvidence
 from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.models import ModelAdoption
 from trading_system.domain.research import ParityCheck
 from trading_system.evidence.inputs import latest_full_parity
 from trading_system.governance.provenance import reference_mismatch
@@ -86,6 +92,7 @@ from trading_system.research.inbox import (
     run_git,
     write_results,
 )
+from trading_system.research.ml.ladder import USE, LadderRefused, LadderResult
 from trading_system.research.screener.trials import ScreenRefused, in_sample_end
 from trading_system.research.universe import select as uni
 from trading_system.research.universe.metrics import StopFn
@@ -99,6 +106,7 @@ WAITING_KEY = "research.universe.waiting"
 INBOX_KEY = "research.inbox"
 INBOX_ALERT_ITEMS = 5
 GOVERNANCE_KEY = "research.governance"
+MODELS_KEY = "research.models"
 ALERT_CHARS = 400
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -464,6 +472,9 @@ _REFERENCE_STATUSES = frozenset(
     }
 )
 _PARITY_STATUSES = frozenset({StrategyStatus.PAPER, StrategyStatus.VALIDATED})
+_MODEL_STATUSES = frozenset(
+    {StrategyStatus.CONFIRMED, StrategyStatus.PAPER, StrategyStatus.VALIDATED}
+)
 
 
 def _forward_due(ledger: Ledger, key: str, spec: str, now: datetime, every_days: int) -> bool:
@@ -569,6 +580,66 @@ def governance_job(
     return run
 
 
+# ---- models -----------------------------------------------------------------------------
+
+
+def models_job(
+    ledger: Ledger,
+    keys: Callable[[], Sequence[str]],
+    train: Callable[[str, datetime], LadderResult],
+) -> Callable[[datetime], JobResult]:
+    """Train each CONFIRMED, PAPER or VALIDATED registry strategy that has no model ladder for
+    the current in-sample end. One strategy's refusal is a note and its failure a warning;
+    neither stops the rest. Writes no status."""
+
+    def run(now: datetime) -> JobResult:
+        done: list[str] = []
+        notes: list[str] = []
+        failed: list[str] = []
+
+        def attempt(label: str, step: Callable[[], None]) -> None:
+            try:
+                step()
+            except (LadderRefused, EvidenceRefused, ScreenRefused) as exc:
+                notes.append(f"{label}: {exc}")
+            except Exception as exc:  # the other strategies must still get their ladders
+                failed.append(f"{label}: {type(exc).__name__}: {' '.join(str(exc).split())}")
+
+        def evaluate(key: str) -> None:
+            row = ledger.latest(StrategyDefinition, strategy_key=key)
+            if row is None or row.status not in _MODEL_STATUSES:
+                return
+            trained = ledger.latest(
+                ModelAdoption,
+                spec_hash=identity(ledger, row),
+                use=USE,
+                data_to=in_sample_end(ledger, now),
+            )
+            if trained is None:
+                train(key, now)
+                done.append(f"{key} ladder")
+
+        names: list[str] = []
+
+        def read_keys() -> None:
+            names.extend(keys())
+
+        attempt("registry", read_keys)
+        for key in names:
+            attempt(key, partial(evaluate, key))
+        summary = f"recorded: {', '.join(done) or 'nothing'}"
+        if notes:
+            summary += "; " + _names(notes)
+        if not failed:
+            return JobResult(True, summary)
+        text = f"Research model training failed: {_names(failed)}"[:ALERT_CHARS]
+        return JobResult(
+            False, f"{summary}; {_names(failed)}", [Alert("warning", MODELS_KEY, text)]
+        )
+
+    return run
+
+
 def under_store_lock(
     store: ResearchStore, job: Callable[[datetime], JobResult]
 ) -> Callable[[datetime], JobResult]:
@@ -598,10 +669,11 @@ def research_jobs(
     reports_dir: Path,
     inbox: Callable[[datetime], JobResult] | None = None,
     governance: Callable[[datetime], JobResult] | None = None,
+    models: Callable[[datetime], JobResult] | None = None,
 ) -> list[Job]:
     """The archive job first: on a start both are due, and the selection needs fresh data.
-    The inbox job (when given) runs after the data it screens on, and the governance job
-    (when given) last."""
+    The inbox job (when given) runs after the data it screens on, then the governance job
+    and the models job (when given) last."""
     budget = ops_cfg.marketdata.budget_bytes
     warned: dict[str, datetime] = {}
     s = cfg.schedules
@@ -632,6 +704,8 @@ def research_jobs(
         jobs.append(Job("inbox", s["inbox"], inbox))
     if governance is not None:
         jobs.append(Job("governance", s["governance"], governance))
+    if models is not None:
+        jobs.append(Job("models", s["models"], models))
     return jobs
 
 
@@ -647,6 +721,7 @@ def build_research_scheduler(
     notify: Callable[[Alert], object],
     inbox: Callable[[datetime], JobResult] | None = None,
     governance: Callable[[datetime], JobResult] | None = None,
+    models: Callable[[datetime], JobResult] | None = None,
 ) -> Scheduler:
     jobs = research_jobs(
         cfg,
@@ -659,6 +734,7 @@ def build_research_scheduler(
         reports_dir,
         inbox,
         governance,
+        models,
     )
     # one archive pass can outlast several ticks: that is not a resume from sleep
     return Scheduler(jobs, ledger, notify=notify, tick=ops_cfg.tick, detect_resume=False)

@@ -321,6 +321,13 @@ def test_wide_stop_never_trades(path: str) -> None:
     assert len(run(b, sk.strategy({0: (95.5, None)}, path=path))) == 1  # exactly 4.5%
 
 
+@pytest.mark.parametrize("path", PATHS)
+def test_sim_trade_carries_volatility_label(path: str) -> None:
+    vols = ["HIGH_VOLATILITY", *["LOW_VOLATILITY"] * 7]  # read at the signal row
+    t = only(run(sk.base(TARGET_ROWS, volatility=vols), sk.strategy({0: (98.0, 102.0)}, path=path)))
+    assert (t.regime, t.volatility) == ("TREND_UP", "HIGH_VOLATILITY")
+
+
 class _Flags:
     def __init__(self, blocking: list[str]) -> None:
         self.blocking = blocking
@@ -494,6 +501,7 @@ def _trade(pair: str, regime: str, closed: datetime, r: float) -> SimTrade:
         pair=pair,
         strategy_key="k",
         regime=regime,
+        volatility="LOW_VOLATILITY",
         signal_at=closed - 3 * H,
         entry_at=closed - 2 * H,
         exit_at=closed,
@@ -536,6 +544,7 @@ def test_summary_by_regime_and_bound() -> None:
         "lower_bound_r": None,
         "per_pair": {},
         "by_regime": {},
+        "by_cell": {},
     }
     rs = trades_r(trades)
     assert [(x.pair, x.closed, x.r) for x in rs] == [
@@ -576,3 +585,22 @@ def test_exit_window_is_a_read_only_mapping() -> None:
     w = _Window({"close": np.arange(5.0), "low": np.zeros(5)}, 1, 3)
     assert list(w) == ["close", "low"] and len(w) == 2
     np.testing.assert_array_equal(w["close"], [1.0, 2.0])
+
+
+def test_summary_by_cell() -> None:
+    w = sk.START
+    trades = [
+        SimTrade("ETH/USDT", "k", trend, vol, w, w, w, 1.0, 1.0, 0.9, 0.1, r, "stop")
+        for trend, vol, r in [
+            ("TREND_UP", "LOW_VOLATILITY", 1.0),
+            ("TREND_UP", "LOW_VOLATILITY", 0.0),
+            ("TREND_UP", "HIGH_VOLATILITY", -1.0),
+            ("BREAKOUT", "UNCERTAIN", 2.0),
+        ]
+    ]
+    assert summarise(trades, n_boot=100)["by_cell"] == {
+        "BREAKOUT/UNCERTAIN": {"trades": 1, "expectancy_r": 2.0},
+        "TREND_UP/HIGH_VOLATILITY": {"trades": 1, "expectancy_r": -1.0},
+        "TREND_UP/LOW_VOLATILITY": {"trades": 2, "expectancy_r": 0.5},
+    }
+    assert summarise([])["by_cell"] == {}

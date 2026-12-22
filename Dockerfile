@@ -25,7 +25,7 @@ WORKDIR /freqtrade
 COPY --chown=ftuser:ftuser user_data/strategies /freqtrade/user_data/strategies
 COPY --chown=ftuser:ftuser config /freqtrade/config
 RUN mkdir -p /freqtrade/user_data/data /freqtrade/user_data/db /freqtrade/user_data/fundamentals \
-    /freqtrade/user_data/marketdata
+    /freqtrade/user_data/marketdata /freqtrade/user_data/models
 # Lets the guard accept the API server on 0.0.0.0 inside this container only; compose
 # publishes it to the host on 127.0.0.1 only.
 ENV TRADING_SYSTEM_CONTAINER=1

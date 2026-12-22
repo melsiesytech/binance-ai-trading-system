@@ -58,7 +58,7 @@ class UniverseConfig(_Strict):
     history_from: date
 
 
-JOBS = frozenset({"archive_update", "universe", "inbox", "governance"})
+JOBS = frozenset({"archive_update", "universe", "inbox", "governance", "models"})
 
 
 class ResearchDataConfig(_Strict):

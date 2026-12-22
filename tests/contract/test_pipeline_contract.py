@@ -360,9 +360,16 @@ def _paper_ledger(url: str) -> Ledger:
         item.definition.model_copy(update={"recorded_at": at, "config_version_id": cv.id})
     )
     stamp = RuleStamp(rules_sha256=None, rules_signed=False, gate_thresholds_sha256=None)
-    evidence = [
-        {"strategy_key": "trend-pullback", "regime": regime, "expectancy_r": 2.0, "trades": 100}
+    cells = [
+        {
+            "trend": regime,
+            "volatility": volatility,
+            "mean_r": 2.0,
+            "trades": 100,
+            "lower_bound_r": 2.0,
+        }
         for regime in ("TREND_UP", "BREAKOUT")
+        for volatility in ("LOW_VOLATILITY", "HIGH_VOLATILITY")
     ]
     for step, status in enumerate(
         (StrategyStatus.SCREENED, StrategyStatus.CONFIRMED, StrategyStatus.PAPER), start=1
@@ -378,7 +385,7 @@ def _paper_ledger(url: str) -> Ledger:
             evidence={},
             stamp=stamp,
             event_kind=PROMOTED if promoted else "strategy.advanced",
-            event_payload={"evidence": evidence} if promoted else None,
+            event_payload={"cells": cells} if promoted else None,
             now=at + timedelta(seconds=step),
         )
     return ledger
@@ -487,3 +494,152 @@ def test_suspension_stops_entries_next_candle(
         if p.candle_open_time >= suspended[0]
     ]
     assert later == []  # no entry decision once the row is SUSPENDED
+
+
+def _activate(ledger: Ledger, models_dir: Path, intercept: float) -> None:
+    """An ACTIVE trade filter for trend-pullback whose prediction is ``intercept``."""
+    import hashlib
+
+    from trading_system.domain.enums import ModelStatus
+    from trading_system.domain.models import ModelArtefact, ModelTransition
+    from trading_system.domain.versions import ModelVersion
+    from trading_system.governance.states import identity
+    from trading_system.models.artefact import ArtefactDoc, canonical_bytes, predict
+
+    row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+    assert row is not None
+    spec = identity(ledger, row)
+    doc = ArtefactDoc.model_validate(
+        {
+            "format": "ts-model/1",
+            "kind": "linear",
+            "use": "trade_filter",
+            "features": ["rsi14"],
+            "linear": {"intercept": intercept, "coef": [0.0], "mean": [50.0], "scale": [1.0]},
+        }
+    )
+    data = canonical_bytes(doc)
+    sha = hashlib.sha256(data).hexdigest()
+    at = datetime(2024, 1, 1, 1, tzinfo=UTC)
+    model = ModelVersion(
+        recorded_at=at,
+        name="linear-filter-trend-pullback",
+        version="1.0.0",
+        kind="ml",
+        code_hash="c" * 64,
+    )
+    models_dir.mkdir(parents=True, exist_ok=True)
+    (models_dir / f"m-{sha[:8]}.json").write_bytes(data)
+    art = ModelArtefact(
+        recorded_at=at,
+        model_version_id=model.id,
+        name=model.name,
+        version=model.version,
+        use="trade_filter",
+        rung="linear",
+        strategy_key="trend-pullback",
+        spec_hash=spec,
+        features=["rsi14"],
+        artefact_name=f"m-{sha[:8]}.json",
+        artefact_sha256=sha,
+        data_from=at - timedelta(days=100),
+        data_to=at,
+        embargo_hours=168,
+        hyperparameters={},
+        engine_version="test",
+        sample=[{"inputs": [55.0], "prediction": predict(doc, [55.0])}],
+    )
+    ledger.record_all([model, art])
+    S = ModelStatus
+    path = (S.RESEARCH, S.CANDIDATE, S.VALIDATED, S.ACTIVE)
+    for step, (frm, to) in enumerate(zip(path, path[1:], strict=False), start=1):
+        ledger.record(
+            ModelTransition(
+                recorded_at=at + timedelta(minutes=step),
+                model_version_id=model.id,
+                strategy_key="trend-pullback",
+                spec_hash=spec,
+                name=model.name,
+                version=model.version,
+                from_status=frm,
+                to_status=to,
+                trigger="owner",
+                rule="model.test",
+                reason="contract test",
+                rules_sha256=None,
+                rules_signed=False,
+                evidence={},
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("intercept", "emergency"), [(5.0, False), (-5.0, False), (5.0, True)], ids=str
+)
+def test_active_filter_in_dry_run_pipeline(
+    research_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    intercept: float,
+    emergency: bool,
+) -> None:
+    """Dry-run with an ACTIVE filter read from ``TRADING_SYSTEM_MODELS_DIR``: a kept candidate
+    still goes to the RiskEngine and trades only on its approval; a veto means no entry, and
+    a kept candidate the engine refuses (emergency stop) does not trade either."""
+    from trading_system.domain.events import SystemEvent
+    from trading_system.integrations.freqtrade.pipeline import FILTER_EVENT
+    from trading_system.models.artefact import MODELS_DIR_ENV
+
+    cfg = copy.deepcopy(research_config) | {"runmode": RunMode.DRY_RUN}
+    url = f"sqlite:///{tmp_path / 'dry.sqlite'}"
+    run_migrations(url)
+    ledger = _paper_ledger(url)
+    _activate(ledger, tmp_path / "models", intercept)
+    if emergency:
+        controls.set_emergency_stop(ledger, True, "contract test", datetime(2024, 1, 2, tzinfo=UTC))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv(MODELS_DIR_ENV, str(tmp_path / "models"))
+    base = _conductor(cfg)
+    policy = load_policy(ROOT / "config/fundamentals/policy.yaml")
+
+    class Clear(FundamentalsView):
+        def assess(self, pair: str, at: datetime) -> FundamentalAssessment:
+            return assess(pair, at, [], policy, research=True)
+
+    class Offline(base):  # type: ignore[valid-type,misc]
+        def _start_pipeline(self) -> None:
+            self.fundamentals = Clear(lambda: [], policy, research=False)
+            super()._start_pipeline()
+            self.source._market = SyntheticBook(
+                self.dp.market, self.settings.half_spread, self.settings.est_slippage
+            )
+            self.dp._config = dict(self.dp._config) | {"runmode": RunMode.BACKTEST}
+
+    trades, strat = _run(cfg, Offline, monkeypatch)
+    assert strat.research is False and strat.source._models_dir == tmp_path / "models"
+    applied = strat.ledger.recorded_since(
+        SystemEvent, datetime(2024, 1, 1, tzinfo=UTC), kind=FILTER_EVENT
+    )
+    assert applied, "the ACTIVE filter was never applied"
+    marks = [(e.payload["strategy"], e.payload["pair"], e.payload["candle_open"]) for e in applied]
+    assert len(marks) == len(set(marks))  # once per strategy, pair and candle
+    assert {e.payload["kept"] for e in applied} == {intercept > 0}
+    assert {e.payload["fallback"] for e in applied} == {None}
+    if intercept < 0:
+        assert trades == []
+        assert strat.ledger.latest(TradeProposal) is None  # vetoed before any proposal
+        return
+    decisions = strat.ledger.recorded_since(RiskDecision, datetime(2024, 1, 1, tzinfo=UTC))
+    assert decisions  # every kept candidate went to the risk engine
+    if emergency:
+        assert trades == []
+        assert all(d.outcome is not RiskOutcome.APPROVED for d in decisions)
+        return
+    assert len(trades) >= 1
+    kept = {(e.payload["pair"], e.payload["candle_open"]) for e in applied}
+    for t in trades:
+        d = _decision_for(strat.ledger, t)
+        assert d.outcome is RiskOutcome.APPROVED
+        signal = pd.Timestamp(t["open_date"]).to_pydatetime() - timedelta(hours=1)
+        assert (t["pair"], signal.isoformat()) in kept

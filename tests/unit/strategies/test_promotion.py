@@ -4,6 +4,7 @@ happy path. The gate is recomputed from the report's raw per-trade R and the led
 from __future__ import annotations
 
 import copy
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,11 +17,20 @@ from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import REFERENCE_ENGINE, GovernanceEvidence, trades_digest
 from trading_system.domain.research import HoldoutAccess, ParityCheck
 from trading_system.evidence.gate import GateConfig, load_gate
-from trading_system.evidence.inputs import perturbations
+from trading_system.evidence.inputs import perturbations, trades_r
+from trading_system.evidence.regime_cells import CellParams
+from trading_system.evidence.stats import expectancy_lower_bound
 from trading_system.evidence.trials import spec_hash
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
-from trading_system.strategies.promotion import UNSIGNED, check_promotion
+from trading_system.strategies.promotion import (
+    NO_CELLS,
+    UNSIGNED,
+    PromotionRefused,
+    cells_for,
+    check_promotion,
+    promotion_payload,
+)
 from trading_system.strategies.registry import load_registry
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -46,6 +56,7 @@ IN_SAMPLE_START = datetime(2023, 1, 2, 9, tzinfo=UTC)
 HOLD_START = datetime(2025, 10, 1, tzinfo=UTC)  # the granted window (182 days)
 HOLD_END = HOLD_START + timedelta(days=182)
 SIZE = float(SIGNED.robustness.perturbation)
+CELLS = CellParams(Decimal("0.95"), 30)
 
 
 def _perturbations(bound: float | None = 0.3) -> list[dict[str, Any]]:
@@ -59,6 +70,8 @@ def _rows(n: int, start: datetime, step_hours: float = 60.0) -> list[dict[str, A
             "pair": f"P{i % 8}/USDT",
             "closed": (start + timedelta(hours=step_hours * i)).isoformat(),
             "r": -1.0 if i % 3 == 2 else 2.0,
+            "regime": "TREND_UP",
+            "volatility": "LOW_VOLATILITY" if i % 2 else "HIGH_VOLATILITY",
         }
         for i in range(n)
     ]
@@ -169,8 +182,8 @@ def parity(ledger: Ledger, spec: str) -> None:
 
 
 def reference(ledger: Ledger, spec: str) -> GovernanceEvidence:
-    """A one-slot reference on record for ``spec``."""
-    trades = [{"pair": "BTC/USDT", "closed": T0.isoformat(), "r": 1.0}]
+    """A one-slot reference on record for ``spec``: 30 trades, the rules' minimum."""
+    trades = [{"pair": "BTC/USDT", "closed": T0.isoformat(), "r": 1.0}] * 30
     return ledger.record(
         GovernanceEvidence(
             recorded_at=T0,
@@ -203,6 +216,8 @@ def refusals(r: dict[str, Any], ledger: Ledger, cfg: GateConfig = SIGNED, **kw: 
         kw.get("risk_dd", RISK_DD),
         kw.get("risk_per_trade", RISK_PER_TRADE),
         allowlist=kw.get("allowlist", ALLOW),
+        cell_params=kw.get("cell_params", CELLS),
+        min_reference_trades=kw.get("min_reference_trades", 30),
     )
 
 
@@ -394,3 +409,49 @@ def test_holdout_checks_name_the_granted_window(ledger: Ledger) -> None:
     assert reasons[0] == (
         "report holdout range 20250901-20260301 is not the granted window 20251001-20260401"
     )
+
+
+# --- regime cells (Phase 12) -------------------------------------------------------------
+
+
+def _without(rows: list[dict[str, Any]], *keys: str) -> list[dict[str, Any]]:
+    return [{k: v for k, v in row.items() if k not in keys} for row in rows]
+
+
+def test_report_without_cells_refused(ledger: Ledger) -> None:
+    old = _without(_rows(400, IN_SAMPLE_START), "regime", "volatility")
+    unlabelled = [{**row, "regime": "UNKNOWN"} for row in _rows(400, IN_SAMPLE_START)]
+    for stressed in (old, unlabelled, []):
+        reasons = refusals(report(trades_r__stressed=stressed), ledger)
+        (no_cells,) = [r for r in reasons if r.startswith(NO_CELLS)]
+        # the underlying error is named, so the owner knows what to fix
+        assert no_cells.startswith(f"{NO_CELLS}: ") and len(no_cells) > len(NO_CELLS) + 2
+        assert len(no_cells) <= 500
+
+
+def test_rules_without_regime_cells_refused(ledger: Ledger) -> None:
+    assert refusals(report(), ledger, cell_params=None) == ["governance rules lack regime_cells"]
+
+
+def test_cells_for_uses_the_gate_bootstrap() -> None:
+    r = report()
+    got = cells_for(r, SIGNED, CELLS)
+    bound = expectancy_lower_bound(
+        trades_r(r["trades_r"]["stressed"]),
+        float(SIGNED.in_sample.lower_bound_confidence),
+        n_boot=SIGNED.bootstrap.samples,
+        seed=SIGNED.bootstrap.seed,
+    )
+    assert {c.group for c in got.cells} == {"pooled"}
+    assert [c.lower_bound_r for c in got.cells] == [bound, bound]
+
+
+def test_promotion_payload_has_pooled_cells() -> None:
+    r = report()
+    cells = cells_for(r, SIGNED, CELLS).to_json()
+    payload = promotion_payload(
+        r, "d" * 64, "r.json", "trend-pullback", SIGNED, uuid.uuid4(), cells=cells
+    )
+    assert payload["cells"] == cells and len({c["lower_bound_r"] for c in cells}) == 1
+    with pytest.raises(PromotionRefused, match="no regime cells"):
+        promotion_payload(r, "d" * 64, "r.json", "trend-pullback", SIGNED, uuid.uuid4(), cells=[])

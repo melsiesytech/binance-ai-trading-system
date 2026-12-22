@@ -8,6 +8,7 @@ import pytest
 
 from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.intelligence.selection import (
+    CELLS_BASIS,
     COST_PER_SIDE,
     SHRINK_K,
     Candidate,
@@ -252,3 +253,108 @@ def test_select_garbage_row_fails_closed() -> None:
     assert sel.reasons["trend-pullback"] == "regime UNCERTAIN not supported"
     sel = select(ROW | {"close": None}, {"trend-pullback": SIG}, reg(), research=True)
     assert sel.reasons["trend-pullback"] == "stop outside the 4.5% limit"
+
+
+# --- regime cells (Phase 12) -------------------------------------------------------------
+
+LOW, HIGH = RegimeLabel.LOW_VOLATILITY, RegimeLabel.HIGH_VOLATILITY
+
+
+def cell_evidence(*cells: tuple[str, float | None], key: str = "trend-pullback") -> Evidence:
+    return Evidence.model_validate(
+        {
+            "basis": CELLS_BASIS,
+            "entries": [
+                {
+                    "strategy_key": key,
+                    "regime": "TREND_UP",
+                    "volatility": volatility,
+                    "expectancy_r": 1.5,
+                    "trades": 100,
+                    "lower_bound_r": bound,
+                }
+                for volatility, bound in cells
+            ],
+        }
+    )
+
+
+def vcand(volatility: RegimeLabel | None) -> Candidate:
+    return dataclasses.replace(cand("BTC/USDT"), volatility=volatility)
+
+
+def test_edge_is_cell_lower_bound() -> None:
+    ev = cell_evidence(("LOW_VOLATILITY", 0.4), ("HIGH_VOLATILITY", 0.7))
+    assert ev.edge("trend-pullback", RegimeLabel.TREND_UP, LOW) == 0.4
+    assert ev.edge("trend-pullback", RegimeLabel.TREND_UP, HIGH) == 0.7
+    (r,) = rank([vcand(HIGH)], ev, research=False)
+    assert r.components["expected_edge"] == 0.7 and r.basis == "evidence"
+
+
+def test_uncertain_volatility_uses_lowest_cell() -> None:
+    ev = cell_evidence(("LOW_VOLATILITY", 0.4), ("HIGH_VOLATILITY", 0.7), ("UNCERTAIN", 0.9))
+    for volatility in (None, RegimeLabel.UNCERTAIN):
+        assert ev.edge("trend-pullback", RegimeLabel.TREND_UP, volatility) == 0.4
+    # no exact cell: the lowest of that trend label's cells
+    low_only = cell_evidence(("LOW_VOLATILITY", 0.4))
+    assert low_only.edge("trend-pullback", RegimeLabel.TREND_UP, HIGH) == 0.4
+    # a cell without a bound counts as 0, never as missing
+    partial = cell_evidence(("LOW_VOLATILITY", 0.4), ("HIGH_VOLATILITY", None))
+    assert partial.edge("trend-pullback", RegimeLabel.TREND_UP, None) == 0.0
+    assert partial.edge("trend-pullback", RegimeLabel.TREND_UP, HIGH) == 0.0
+
+
+def test_missing_cell_edge_zero_no_trade() -> None:
+    ev = cell_evidence(("LOW_VOLATILITY", 0.4))
+    assert ev.edge("trend-pullback", RegimeLabel.RANGE, LOW) == 0.0
+    assert ev.edge("vol-breakout", RegimeLabel.TREND_UP, LOW) == 0.0
+    ranked = rank(
+        [dataclasses.replace(vcand(LOW), strategy_key="vol-breakout")], ev, research=False
+    )
+    assert ranked[0].components["expected_edge"] == 0.0
+    assert top(ranked, research=False) is None
+
+
+def test_select_uses_the_rows_volatility() -> None:
+    r = reg(trend_pullback=StrategyStatus.VALIDATED, vol_breakout=StrategyStatus.VALIDATED)
+    ev = Evidence(
+        basis=CELLS_BASIS,
+        entries=cell_evidence(("LOW_VOLATILITY", 0.1), ("HIGH_VOLATILITY", 0.9)).entries
+        + cell_evidence(("LOW_VOLATILITY", 0.5), key="vol-breakout").entries,
+    )
+    signals = {"trend-pullback": SIG, "vol-breakout": SIG}
+    high = ROW | {"vol_label": "HIGH_VOLATILITY"}
+    assert select(high, signals, r, research=False, evidence=ev).strategy_key == "trend-pullback"
+    low = ROW | {"vol_label": "LOW_VOLATILITY"}
+    assert select(low, signals, r, research=False, evidence=ev).strategy_key == "vol-breakout"
+
+
+def test_research_evidence_keeps_shrink() -> None:
+    entry = {
+        "strategy_key": "trend-pullback",
+        "regime": "TREND_UP",
+        "expectancy_r": 0.4,
+        "trades": 30,
+    }
+    for basis in ("", "in-sample", "holdout"):
+        ev = Evidence.model_validate({"basis": basis, "entries": [entry]})
+        assert ev.edge("trend-pullback", RegimeLabel.TREND_UP, HIGH) == pytest.approx(0.2)
+
+
+def test_score_formula_unchanged() -> None:
+    ev = Evidence.model_validate(
+        {
+            "entries": [
+                {
+                    "strategy_key": "trend-pullback",
+                    "regime": "TREND_UP",
+                    "expectancy_r": 0.6,
+                    "trades": 90,
+                }
+            ]
+        }
+    )
+    (with_vol,) = rank([vcand(HIGH)], ev, research=False)
+    (without,) = rank([vcand(None)], ev, research=False)
+    assert with_vol.components == without.components and with_vol.score == without.score
+    assert with_vol.score == pytest.approx(0.6 * 90 / 120 * 0.8 * 1.0 - 2 * 0.0015 / 0.02)

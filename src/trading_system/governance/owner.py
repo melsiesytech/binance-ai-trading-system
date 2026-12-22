@@ -1,4 +1,5 @@
-"""The owner's risk commands: the kill switch, forced demotion and release (spec 6.5).
+"""The owner's risk commands: the kill switch, forced demotion and release (spec 6.5), and
+the retirement of a model (spec 6.6; replacing an ACTIVE model is only the owner's).
 
 They work signed or unsigned and with the kill switch on, because they only reduce risk;
 ``release`` hands a strategy back to the rules, which still need forward evidence and open
@@ -13,10 +14,13 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from trading_system.domain.enums import StrategyStatus
+from trading_system.domain.enums import ModelStatus, StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.governance import StrategyTransition
 from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
+from trading_system.domain.models import ModelArtefact, ModelTransition
+from trading_system.domain.versions import ModelVersion
+from trading_system.governance.models import apply_model_transition
 from trading_system.governance.states import (
     FORCED,
     RELEASED,
@@ -24,6 +28,7 @@ from trading_system.governance.states import (
     TransitionRefused,
     apply_transition,
 )
+from trading_system.models.registry import model_status
 from trading_system.persistence.ledger import Ledger, StaleState
 from trading_system.risk import controls
 
@@ -156,3 +161,40 @@ def release(ledger: Ledger, key: str, reason: str, now: datetime) -> SystemEvent
             [f"{key} is {row.status.value}, not an owner-forced SUSPENDED: nothing to release"]
         )
     return _mark(ledger, RELEASED, row, why, now)
+
+
+_OWNER_STAMP = RuleStamp(rules_sha256=None, rules_signed=False, gate_thresholds_sha256=None)
+
+
+def retire_model(
+    ledger: Ledger,
+    name: str,
+    version: str,
+    reason: str,
+    now: datetime,
+    stamp: RuleStamp | None = None,
+) -> ModelTransition:
+    """RETIRED for the model ``name`` at ``version``, from any other status, signed or not
+    (rule ``owner.retired``). ``stamp``: the rule set in force, recorded with the change
+    (default: none recorded). Refusals raise ``TransitionRefused``."""
+    why = _require_reason(reason)
+    model = ledger.latest(ModelVersion, name=name, version=version)
+    if model is None:
+        raise TransitionRefused([f"unknown model {name}@{version} in the ledger"])
+    artefacts = ledger.recorded_since(ModelArtefact, _EPOCH, model_version_id=model.id)
+    if len(artefacts) != 1:
+        raise TransitionRefused([f"{name}@{version} has {len(artefacts)} artefact records"])
+    if model_status(ledger, model.id) is ModelStatus.RETIRED:
+        raise TransitionRefused([f"{name}@{version} is already RETIRED"])
+    return apply_model_transition(
+        ledger,
+        model,
+        artefacts[0],
+        ModelStatus.RETIRED,
+        trigger="owner",
+        rule="owner.retired",
+        reason=why,
+        evidence={},
+        stamp=stamp or _OWNER_STAMP,
+        now=now,
+    )

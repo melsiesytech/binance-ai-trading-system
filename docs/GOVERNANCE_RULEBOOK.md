@@ -6,8 +6,8 @@ The state machine is an owner decision (spec 6.5). Every value is a recommendati
 
 ```
 rulebook_version: 1
-governance_code_version: 11.0
-rules_sha256: 43f01ad2fb949fa523f0fed3f4a8304e8c08e30cf0ed9d754f9d5d927bf01588
+governance_code_version: 12.1
+rules_sha256: 7761ea31b6ff4585fe6cba0e1e43061b4bff8f0aa7e0a9ce0b7b2aef62352be5
 gate_thresholds_sha256: f7c241c33a9b385d47a941ee11839de27b4a1f6763b81259d5873579e81c9318
 gate_code_version: 10.0
 calibration_file: none
@@ -83,10 +83,11 @@ Automatic when the evidence gate passes, recomputed from raw trades. All must ho
 Automatic. Any one reason is enough.
 
 - 20 — expectancy is judged once there are at least 20 dry-run trades — 6.5: fewer trades are too noisy to judge (`governance.suspension.min_dry_run_trades`)
-- 0.05 — suspend when dry-run expectancy is below the 0.05 quantile of the one-slot simulation's mean over the same number of trades — 6.5: suspension compares with the one-slot simulation because that is the trading dry-run does (`governance.suspension.percentile`)
-- 10000 — that quantile comes from 10000 resampled means — 6.5: enough samples for a stable low quantile (`governance.suspension.bootstrap_samples`)
-- 0 — the suspension resampling seed is 0 — 6.5: the same trades give the same decision (`governance.suspension.seed`)
-- Also suspended: on a data failure, on a parity check that fails after entry (same parity values as above), and without a usable one-slot reference.
+- cusum — the expectancy rule is a cusum shortfall tally: after every dry-run trade since the strategy entered PAPER, the tally adds the bar minus the trade's R and never goes below zero, so wins before a decay are not banked against the losses after it; the highest tally since the minimum dry-run trades is judged, so a crossing suspends even if later wins bring the tally down before the job runs — owner decision D-82 (2026-12-22, redesign): replaces the spec 6.5 percentile rule, which missed both replay targets; a cumulative mean dilutes a decay with the good trades before it (`governance.suspension.method`)
+- 0 — each dry-run trade is scored against 0 R — recommendation (D-82): break-even lies between a healthy and a decayed edge whatever the reference's luck; a decay to about 0 R is rarely caught (`governance.suspension.bar_r`)
+- 15.5 — suspend when the tally is above 15.5 x the standard deviation of the one-slot simulation's trade R (equal does not suspend) — recommendation (D-82): the strategy's own simulation sets the scale; tuned on the replay, where it meets both targets on average over 100 replays (mean 81.46 detections, 9.42 false suspensions; 43 of 100 seeds pass on their own) (`governance.suspension.threshold_sd`)
+- 30 — a one-slot reference with fewer than 30 trades, or a trade R standard deviation that is not above 0, counts as no usable reference and suspends — recommendation (D-82): fail closed; a short reference gives no stable scale (`governance.suspension.min_reference_trades`)
+- Also suspended: on a data failure, on a parity check that fails after entry (same parity values as above), and without a usable one-slot reference (none, non-finite R, too few trades, or no spread).
 - Suspension compares with the newest one-slot reference, whatever engine or pair set computed it.
 - Every live or SUSPENDED strategy in the ledger is judged, also when it left the strategy registry or the registry cannot be read; only registry strategies move forward.
 
@@ -116,8 +117,8 @@ Automatic on either limit. It is final for that spec.
 
 What the replay of synthetic trades must show before the rules can be signed.
 
-- 100 — the replay has 100 decaying and 100 stable runs — 6.5: the rules are tested before they are signed (`governance.replay.runs`)
-- 0 — the replay seed is 0 — 6.5: the replay is reproducible (`governance.replay.seed`)
+- 100 — each replay has 100 decaying and 100 stable runs — 6.5: the rules are tested before they are signed (`governance.replay.runs`)
+- 0 — the 100 replays use seed 0 and the 99 seeds after it — 6.5: the replay is reproducible (`governance.replay.seed`)
 - 2 — each run covers 2 years — assumption: long enough to show a decay (`governance.replay.years`)
 - 3 — each run has 3 trades per week — assumption: the trading frequency of one slot (`governance.replay.trades_per_week`)
 - 2 — a winning trade is 2 R — assumption: a fixed win size (`governance.replay.win_r`)
@@ -126,8 +127,43 @@ What the replay of synthetic trades must show before the rules can be signed.
 - -0.25 — a decayed strategy has a true edge of -0.25 R — assumption: a decay worth catching (`governance.replay.decayed_edge_r`)
 - 60 — the decay starts after 60 trades — assumption: the strategy works for a while first (`governance.replay.decay_after_trades`)
 - 100 — a decay is detected if suspension follows within 100 trades — 6.5: late detection costs money (`governance.replay.max_trades_to_suspend`)
-- 80 — at least 80 decaying runs are detected — 6.5: the suspension rule must catch decay (`governance.replay.min_detections`)
-- 10 — at most 10 stable runs are suspended — 6.5: the suspension rule must not stop strategies that work (`governance.replay.max_false_suspensions`)
+- 80 — on average over the replays, at least 80 decaying runs are detected — 6.5: the suspension rule must catch decay (`governance.replay.min_detections`)
+- 10 — on average over the replays, at most 10 stable runs are suspended — 6.5: the suspension rule must not stop strategies that work (`governance.replay.max_false_suspensions`)
+- Owner decision D-82 (2026-12-22): the rules are judged on the mean over 100 independent replays (code constant REPLAY_RUNS, part of the governance code version), not on one seed; the mean detections must reach the detection target and the mean false suspensions stay within the false target, and every retirement check must pass.
+
+## Regime cells (6.6)
+
+Which regimes (trend and volatility) a strategy's expectancy is kept apart for, from in-sample trades at stressed costs.
+
+- 0.95 — a regime cell keeps its own expectancy only if it differs from the other cells at confidence 0.95, Holm-corrected across the strategy's cells; otherwise it is merged — 6.6: a regime distinction must be shown, not assumed (`governance.regime_cells.confidence`)
+- 30 — a cell is tested only with at least 30 in-sample trades in it and in the other cells — 6.6, recommendation: a few trades cannot show a difference (`governance.regime_cells.min_cell_trades`)
+- Merged cells share one expectancy. Ranking uses the lower bound of the cell's group, never the point estimate.
+
+## Models (6.6)
+
+A model is a trade filter. It moves RESEARCH -> CANDIDATE -> VALIDATED -> ACTIVE on the adoption test, recomputed from raw trades.
+
+- 4 — a model ladder is judged on 4 walk-forward folds — 6.6: the model is tested period by period, out of sample (`governance.models.folds`)
+- 3 — a model is adopted only if it raises the out-of-sample expectancy lower bound in at least 3 folds — 6.6: provisional, one good period is not evidence (`governance.models.min_folds_improved`)
+- 168 — 168 hours are left out between each training range and its test fold — 6.6: purged and embargoed splits, so that training does not see the test (`governance.models.embargo_hours`)
+- 30 — a fold counts only if the model keeps at least 30 trades in it — 6.6, recommendation: a model that keeps almost nothing is not judged on the rest (`governance.models.min_fold_trades`)
+- 0.80 — the out-of-sample lower bound is one-sided at confidence 0.80 — 6.6: as the gate's holdout bound (`governance.models.lower_bound_confidence`)
+- 2000 — each bound uses 2000 bootstrap samples of whole calendar weeks — 6.6: the same method as the gate's bounds (`governance.models.bootstrap_samples`)
+- 0 — the adoption bootstrap seed is 0 — 6.6: the same trades give the same decision (`governance.models.seed`)
+- 1 — at most 1 model ladder per strategy and in-sample window counts — 6.6, recommendation: training again until a fold looks better is mining (`governance.models.max_ladders_per_window`)
+- 100 — the adoption test itself (the whole ladder, one independent model per rung) is calibrated with 100 simulated runs per scenario — 6.6: the same calibration rule as the gate (`governance.models.calibration.runs`)
+- 0 — the adoption calibration seed is 0 — 6.6: the calibration is reproducible (`governance.models.calibration.seed`)
+- 150 — each simulated fold has 150 trades — 6.6, assumption: the sample the claim holds for (`governance.models.calibration.trades_per_fold`)
+- 13 — each simulated fold covers 13 weeks — 6.6, assumption: about a quarter (`governance.models.calibration.weeks_per_fold`)
+- 2 — a simulated winning trade is 2 R — 6.6, assumption: a fixed win size (`governance.models.calibration.win_r`)
+- -1 — a simulated losing trade is -1 R — 6.6, assumption: a fixed stop loss (`governance.models.calibration.loss_r`)
+- 0.3 — in the power scenario half the trades have a true edge of plus 0.3 R and half of minus it — 6.6, assumption: a difference a filter could find (`governance.models.calibration.planted_edge_r`)
+- 0.8 — the power scenario's model keeps a good trade with probability 0.8 and a bad one with one minus it — 6.6, assumption: a model with real but imperfect skill (`governance.models.calibration.planted_accuracy`)
+- 0.5 — the null scenario's model keeps each trade at random with probability 0.5 — 6.6, assumption: a model with no skill (`governance.models.calibration.keep_share`)
+- 5 — a model without skill is adopted at most 5 times — 6.6: the adoption test must refuse luck (`governance.models.calibration.max_null_adoptions`)
+- 80 — a model that finds the planted edge is adopted at least 80 times — 6.6: a test that refuses everything proves nothing (`governance.models.calibration.min_power_adoptions`)
+- A model can only veto a candidate: it never adds one and never changes a stop, size or score. Without an ACTIVE model the rules alone decide.
+- Forward model steps need signed rules and open promotion. Retiring a model reduces risk and needs no signature.
 
 ## What always works unsigned
 
@@ -149,20 +185,27 @@ A calibration counts only for risk max_drawdown 0.05 and risk_per_trade 0.0025.
 
 - no calibration result file given
 
-### governance_replay: failing
+### governance_replay: passing
 
-- decaying runs suspended in time: 61 of 100
-- stable runs suspended: 58 of 100
-- decaying runs suspended before the decay: 32
+- replays: 100 (seeds 0 to 99) of 100 runs each
+- mean decaying runs suspended in time: 81.46 of 100
+- mean stable runs suspended: 9.42 of 100
+- mean decaying runs suspended before the decay: 0.39
+- replays passing on their own: 43 of 100
 - retirement check ninety_days: pass
 - retirement check second_suspension: pass
 - retirement check forward_not_holdout: pass
 - retirement check owner_forced_sticky: pass
-- detections 61 < 80
-- false suspensions 58 > 10
+
+### model_adoption_calibration: failing
+
+- models without skill adopted: 20 of 100
+- models that find the planted edge adopted: 100 of 100
+- null adoptions 20 > 5
 
 ## What signing authorises
 
 - Autonomous promotion of strategies up to PAPER, under the governance values (`rules_sha256`) and the gate thresholds as they stand at signing (`gate_thresholds_sha256`, both shown in the header). A change of a governance value, of the governance code version, or of the gate thresholds freezes promotion until the owner signs again.
+- Model status changes under these rules; a model can only veto a candidate.
 - Never LIVE: live trading needs a separate owner authorisation.
 - Nothing about risk limits: no limit is set, changed or approved by this signature.

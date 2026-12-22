@@ -6,6 +6,10 @@ other strategy was excluded. ``rank`` scores the selected candidates:
 
     score = expected_edge × regime_confidence × liquidity_factor − cost_penalty
 
+With promotion evidence (``basis`` ``CELLS_BASIS``) ``expected_edge`` is the lower-bound
+expectancy of the candidate's regime cell (trend x volatility); research evidence keeps the
+shrunk point estimate.
+
 ``top`` returns the single candidate that may become a proposal (one open trade at a time),
 or None for NO_TRADE. Nothing here sizes, approves or places a trade: the risk engine
 decides."""
@@ -32,6 +36,8 @@ SHRINK_K = 30
 LIQUIDITY_FULL_MULTIPLE = 2.0
 """liquidity_factor reaches 1 at twice the regime classifier's minimum 24h quote volume."""
 _RESEARCH_STATUSES = (StrategyStatus.DRAFT, StrategyStatus.BACKTESTED)
+CELLS_BASIS = "regime-cells"
+"""``Evidence.basis`` of the regime cells stored with a promotion."""
 
 
 class EvidenceError(ValueError):
@@ -45,24 +51,51 @@ class EvidenceEntry(BaseModel):
     regime: RegimeLabel
     expectancy_r: float = Field(allow_inf_nan=False)
     trades: int = Field(ge=0)
+    volatility: RegimeLabel | None = None
+    lower_bound_r: float | None = Field(default=None, allow_inf_nan=False)
 
 
 class Evidence(BaseModel):
-    """Out-of-sample expectancy per strategy and regime, in R, from ``validate`` reports."""
+    """Expectancy per strategy and regime, in R: research evidence files (``validate``), or
+    the in-sample regime cells stored with a promotion (``basis`` ``CELLS_BASIS``)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     entries: tuple[EvidenceEntry, ...] = ()
     basis: str = ""  # e.g. "in-sample" or "holdout"; written by ``validate``
     generated_at: str = ""
 
-    def lookup(self, key: str, regime: RegimeLabel) -> EvidenceEntry | None:
-        return next((e for e in self.entries if e.strategy_key == key and e.regime is regime), None)
+    def lookup(
+        self, key: str, regime: RegimeLabel, volatility: RegimeLabel | None = None
+    ) -> EvidenceEntry | None:
+        """The first entry of ``key`` and ``regime``, of exactly ``volatility`` if given."""
+        return next(
+            (
+                e
+                for e in self.entries
+                if e.strategy_key == key
+                and e.regime is regime
+                and (volatility is None or e.volatility is volatility)
+            ),
+            None,
+        )
 
-    def edge(self, key: str, regime: RegimeLabel) -> float:
+    def edge(self, key: str, regime: RegimeLabel, volatility: RegimeLabel | None = None) -> float:
+        if self.basis == CELLS_BASIS:
+            return self._cell_bound(key, regime, volatility)
         e = self.lookup(key, regime)
         if e is None or e.trades == 0:
             return 0.0
         return e.expectancy_r * e.trades / (e.trades + SHRINK_K)
+
+    def _cell_bound(self, key: str, regime: RegimeLabel, volatility: RegimeLabel | None) -> float:
+        """The lower bound of the matching cell. Unknown volatility or no exact cell: the
+        lowest of that trend label's cells. No cell, or a cell without a bound, counts 0."""
+        cells = [e for e in self.entries if e.strategy_key == key and e.regime is regime]
+        if volatility is not None and volatility is not RegimeLabel.UNCERTAIN:
+            cells = [e for e in cells if e.volatility is volatility] or cells
+        return min(
+            (0.0 if e.lower_bound_r is None else e.lower_bound_r for e in cells), default=0.0
+        )
 
 
 def load_evidence(path: Path | None) -> Evidence:
@@ -131,6 +164,7 @@ def select(
     strategy's signal row for the same candle."""
     ev = evidence or Evidence()
     regime = _label(row.get("regime_label"))
+    volatility = _label(row.get("vol_label"))
     close = _num(row.get("close"))
     reasons: dict[str, str] = {}
     eligible: list[str] = []
@@ -141,7 +175,7 @@ def select(
             eligible.append(key)
     if not eligible:
         return Selection(None, reasons)
-    best = min(eligible, key=lambda k: (-ev.edge(k, regime), k))
+    best = min(eligible, key=lambda k: (-ev.edge(k, regime, volatility), k))
     for k in eligible:
         if k != best:
             reasons[k] = f"eligible, not chosen over {best}"
@@ -158,6 +192,7 @@ class Candidate:
     entry_price: float
     stop: float
     min_quote_volume_24h: float
+    volatility: RegimeLabel | None = None
 
 
 @dataclass(frozen=True)
@@ -178,7 +213,7 @@ def _score(c: Candidate, ev: Evidence, research: bool) -> Ranked:
     conf = min(1.0, max(0.0, _finite(c.regime_confidence)))
     distance = (c.entry_price - c.stop) / c.entry_price if c.entry_price > 0 else math.nan
     cost = 2 * COST_PER_SIDE / distance if distance > 0 else math.inf
-    edge = ev.edge(c.strategy_key, c.regime)
+    edge = ev.edge(c.strategy_key, c.regime, c.volatility)
     components = {
         "expected_edge": edge,
         "regime_confidence": conf,

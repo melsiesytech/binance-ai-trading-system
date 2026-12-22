@@ -40,15 +40,59 @@ class Check:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
-def reference_percentile(
-    reference_r: Sequence[float], n: int, percentile: Decimal, samples: int, seed: int
-) -> float:
-    """The ``percentile`` quantile of ``samples`` means of ``n`` draws with replacement from
-    ``reference_r``; reproducible per ``(seed, n)``."""
-    values = np.asarray(reference_r, dtype=float)
-    rng = np.random.default_rng([seed, n])
-    picks = rng.integers(0, len(values), size=(samples, n))
-    return float(np.quantile(values[picks].mean(axis=1), float(percentile)))
+def cusum_shortfall(r: Sequence[float], bar_r: float) -> float:
+    """The shortfall tally after the last of ``r`` (D-82): ``S_0 = 0`` and
+    ``S_i = max(0, S_(i-1) + (bar_r - r_i))``. It never goes below zero, so wins before a
+    decay are not banked against the losses after it."""
+    tally = 0.0
+    for value in r:
+        tally = max(0.0, tally + (bar_r - value))
+    return tally
+
+
+def max_shortfall(r: Sequence[float], bar_r: float, from_n: int) -> float:
+    """The largest tally ``S_i`` over ``i`` from ``from_n`` to ``len(r)`` (D-82): the rule
+    suspends at the first crossing, so a tally that crossed the threshold and then recovered
+    still suspends, exactly as the replay judges it. Same operations as
+    ``cusum_shortfall``; 0.0 when ``r`` has fewer than ``from_n`` trades."""
+    tally, peak = 0.0, 0.0
+    for i, value in enumerate(r, start=1):
+        tally = max(0.0, tally + (bar_r - value))
+        if i >= from_n:
+            peak = max(peak, tally)
+    return peak
+
+
+def reference_sigma(reference_r: Sequence[float]) -> float:
+    """The sample standard deviation (ddof 1) of the reference's trade R; NaN for fewer than
+    two trades, inf if it overflows."""
+    if len(reference_r) < 2:
+        return math.nan
+    with np.errstate(over="ignore", invalid="ignore"):
+        return float(np.std(np.asarray(reference_r, dtype=float), ddof=1))
+
+
+def shortfall_threshold(rule: SuspensionRule, sigma: float) -> float:
+    """The tally above which ``rule`` suspends: ``threshold_sd`` x the reference's SD."""
+    return float(rule.threshold_sd) * sigma
+
+
+def reference_problem(
+    reference_r: Sequence[float] | None, rules: Sequence[SuspensionRule]
+) -> str | None:
+    """Why the reference cannot scale the suspension rule, or None if it can. Too short for
+    any rule set is unusable (fail closed)."""
+    if not reference_r:
+        return "no reference or an empty one"
+    if not all(math.isfinite(r) for r in reference_r):
+        return "non-finite R among the reference trades"
+    needed = max((rule.min_reference_trades for rule in rules), default=2)
+    if len(reference_r) < needed:
+        return f"{len(reference_r)} trades, at least {needed} needed"
+    sigma = reference_sigma(reference_r)
+    if not (math.isfinite(sigma) and sigma > 0):
+        return f"trade R standard deviation {sigma:.4f} R is not above 0"
+    return None
 
 
 def screen_check(trial: ResearchTrial | None, rule: ScreenRule) -> Check:
@@ -118,24 +162,29 @@ def _expectancy_check(
     dry_run_r: Sequence[float], reference_r: Sequence[float], rules: Sequence[SuspensionRule]
 ) -> Check | None:
     n = len(dry_run_r)
+    sigma = reference_sigma(reference_r)
     for rule in rules:
         if n < rule.min_dry_run_trades:
             continue
-        mean = float(np.mean(dry_run_r))
-        floor = reference_percentile(
-            reference_r, n, rule.percentile, rule.bootstrap_samples, rule.seed
-        )
-        if mean < floor:
+        tally = max_shortfall(dry_run_r, float(rule.bar_r), rule.min_dry_run_trades)
+        threshold = shortfall_threshold(rule, sigma)
+        if tally > threshold:
+            mean = float(np.mean(dry_run_r))
             return Check(
                 True,
                 "suspend.expectancy",
-                f"dry-run expectancy {mean:.4f} R over {n} trades is below the "
-                f"{rule.percentile} quantile {floor:.4f} R of the one-slot simulation",
+                f"shortfall tally {tally:.4f} R against {rule.bar_r} R (the highest since dry-run "
+                f"trade {rule.min_dry_run_trades}, over {n} dry-run trades) is above "
+                f"{threshold:.4f} R ({rule.threshold_sd} x the one-slot simulation's trade SD "
+                f"{sigma:.4f} R); mean {mean:.4f} R",
                 {
                     "trades": n,
                     "expectancy_r": mean,
-                    "percentile": str(rule.percentile),
-                    "percentile_r": floor,
+                    "cusum_r": tally,
+                    "threshold_r": threshold,
+                    "sigma_ref": sigma,
+                    "bar_r": str(rule.bar_r),
+                    "threshold_sd": str(rule.threshold_sd),
                 },
             )
     return None
@@ -151,12 +200,19 @@ def suspension_checks(
     """Every suspension rule that fires. An empty ``rule_sets`` is the caller's case (rules
     unusable)."""
     checks: list[Check] = []
-    usable = bool(reference_r) and all(math.isfinite(r) for r in reference_r or ())
-    if not usable:
-        checks.append(Check(True, "suspend.no_reference", "no usable one-slot reference"))
+    problem = reference_problem(reference_r, rule_sets)
+    if problem is not None:
+        checks.append(
+            Check(
+                True,
+                "suspend.no_reference",
+                f"no usable one-slot reference: {problem}",
+                {"reference_trades": len(reference_r or ())},
+            )
+        )
     if not all(math.isfinite(r) for r in dry_run_r):
         checks.append(Check(True, "suspend.data", "non-finite R among the dry-run trades"))
-    elif usable and reference_r is not None:
+    elif problem is None and reference_r is not None:
         below = _expectancy_check(dry_run_r, reference_r, rule_sets)
         if below is not None:
             checks.append(below)

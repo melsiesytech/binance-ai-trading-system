@@ -6,19 +6,21 @@ from pathlib import Path
 
 import pytest
 from alembic import command
-from sqlalchemy import Engine, inspect, text
+from sqlalchemy import Engine, insert, inspect, text
 from sqlalchemy.exc import DBAPIError
-from test_ledger import build_chain
+from test_ledger import Chain, build_chain
 
-from trading_system.domain.enums import StrategyStatus
-from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.enums import RegimeLabel, StrategyStatus
+from trading_system.domain.intelligence import RegimeClassification, StrategyDefinition
+from trading_system.domain.types import Record
 from trading_system.persistence.db import (
     alembic_config,
     downgrade_base,
     make_engine,
     run_migrations,
 )
-from trading_system.persistence.ledger import Ledger
+from trading_system.persistence.ledger import Ledger, to_row
+from trading_system.persistence.models import Base
 
 
 def _url(tmp_path: Path) -> str:
@@ -174,6 +176,28 @@ def test_hypotheses_table_is_append_only(tmp_path: Path) -> None:
     assert "hypotheses" in _tables(url)
 
 
+def _before_0008(chain: Chain) -> list[Record]:
+    """The records that exist without the 0008 and 0009 tables."""
+    later = (
+        chain.transition,
+        chain.governance_evidence,
+        chain.artefact,
+        chain.adoption,
+        chain.model_transition,
+    )
+    return [r for r in chain.records() if r not in later]
+
+
+def _record_at_0007(ledger: Ledger, engine: Engine, record: Record) -> None:
+    if not isinstance(record, RegimeClassification):
+        ledger.record(record)
+        return
+    row = to_row(record)
+    del row["volatility"]  # the column arrives with 0009
+    with engine.begin() as conn:
+        conn.execute(insert(Base.metadata.tables["regime_classifications"]).values(**row))
+
+
 def test_migration_0008_upgrade_downgrade(ledger_url: str) -> None:
     cfg = alembic_config(ledger_url)
     command.downgrade(cfg, "0007")  # round trip on an empty ledger
@@ -189,9 +213,9 @@ def test_migration_0008_upgrade_downgrade(ledger_url: str) -> None:
     try:
         ledger = Ledger(engine)
         chain = build_chain()
-        old = chain.records()[:-2]
+        old = _before_0008(chain)
         for record in old:
-            ledger.record(record)
+            _record_at_0007(ledger, engine, record)
         run_migrations(ledger_url)
         for record in old:
             assert ledger.get(type(record), record.id) == record
@@ -225,7 +249,7 @@ def test_migration_0008_downgrade_refused_with_governance_rows(ledger_url: str, 
         ledger = Ledger(engine)
         chain = build_chain()
         # legacy statuses only: the governance row alone must stop the downgrade
-        for record in chain.records()[:-2]:
+        for record in _before_0008(chain):
             ledger.record(record)
         row = chain.transition if table == "strategy_transitions" else chain.governance_evidence
         ledger.record(row)
@@ -235,5 +259,52 @@ def test_migration_0008_downgrade_refused_with_governance_rows(ledger_url: str, 
             command.downgrade(alembic_config(ledger_url), "0007")
         assert ledger.get(type(row), row.id) == row
         assert {"strategy_transitions", "governance_evidence"} <= set(_tables(ledger_url))
+    finally:
+        engine.dispose()
+
+
+MODEL_TABLES = {"model_artefacts", "model_adoptions", "model_transitions"}
+
+
+def _columns(url: str, table: str) -> set[str]:
+    engine = make_engine(url)
+    try:
+        return {c["name"] for c in inspect(engine).get_columns(table)}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("held", ["artefact", "adoption", "model_transition", "volatility"])
+def test_migration_0009_upgrade_downgrade(ledger_url: str, held: str) -> None:
+    cfg = alembic_config(ledger_url)
+    command.downgrade(cfg, "0008")  # round trip on an empty ledger
+    assert not MODEL_TABLES & set(_tables(ledger_url))
+    assert "volatility" not in _columns(ledger_url, "regime_classifications")
+    run_migrations(ledger_url)
+    assert set(_tables(ledger_url)) >= MODEL_TABLES
+    assert "volatility" in _columns(ledger_url, "regime_classifications")
+
+    engine = make_engine(ledger_url)
+    try:
+        ledger = Ledger(engine)
+        chain = build_chain()
+        for record in (chain.config, chain.model, chain.observation, chain.features):
+            ledger.record(record)
+        if held == "volatility":
+            row: Record = chain.regime.model_copy(update={"volatility": RegimeLabel.LOW_VOLATILITY})
+            named = "volatility"
+        else:
+            ledger.record(chain.regime)  # a regime row without volatility does not block
+            row = getattr(chain, held)
+            named = {
+                "artefact": "model_artefacts",
+                "adoption": "model_adoptions",
+                "model_transition": "model_transitions",
+            }[held]
+        ledger.record(row)
+        with pytest.raises(RuntimeError, match=f"cannot downgrade below 0009.*{named}"):
+            command.downgrade(cfg, "0008")
+        assert ledger.get(type(row), row.id) == row
+        assert set(_tables(ledger_url)) >= MODEL_TABLES
     finally:
         engine.dispose()

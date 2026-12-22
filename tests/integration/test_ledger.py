@@ -23,6 +23,7 @@ from trading_system.domain.decisions import (
 )
 from trading_system.domain.enums import (
     DataQualityStatus,
+    ModelStatus,
     OrderSide,
     OrderStatus,
     PositionStatus,
@@ -46,6 +47,12 @@ from trading_system.domain.intelligence import (
     transition,
 )
 from trading_system.domain.market import MarketObservation
+from trading_system.domain.models import (
+    ModelAdoption,
+    ModelArtefact,
+    ModelTransition,
+    folds_digest,
+)
 from trading_system.domain.portfolio import PerformanceRecord, PortfolioSnapshot
 from trading_system.domain.research import (
     HoldoutAccess,
@@ -56,7 +63,7 @@ from trading_system.domain.research import (
 from trading_system.domain.types import Record
 from trading_system.domain.versions import ConfigVersion, ModelVersion
 from trading_system.persistence.db import make_engine, run_migrations
-from trading_system.persistence.ledger import Ledger, LineageBroken, LookAheadError
+from trading_system.persistence.ledger import Ledger, LineageBroken, LookAheadError, StaleState
 from trading_system.persistence.models import LEDGER_TABLES
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +72,24 @@ T0 = datetime(2026, 1, 1, 12, 0, 5, tzinfo=UTC)
 
 
 _TRADES = [{"pair": "BTC/USDT", "closed": "2026-01-01T11:30:00+00:00", "r": 0.1}]
+
+
+_FOLDS = [
+    {
+        "fold": 1,
+        "train_to": "2025-10-01T00:00:00+00:00",
+        "test_from": "2025-11-01T00:00:00+00:00",
+        "test_to": "2025-12-01T00:00:00+00:00",
+        "trades": [
+            {
+                "pair": "BTC/USDT",
+                "closed": "2025-11-02T00:00:00+00:00",
+                "r": 0.1,
+                "kept": {"linear": True},
+            }
+        ],
+    }
+]
 
 
 @dataclass
@@ -92,6 +117,9 @@ class Chain:
     hypothesis: HypothesisRecord
     transition: StrategyTransition
     governance_evidence: GovernanceEvidence
+    artefact: ModelArtefact
+    adoption: ModelAdoption
+    model_transition: ModelTransition
 
     def records(self) -> list[Record]:
         return list(vars(self).values())
@@ -343,6 +371,54 @@ def build_chain() -> Chain:
             trades_sha256=trades_digest(_TRADES),
             engine_version="1.0.0",
         ),
+        ModelArtefact(
+            recorded_at=T0,
+            model_version_id=model.id,
+            name="linear-filter-trend-ema",
+            version="1.0.0",
+            use="trade_filter",
+            rung="linear",
+            strategy_key="trend-ema",
+            spec_hash="a" * 64,
+            features=["rsi_14"],
+            artefact_name="linear-filter-trend-ema-1.0.0.json",
+            artefact_sha256="d" * 64,
+            data_from=OPEN - timedelta(days=100),
+            data_to=OPEN,
+            embargo_hours=168,
+            hyperparameters={"alpha": 10.0},
+            engine_version="1.0.0",
+            sample=[{"inputs": [55.0], "prediction": 0.1}],
+        ),
+        ModelAdoption(
+            recorded_at=T0,
+            ladder_id=uuid.uuid4(),
+            strategy_key="trend-ema",
+            spec_hash="a" * 64,
+            use="trade_filter",
+            data_from=datetime(2025, 1, 1, tzinfo=UTC),
+            data_to=OPEN,
+            embargo_hours=168,
+            folds=_FOLDS,
+            trades_sha256=folds_digest(_FOLDS),
+            model_version_ids={"linear": str(model.id)},
+        ),
+        ModelTransition(
+            recorded_at=T0,
+            model_version_id=model.id,
+            strategy_key="trend-ema",
+            spec_hash="a" * 64,
+            name="linear-filter-trend-ema",
+            version="1.0.0",
+            from_status=ModelStatus.RESEARCH,
+            to_status=ModelStatus.CANDIDATE,
+            trigger="rules",
+            rule="model.adopt",
+            reason="adopted on 3 of 4 folds",
+            rules_sha256="b" * 64,
+            rules_signed=True,
+            evidence={"raised_folds": 3},
+        ),
     )
 
 
@@ -574,3 +650,48 @@ def test_scratch_engine_skips_disk_sync_only_when_asked(tmp_path: Path) -> None:
         assert conn.execute(text("PRAGMA journal_mode")).scalar() == "memory"
     durable.dispose()
     scratch.dispose()
+
+
+def test_regime_classification_volatility_round_trip(ledger: Ledger, engine: Engine) -> None:
+    chain = build_chain()
+    ledger.record(chain.config)
+    ledger.record(chain.model)
+    ledger.record(chain.observation)
+    ledger.record(chain.features)
+    labelled = chain.regime.model_copy(
+        update={"id": uuid.uuid4(), "volatility": RegimeLabel.HIGH_VOLATILITY}
+    )
+    ledger.record(labelled)
+    ledger.record(chain.regime)  # no volatility, as every row before 0009
+    assert ledger.get(RegimeClassification, labelled.id) == labelled
+    old = ledger.get(RegimeClassification, chain.regime.id)
+    assert old is not None and old.volatility is None
+
+
+def _model_step(chain: Chain, at: datetime) -> ModelTransition:
+    ledger_id = uuid.uuid4()
+    return chain.model_transition.model_copy(update={"id": ledger_id, "recorded_at": at})
+
+
+def test_newest_check_none_allows_first_row(ledger: Ledger) -> None:
+    chain = build_chain()
+    ledger.record(chain.config)
+    ledger.record(chain.model)
+    check = (ModelTransition, {"strategy_key": "trend-ema"}, None)
+    ledger.record_all([chain.model_transition], newest_check=check)
+    assert ledger.latest(ModelTransition, strategy_key="trend-ema") == chain.model_transition
+
+
+def test_newest_check_none_refuses_when_row_exists(ledger: Ledger) -> None:
+    chain = build_chain()
+    ledger.record(chain.config)
+    ledger.record(chain.model)
+    ledger.record(chain.model_transition)
+    late = _model_step(chain, T0 + timedelta(hours=1))
+    check = (ModelTransition, {"strategy_key": "trend-ema"}, None)
+    with pytest.raises(StaleState, match="status changed meanwhile"):
+        ledger.record_all([late], newest_check=check)
+    assert ledger.get(ModelTransition, late.id) is None
+    # another strategy's rows do not count
+    other = late.model_copy(update={"strategy_key": "other"})
+    ledger.record_all([other], newest_check=(ModelTransition, {"strategy_key": "other"}, None))

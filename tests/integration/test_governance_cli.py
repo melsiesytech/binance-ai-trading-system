@@ -21,7 +21,7 @@ from trading_system.domain.intelligence import StrategyDefinition, transition
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
 from trading_system.governance import signing
-from trading_system.governance.replay import ReplayResult, replay
+from trading_system.governance.replay import AveragedReplay, averaged_replay
 from trading_system.integrations.freqtrade import launch
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
@@ -118,6 +118,38 @@ def test_governance_status_unreadable_ledger(
     assert "error" in json.loads(capsys.readouterr().out)
 
 
+def test_adoption_cli_writes_reports(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "reports"
+    args = ["governance", "adoption-calibration", "--out", str(out_dir)]
+    code = main(args)
+    out = json.loads(capsys.readouterr().out)
+    # the shipped values miss the null target (tests/unit/governance/test_adoption.py)
+    assert (code, out["passed"], out["runs"], out["seed"]) == (1, False, 100, 0)
+    stem = f"adoption-{out['rules_sha256'][:8]}"
+    assert json.loads((out_dir / f"{stem}.json").read_text()) == out
+    assert "- Result: FAIL" in (out_dir / f"{stem}.md").read_text()
+
+    path = config_dir / "intelligence/governance.yaml"  # the tmp copy: an easy target
+    text = path.read_text()
+    assert "max_null_adoptions: 5" in text
+    path.write_text(text.replace("max_null_adoptions: 5", "max_null_adoptions: 100"))
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["passed"] is True
+
+
+def test_adoption_cli_unusable_rules(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = config_dir / "intelligence/governance.yaml"
+    path.write_text(path.read_text().split("\nmodels:")[0])  # no models section
+    args = ["governance", "adoption-calibration", "--out", str(tmp_path / "r")]
+    assert main(args) == 1
+    assert "models section" in json.loads(capsys.readouterr().out)["error"]
+    assert not (tmp_path / "r").exists()
+
+
 def test_replay_cli_writes_reports(
     config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -126,10 +158,25 @@ def test_replay_cli_writes_reports(
     out = json.loads(capsys.readouterr().out)
     # whether the shipped rules meet their targets is the unit tests' question
     assert code == (0 if out["passed"] else 1)
-    assert (out["runs"], out["seed"], out["trades_per_run"]) == (100, 0, 312)
+    # without --seed: the averaged replay the rules are judged on (D-82)
+    assert (out["replays"], out["first_seed"], out["runs"]) == (100, 0, 100)
+    assert out["trades_per_run"] == 312 and len(out["per_seed"]) == 100
     stem = f"replay-{out['rules_sha256'][:8]}"
     assert json.loads((out_dir / f"{stem}.json").read_text()) == out
     assert (out_dir / f"{stem}.md").is_file()
+
+
+def test_replay_cli_one_seed(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--seed`` runs one replay of that seed, for diagnosis."""
+    out_dir = tmp_path / "reports"
+    code = main(["governance", "replay", "--out", str(out_dir), "--seed", "0"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and (out["runs"], out["seed"]) == (100, 0)
+    assert (out["detections"], out["false_suspensions"]) == (82, 10)
+    stem = f"replay-{out['rules_sha256'][:8]}-seed0"
+    assert json.loads((out_dir / f"{stem}.json").read_text()) == out
 
 
 def test_replay_cli_exits_zero_on_pass(
@@ -183,15 +230,15 @@ def test_replay_cli_bad_seed(seed: str, capsys: pytest.CaptureFixture[str]) -> N
 def cached_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     """The real replay, run once per rule set for this module."""
 
-    def once(rules: gr.GovernanceRules) -> ReplayResult:
+    def once(rules: gr.GovernanceRules) -> AveragedReplay:
         return _replayed(rules.model_dump_json())
 
-    monkeypatch.setattr(rb, "replay", once)
+    monkeypatch.setattr(rb, "averaged_replay", once)
 
 
 @cache
-def _replayed(rules: str) -> ReplayResult:
-    return replay(gr.GovernanceRules.model_validate_json(rules))
+def _replayed(rules: str) -> AveragedReplay:
+    return averaged_replay(gr.GovernanceRules.model_validate_json(rules))
 
 
 def test_committed_rulebook_current(
@@ -201,7 +248,11 @@ def test_committed_rulebook_current(
     assert main(["governance", "rulebook", "--check"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["current"] is True and out["evidence_complete"] is False
-    assert out["evidence"] == {"gate_calibration": "missing", "governance_replay": "failing"}
+    assert out["evidence"] == {
+        "gate_calibration": "missing",
+        "governance_replay": "passing",  # D-82: mean 81.46 / 9.42 over 100 replays
+        "model_adoption_calibration": "failing",
+    }
 
 
 def test_rulebook_cli_writes_and_checks(
@@ -261,10 +312,10 @@ def test_rulebook_cli_build_error(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def broken(rules: gr.GovernanceRules) -> ReplayResult:
+    def broken(rules: gr.GovernanceRules) -> AveragedReplay:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(rb, "replay", broken)
+    monkeypatch.setattr(rb, "averaged_replay", broken)
     out = tmp_path / "RULEBOOK.md"
     assert main(["governance", "rulebook", "--out", str(out)]) == 1
     error = json.loads(capsys.readouterr().out)["error"]
@@ -472,3 +523,66 @@ def test_demote_cli_shows_a_force_on_an_already_suspended_strategy(
     assert (code, out["status"], out["held"]) == (0, "SUSPENDED", "governance.forced")
     code, out, _ = _run(capsys, "strategy", "suspend", "trend-pullback", "--reason", "x")
     assert (code, out["held"]) == (0, "governance.forced")
+
+
+def test_governance_models_cli(
+    config_dir: Path, url: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`governance models` lists every model and changes nothing; `model-retire` is the
+    owner's: it retires any model that is not RETIRED yet, signed or not."""
+    from models.modelkit import anchor, ladder
+
+    engine = make_engine(url)
+    ledger = Ledger(engine)
+    anchor(ledger)
+    built = ladder(ledger, tmp_path / "models")
+    engine.dispose()
+    code = main(["governance", "models"])
+    rows = json.loads(capsys.readouterr().out)
+    assert code == 0 and [r["name"] for r in rows] == [
+        "linear-filter-trend-pullback",
+        "gbt-filter-trend-pullback",
+    ]
+    first = rows[0]
+    assert set(first) == {
+        "name",
+        "version",
+        "rung",
+        "strategy",
+        "spec8",
+        "status",
+        "adopted",
+        "raised_folds",
+    }
+    assert first["version"] == "1.0.0" and first["rung"] == "linear"
+    assert first["strategy"] == "trend-pullback" and first["spec8"] == built.adoption.spec_hash[:8]
+    assert (first["status"], first["adopted"], first["raised_folds"]) == ("RESEARCH", True, 4)
+    assert (rows[1]["adopted"], rows[1]["raised_folds"]) == (False, 0)
+
+    args = ("governance", "model-retire", "--name", "linear-filter-trend-pullback")
+    code, out, _ = _run(capsys, *args, "--version", "1.0.0", "--reason", "not wanted")
+    assert (code, out) == (0, {"retired": "linear-filter-trend-pullback@1.0.0"})
+    code, out, _ = _run(capsys, *args, "--version", "1.0.0", "--reason", "again")
+    assert code == 1 and out["refused"]
+    code, out, _ = _run(capsys, *args, "--version", "2.0.0", "--reason", "x")
+    assert code == 1 and "unknown model" in out["refused"][0]
+    code = main(["governance", "models"])
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["status"] for r in rows] == ["RETIRED", "RESEARCH"]
+    engine = make_engine(url)
+    events = Ledger(engine).recorded_since(SystemEvent, datetime(1970, 1, 1, tzinfo=UTC))
+    engine.dispose()
+    assert [e.kind for e in events if e.kind.startswith("model.")] == ["model.retired"]
+
+
+def test_governance_models_cli_unreadable_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'empty.db'}")  # no schema
+    monkeypatch.chdir(tmp_path)
+    assert main(["governance", "models"]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)
+    code, out, _ = _run(
+        capsys, "governance", "model-retire", "--name", "x", "--version", "1.0.0", "--reason", "x"
+    )
+    assert code == 1 and "error" in out

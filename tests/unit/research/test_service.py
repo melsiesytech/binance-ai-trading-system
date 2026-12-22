@@ -23,6 +23,7 @@ from trading_system.domain.governance import (
     trades_digest,
 )
 from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.models import ModelAdoption, ModelTransition, folds_digest
 from trading_system.domain.research import ParityCheck
 from trading_system.evidence.holdout import anchor_end
 from trading_system.governance.states import RuleStamp, apply_transition, identity
@@ -34,10 +35,12 @@ from trading_system.persistence.ledger import Ledger
 from trading_system.research.config import ResearchDataConfig, load_research_data_config
 from trading_system.research.data.store import ResearchStore
 from trading_system.research.governance import EvidenceRefused, suspension_time
+from trading_system.research.ml.ladder import LadderRefused, LadderResult
 from trading_system.research.screener.trials import ScreenRefused, in_sample_end
 from trading_system.research.service import (
     build_research_scheduler,
     governance_job,
+    models_job,
     research_jobs,
     under_store_lock,
 )
@@ -138,7 +141,9 @@ def _history(store: ResearchStore, end: datetime = WEEK) -> None:
 
 def test_schedules_section_loads() -> None:
     s = _cfg().schedules
-    assert set(s) == {"archive_update", "universe", "inbox", "governance"}
+    assert set(s) == {"archive_update", "universe", "inbox", "governance", "models"}
+    assert isinstance(s["models"], Daily) and s["models"].at == "08:00"
+    assert s["models"].tz.utcoffset(NOW) == timedelta(0)
     assert isinstance(s["governance"], Daily) and s["governance"].at == "07:00"
     assert s["governance"].tz.utcoffset(NOW) == timedelta(0)
     assert s["archive_update"] == Every(timedelta(minutes=360))
@@ -158,6 +163,13 @@ def test_schedule_key_required() -> None:
     raw = _cfg().model_dump(by_alias=True, mode="python")
     del raw["schedules"]["governance"]
     with pytest.raises(ValueError, match="governance"):
+        ResearchDataConfig.model_validate(raw)
+
+
+def test_schedule_models_key_required() -> None:
+    raw = _cfg().model_dump(by_alias=True, mode="python")
+    del raw["schedules"]["models"]
+    with pytest.raises(ValueError, match="models"):
         ResearchDataConfig.model_validate(raw)
 
 
@@ -796,3 +808,192 @@ def test_under_store_lock_is_busy_while_locked(env: Env) -> None:
         busy = job(GOV_NOW)
     assert busy.ok is False and busy.retry_next_tick and not busy.alerts
     assert job(GOV_NOW).summary == "ran"
+
+
+# --- models job ----------------------------------------------------------------------------
+
+
+class Trainer:
+    """A fake ladder trainer that records the adoption the real one would."""
+
+    def __init__(self, ledger: Ledger) -> None:
+        anchor_end(ledger, GOV_NOW)
+        self.ledger = ledger
+        self.calls: list[str] = []
+
+    def __call__(self, key: str, now: datetime) -> LadderResult:
+        self.calls.append(key)
+        row = self.ledger.latest(StrategyDefinition, strategy_key=key)
+        assert row is not None
+        adoption = self.adopt(key, identity(self.ledger, row), in_sample_end(self.ledger, now), now)
+        return LadderResult(adoption=adoption, artefacts={})
+
+    def adopt(self, key: str, spec: str, end: datetime, now: datetime) -> ModelAdoption:
+        test_from = end - timedelta(days=1)
+        fold = {
+            "fold": 1,
+            "train_to": (test_from - timedelta(hours=48)).isoformat(),
+            "test_from": test_from.isoformat(),
+            "test_to": end.isoformat(),
+            "trades": [],
+        }
+        folds: list[dict[str, Any]] = [fold]
+        return self.ledger.record(
+            ModelAdoption(
+                recorded_at=now,
+                ladder_id=uuid.uuid4(),
+                strategy_key=key,
+                spec_hash=spec,
+                use="trade_filter",
+                data_from=START,
+                data_to=end,
+                embargo_hours=48,
+                folds=folds,
+                trades_sha256=folds_digest(folds),
+                model_version_ids={"linear": str(uuid.uuid4())},
+            )
+        )
+
+    def job(self, *keys: str) -> Callable[[datetime], JobResult]:
+        return models_job(self.ledger, lambda: list(keys), self)
+
+
+@pytest.mark.parametrize("status", [StrategyStatus.CONFIRMED, StrategyStatus.PAPER])
+def test_models_job_trains_confirmed_and_paper_once_per_window(
+    ledger: Ledger, status: StrategyStatus
+) -> None:
+    _to_status(ledger, TREND, status)
+    trainer = Trainer(ledger)
+    job = trainer.job(TREND, "never-recorded")
+    result = job(GOV_NOW)
+    assert result.ok and not result.alerts, result.summary
+    assert trainer.calls == [TREND] and TREND in result.summary
+    assert job(GOV_NOW + timedelta(days=1)).ok and trainer.calls == [TREND]
+    later = GOV_NOW + timedelta(days=100)
+    assert in_sample_end(ledger, later) > in_sample_end(ledger, GOV_NOW)
+    assert job(later).ok and trainer.calls == [TREND, TREND]  # a new in-sample window
+
+
+def test_models_job_trains_legacy_validated(ledger: Ledger) -> None:
+    row = _to_status(ledger, TREND, StrategyStatus.SCREENED)
+    ledger.record(
+        row.model_copy(
+            update={
+                "id": uuid.uuid4(),
+                "status": StrategyStatus.VALIDATED,
+                "recorded_at": GOV_NOW - timedelta(days=1),
+            }
+        )
+    )
+    trainer = Trainer(ledger)
+    assert trainer.job(TREND)(GOV_NOW).ok and trainer.calls == [TREND]
+
+
+@pytest.mark.parametrize("status", [None, StrategyStatus.SCREENED, StrategyStatus.SUSPENDED])
+def test_models_job_skips_draft_and_suspended(
+    ledger: Ledger, status: StrategyStatus | None
+) -> None:
+    if status is None:  # DRAFT: as recorded from the registry
+        item = load_registry(ROOT / "config" / "strategies", START)[TREND]
+        ledger.record(item.config_version)
+        ledger.record(item.definition)
+    else:
+        _to_status(ledger, TREND, status)
+    trainer = Trainer(ledger)
+    assert trainer.job(TREND)(GOV_NOW).ok and trainer.calls == []
+
+
+def test_models_job_ignores_adoptions_of_another_window_or_spec(ledger: Ledger) -> None:
+    row = _to_status(ledger, TREND, StrategyStatus.PAPER)
+    trainer = Trainer(ledger)
+    spec, end = identity(ledger, row), in_sample_end(ledger, GOV_NOW)
+    trainer.adopt(TREND, spec, end - timedelta(days=7), GOV_NOW - timedelta(days=3))
+    trainer.adopt(TREND, "e" * 64, end, GOV_NOW - timedelta(days=2))
+    assert trainer.job(TREND)(GOV_NOW).ok and trainer.calls == [TREND]
+
+
+def test_models_job_never_writes_status(ledger: Ledger) -> None:
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    trainer = Trainer(ledger)
+
+    def rows() -> tuple[int, int, int]:
+        return (
+            len(ledger.recorded_since(StrategyDefinition, START)),
+            len(ledger.recorded_since(StrategyTransition, START)),
+            len(ledger.recorded_since(ModelTransition, START)),
+        )
+
+    before = rows()
+    assert trainer.job(TREND)(GOV_NOW).ok and trainer.calls
+    assert rows() == before
+
+
+@pytest.mark.parametrize("refusal", [LadderRefused, EvidenceRefused, ScreenRefused])
+def test_models_refusals_are_notes(ledger: Ledger, refusal: type[Exception]) -> None:
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    anchor_end(ledger, GOV_NOW)
+
+    def refuse(key: str, now: datetime) -> LadderResult:
+        raise refusal(f"{key} has 3 trades")
+
+    result = models_job(ledger, lambda: [TREND], refuse)(GOV_NOW)
+    assert result.ok and not result.alerts
+    assert f"{TREND} has 3 trades" in result.summary
+
+
+def test_models_job_without_holdout_anchor_is_a_note(ledger: Ledger) -> None:
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    calls: list[str] = []
+
+    def train(key: str, now: datetime) -> LadderResult:
+        calls.append(key)
+        raise AssertionError("trained without an in-sample end")
+
+    result = models_job(ledger, lambda: [TREND], train)(GOV_NOW)
+    assert result.ok and not result.alerts and calls == []
+    assert "anchor" in result.summary
+
+
+def test_a_models_failure_warns_and_the_rest_still_runs(ledger: Ledger) -> None:
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    _to_status(ledger, BREAKOUT, StrategyStatus.CONFIRMED)
+    trainer = Trainer(ledger)
+
+    def broken(key: str, now: datetime) -> LadderResult:
+        if key == TREND:
+            raise OSError("disk gone")
+        return trainer(key, now)
+
+    result = models_job(ledger, lambda: [TREND, BREAKOUT], broken)(GOV_NOW)
+    assert result.ok is False
+    [alert] = result.alerts
+    assert alert.level == "warning" and alert.key == "research.models"
+    assert f"{TREND}: OSError: disk gone" in alert.text
+    assert trainer.calls == [BREAKOUT]
+
+
+def test_an_unreadable_registry_warns_for_models(ledger: Ledger) -> None:
+    def keys() -> list[str]:
+        raise ValueError("bad strategy file")
+
+    result = models_job(ledger, keys, Trainer(ledger))(GOV_NOW)
+    assert result.ok is False and [a.key for a in result.alerts] == ["research.models"]
+
+
+def test_research_jobs_include_models_last(env: Env) -> None:
+    jobs = research_jobs(
+        _cfg(),
+        env.ops_cfg,
+        env.store,
+        env.ledger,
+        env.fetch,
+        _announcements,
+        _stops,
+        env.reports,
+        inbox=lambda _now: JobResult(True, "inbox"),
+        governance=lambda _now: JobResult(True, "governance"),
+        models=lambda _now: JobResult(True, "models"),
+    )
+    names = ["archive_update", "universe", "inbox", "governance", "models"]
+    assert [j.name for j in jobs] == names
+    assert jobs[-1].schedule == _cfg().schedules["models"]

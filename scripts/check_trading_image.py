@@ -1,5 +1,6 @@
 """Run inside the trading image (``python - < scripts/check_trading_image.py``): it must hold
-no research code, no duckdb and no LLM SDK, and every module it does hold must import.
+no research code, no duckdb, no model training library and no LLM SDK, and every module it
+does hold must import.
 Prints one ``FAIL: ...`` line per problem and exits 1. Standard library only."""
 
 from __future__ import annotations
@@ -19,6 +20,9 @@ RESEARCH = f"{PACKAGE}.research"
 LLM_SDKS = frozenset(
     {"anthropic", "openai", "litellm", "google-generativeai", "mistralai", "cohere", "ollama"}
 )
+# Model training runs only in the research image (Phase 12, D-93); the trading image only
+# evaluates JSON artefacts.
+TRAINING_LIBS = frozenset({"lightgbm", "xgboost", "catboost", "torch"})
 
 
 def _import_all() -> list[str]:
@@ -63,6 +67,14 @@ def _research_problems() -> list[str]:
     return problems
 
 
+def _training_problems() -> list[str]:
+    return [
+        f"training library importable: {name}"
+        for name in sorted(TRAINING_LIBS)
+        if importlib.util.find_spec(name) is not None
+    ]
+
+
 def _llm_problems() -> list[str]:
     found = set()
     for dist in importlib.metadata.distributions():
@@ -73,11 +85,11 @@ def _llm_problems() -> list[str]:
 
 
 def main() -> int:
-    problems = [*_import_all(), *_research_problems(), *_llm_problems()]
+    problems = [*_import_all(), *_research_problems(), *_training_problems(), *_llm_problems()]
     for problem in problems:
         print(f"FAIL: {problem}")
     if not problems:
-        print("OK: no research code, no duckdb, no LLM SDK; every module imports")
+        print("OK: no research code, duckdb, training library or LLM SDK; every module imports")
     return 1 if problems else 0
 
 

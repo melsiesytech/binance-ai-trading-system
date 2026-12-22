@@ -14,8 +14,9 @@ import yaml
 
 from trading_system.config.risk import load_risk_config
 from trading_system.evidence.gate import GateConfig, load_gate
+from trading_system.governance import adoption as ad
 from trading_system.governance import rulebook as rb
-from trading_system.governance.replay import ReplayResult, replay
+from trading_system.governance.replay import AveragedReplay, averaged_replay
 from trading_system.governance.rules import GovernanceRules, load_rules
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -36,11 +37,22 @@ def gate() -> GateConfig:
 
 
 @pytest.fixture(scope="module")
-def result(rules: GovernanceRules) -> ReplayResult:
-    return replay(rules)
+def result(rules: GovernanceRules) -> AveragedReplay:
+    return averaged_replay(rules)
 
 
-def _passing(result: ReplayResult) -> ReplayResult:
+@pytest.fixture(scope="module")
+def adopted(rules: GovernanceRules) -> ad.AdoptionCalibration:
+    return ad.calibrate_adoption(rules)
+
+
+def _adoption(rules: GovernanceRules, **changes: Any) -> rb.EvidenceItem:
+    """A calibration that meets every target, then ``changes``."""
+    result = ad.AdoptionCalibration(rules.rules_sha256(), 100, 0, 5, 80, True, [])
+    return rb.adoption_evidence(replace(result, **changes), rules)
+
+
+def _passing(result: AveragedReplay) -> AveragedReplay:
     return replace(result, passed=True, failed=[])
 
 
@@ -99,11 +111,11 @@ def test_every_rule_value_has_text() -> None:
 
 
 def test_render_is_deterministic(
-    rules: GovernanceRules, gate: GateConfig, result: ReplayResult
+    rules: GovernanceRules, gate: GateConfig, result: AveragedReplay
 ) -> None:
     evidence = [_calibration(None, gate), rb.replay_evidence(result, rules)]
     text = _render(rules, gate, evidence, None)
-    again = [_calibration(None, gate), rb.replay_evidence(replay(rules), rules)]
+    again = [_calibration(None, gate), rb.replay_evidence(averaged_replay(rules), rules)]
     assert _render(rules, gate, again, None) == text
     assert str(ROOT) not in text
 
@@ -131,6 +143,8 @@ def test_sections_follow_the_state_machine(rules: GovernanceRules, gate: GateCon
         "## SUSPENDED to PAPER",
         "## To RETIRED",
         "## Test targets for suspension and retirement",
+        "## Regime cells (6.6)",
+        "## Models (6.6)",
         "## What always works unsigned",
         "## Evidence",
         "## What signing authorises",
@@ -148,6 +162,7 @@ def test_signing_scope_covers_rules_and_gate_thresholds(
         "thresholds freezes promotion until the owner signs again." in signing
     )
     assert "Never LIVE" in signing and "Nothing about risk limits" in signing
+    assert "Model status changes under these rules; a model can only veto a candidate" in signing
 
 
 def test_unsigned_protection_is_limited_to_governance_values(
@@ -173,22 +188,26 @@ def test_values_outside_the_spec_are_labelled() -> None:
 
 
 def test_missing_calibration_is_incomplete(
-    rules: GovernanceRules, gate: GateConfig, result: ReplayResult, tmp_path: Path
+    rules: GovernanceRules, gate: GateConfig, result: AveragedReplay, tmp_path: Path
 ) -> None:
     for path in (None, tmp_path / "absent.json"):
         item = _calibration(path, gate)
         assert (item.status, item.sha256) == ("missing", None)
         assert str(tmp_path) not in " ".join(item.lines)
-    evidence = [item, rb.replay_evidence(_passing(result), rules)]
+    evidence = [item, rb.replay_evidence(_passing(result), rules), _adoption(rules)]
     assert "evidence_complete: false" in _render(rules, gate, evidence, None)
 
 
 def test_passing_evidence_is_complete(
-    rules: GovernanceRules, gate: GateConfig, result: ReplayResult, tmp_path: Path
+    rules: GovernanceRules, gate: GateConfig, result: AveragedReplay, tmp_path: Path
 ) -> None:
     path, calibrated = _calibration_file(tmp_path, gate)
-    items = [_calibration(path, calibrated), rb.replay_evidence(_passing(result), rules)]
-    assert [item.status for item in items] == ["passing", "passing"]
+    items = [
+        _calibration(path, calibrated),
+        rb.replay_evidence(_passing(result), rules),
+        _adoption(rules),
+    ]
+    assert [item.status for item in items] == ["passing", "passing", "passing"]
     assert items[0].sha256 is not None and len(items[0].sha256) == 64
     text = _render(rules, calibrated, items, path.name)
     assert "evidence_complete: true" in text
@@ -234,27 +253,123 @@ def test_unusable_calibration_fails(gate: GateConfig, tmp_path: Path, content: s
     assert str(tmp_path) not in " ".join(item.lines)
 
 
-def test_shipped_rules_replay_evidence_fails(rules: GovernanceRules, result: ReplayResult) -> None:
+def test_shipped_rules_replay_evidence_passes(
+    rules: GovernanceRules, result: AveragedReplay
+) -> None:
+    """The CUSUM rule (D-82) meets both targets on the mean over 100 replays (owner
+    decision D-82, 2026-12-22)."""
     item = rb.replay_evidence(result, rules)
-    assert item.status == "failing"
-    assert {"detections 61 < 80", "false suspensions 58 > 10"} <= set(item.lines)
+    assert item.status == "passing"
+    assert "replays: 100 (seeds 0 to 99) of 100 runs each" in item.lines
+    assert "mean decaying runs suspended in time: 81.46 of 100" in item.lines
+    assert "mean stable runs suspended: 9.42 of 100" in item.lines
+    assert "mean decaying runs suspended before the decay: 0.39" in item.lines
+    assert "replays passing on their own: 43 of 100" in item.lines
 
 
-def test_replay_for_other_rules_fails(rules: GovernanceRules, result: ReplayResult) -> None:
+@pytest.mark.parametrize(
+    ("changes", "line"),
+    [
+        ({"replays": 99}, "the replay was averaged over 99 replays, not 100"),
+        ({"first_seed": 1}, "the replays started at seed 1, the rules say 0"),
+        ({"passed": False}, "the replay did not pass"),
+    ],
+)
+def test_replay_evidence_refuses_another_judgement(
+    rules: GovernanceRules, result: AveragedReplay, changes: dict[str, Any], line: str
+) -> None:
+    item = rb.replay_evidence(replace(_passing(result), **changes), rules)
+    assert item.status == "failing" and line in item.lines
+
+
+def test_replay_section_names_the_averaging(rules: GovernanceRules, gate: GateConfig) -> None:
+    text = _render(rules, gate, [], None)
+    assert "judged on the mean over 100 independent replays" in text
+    assert "the 100 replays use seed 0 and the 99 seeds after it" in text
+
+
+def test_suspension_rule_text(rules: GovernanceRules, gate: GateConfig) -> None:
+    lines = _render(rules, gate, [], None).splitlines()
+    (method,) = [x for x in lines if x.endswith("(`governance.suspension.method`)")]
+    assert method.startswith("- cusum — the expectancy rule is a cusum shortfall tally")
+    assert "D-82" in method
+    (threshold,) = [x for x in lines if x.endswith("(`governance.suspension.threshold_sd`)")]
+    assert threshold.startswith("- 15.5 — suspend when the tally is above 15.5 x")
+    assert not [x for x in lines if "quantile" in x]
+
+
+def test_replay_for_other_rules_fails(rules: GovernanceRules, result: AveragedReplay) -> None:
     other = replace(_passing(result), rules_sha256="0" * 64)
     item = rb.replay_evidence(other, rules)
     assert item.status == "failing"
     assert "the replay was run for other rules" in item.lines
 
 
-def test_reduced_replay_runs_fail(rules: GovernanceRules, result: ReplayResult) -> None:
+def test_reduced_replay_runs_fail(rules: GovernanceRules, result: AveragedReplay) -> None:
     item = rb.replay_evidence(replace(_passing(result), runs=5), rules)
     assert item.status == "failing"
     assert "the replay ran 5 runs, the rules require 100" in item.lines
 
 
+def test_rulebook_every_leaf_has_text() -> None:
+    documented = {path for source, path in _shipped() if source == "governance"}
+    texts = {rule.path for rule in rb.RULES if rule.source == "governance"}
+    new = {p for p in documented if p.startswith(("regime_cells.", "models."))}
+    assert len(new) == 2 + 8 + 11 and new <= texts
+    assert all("6.6" in r.rationale for r in rb.RULES if r.path in new)
+
+
+def test_rulebook_needs_three_items(
+    rules: GovernanceRules, gate: GateConfig, result: AveragedReplay, tmp_path: Path
+) -> None:
+    path, calibrated = _calibration_file(tmp_path, gate)
+    items = [
+        _calibration(path, calibrated),
+        rb.replay_evidence(_passing(result), rules),
+        _adoption(rules),
+    ]
+    for missing in range(3):
+        two = items[:missing] + items[missing + 1 :]
+        assert "evidence_complete: false" in _render(rules, calibrated, two, path.name)
+
+
+def test_adoption_evidence_for_other_rules_fails(rules: GovernanceRules) -> None:
+    item = _adoption(rules, rules_sha256="0" * 64)
+    assert (item.name, item.status) == ("model_adoption_calibration", "failing")
+    assert "the adoption calibration was run for other rules" in item.lines
+
+
+@pytest.mark.parametrize(
+    ("changes", "line"),
+    [
+        ({"runs": 5}, "the adoption calibration ran 5 runs, the rules require 100"),
+        ({"null_adoptions": 6}, "null adoptions 6 > 5"),  # recomputed, not trusted
+        ({"power_adoptions": 79}, "power adoptions 79 < 80"),
+        ({"passed": False}, "the adoption calibration did not pass"),
+    ],
+)
+def test_adoption_evidence_fails(
+    rules: GovernanceRules, changes: dict[str, Any], line: str
+) -> None:
+    item = _adoption(rules, **changes)
+    assert item.status == "failing" and line in item.lines
+
+
+def test_shipped_rules_adoption_evidence_fails(
+    rules: GovernanceRules, adopted: ad.AdoptionCalibration
+) -> None:
+    item = rb.adoption_evidence(adopted, rules)
+    assert item.status == "failing" and "null adoptions 20 > 5" in item.lines
+
+
+def test_rulebook_without_model_sections(rules: GovernanceRules, gate: GateConfig) -> None:
+    old = rules.model_copy(update={"regime_cells": None, "models": None})
+    text = _render(old, gate, [], None)
+    assert "## Models (6.6)" in text and "(`governance.models.folds`)" not in text
+
+
 def test_rules_edit_makes_rulebook_stale(
-    rules: GovernanceRules, gate: GateConfig, result: ReplayResult
+    rules: GovernanceRules, gate: GateConfig, result: AveragedReplay
 ) -> None:
     edited = rules.model_copy(update={"screen": rules.screen.model_copy(update={"min_trades": 31})})
     before = _render(rules, gate, [rb.replay_evidence(result, rules)], None)
@@ -264,9 +379,10 @@ def test_rules_edit_makes_rulebook_stale(
 
 
 def test_generate_reads_config_and_replays(
-    result: ReplayResult, monkeypatch: pytest.MonkeyPatch
+    result: AveragedReplay, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(rb, "replay", lambda rules: result)
+    monkeypatch.setattr(rb, "averaged_replay", lambda rules: result)
     text, complete = rb.generate(ROOT / "config", None)
     assert complete is False
-    assert "calibration_file: none" in text and "detections 61 < 80" in text
+    assert "calibration_file: none" in text
+    assert "mean decaying runs suspended in time: 81.46 of 100" in text

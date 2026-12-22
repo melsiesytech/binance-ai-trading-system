@@ -23,7 +23,9 @@ from trading_system.persistence.ledger import Ledger
 if TYPE_CHECKING:
     from trading_system.config.risk import RiskConfig
     from trading_system.evidence.gate import GateConfig, ParityGate
+    from trading_system.evidence.regime_cells import CellParams
     from trading_system.governance.states import RuleStamp
+    from trading_system.research.ml.ladder import LadderResult
 
 
 def _health() -> int:
@@ -201,6 +203,27 @@ def _rule_stamp(ledger: Ledger, config_dir: Path) -> RuleStamp:
     return gr.stamp(gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger), gate)
 
 
+def _cell_params(ledger: Ledger, config_dir: Path) -> CellParams | None:
+    """The ``regime_cells`` section of governance.yaml for ``strategy promote``. The promotion
+    also needs the file signed (``_rule_stamp``). None refuses the promotion."""
+    from trading_system.governance import rules as gr
+
+    rules = gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger).current
+    return None if rules is None or rules.regime_cells is None else rules.regime_cells.params()
+
+
+def _min_reference_trades(ledger: Ledger, config_dir: Path) -> int | None:
+    """The largest ``suspension.min_reference_trades`` of the rule sets suspension runs with
+    (governance.yaml and the last signed rules, D-76); None when the rules are unusable, which
+    refuses (fail closed)."""
+    from trading_system.governance import rules as gr
+    from trading_system.governance.decisions import risk_rule_sets
+
+    state = gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger)
+    sets = risk_rule_sets(state)
+    return max((r.suspension.min_reference_trades for r in sets), default=None)
+
+
 def _demote(
     ledger: Ledger, key: str, to: Literal["SUSPENDED", "RETIRED"], reason: str, now: datetime
 ) -> dict[str, str]:
@@ -311,6 +334,8 @@ def _strategy(args: argparse.Namespace) -> int:
                 now,
                 stamp=_rule_stamp(ledger, _config_dir()),
                 allowlist=allowlist,
+                cell_params=_cell_params(ledger, _config_dir()),
+                min_reference_trades=_min_reference_trades(ledger, _config_dir()),
             )
         else:  # suspend | retire: the same forced demotion as `governance demote`
             to: Literal["SUSPENDED", "RETIRED"] = (
@@ -340,10 +365,12 @@ def _strategy(args: argparse.Namespace) -> int:
 
 def _governance_replay(args: argparse.Namespace) -> int:
     """``governance replay``: the suspension and retirement rules on synthetic trades. It
-    changes nothing; exit 1 when a target is missed or the rules are unusable."""
+    changes nothing. Without ``--seed`` it runs the averaged replay the rules are judged on
+    (owner decision D-82: the mean over ``REPLAY_RUNS`` replays); with ``--seed`` one replay
+    of that seed, for diagnosis. Exit 1 when a target is missed or the rules are unusable."""
     import yaml
 
-    from trading_system.governance.replay import replay, write_replay
+    from trading_system.governance.replay import averaged_replay, replay, write_replay
     from trading_system.governance.rules import load_rules
     from trading_system.integrations.freqtrade.launch import _config_dir
 
@@ -352,9 +379,37 @@ def _governance_replay(args: argparse.Namespace) -> int:
     except (OSError, ValueError, yaml.YAMLError) as exc:  # this file holds no secrets
         print(json.dumps({"error": f"governance rules unusable: {type(exc).__name__}: {exc}"}))
         return 1
-    result = replay(rules, runs=args.runs, seed=args.seed)
+    result = (
+        averaged_replay(rules, runs=args.runs)
+        if args.seed is None
+        else replay(rules, runs=args.runs, seed=args.seed)
+    )
     try:
         write_replay(result, args.out)
+    except OSError as exc:
+        print(json.dumps({"error": f"cannot write the report: {type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps(result.to_json()))
+    return 0 if result.passed else 1
+
+
+def _governance_adoption_calibration(args: argparse.Namespace) -> int:
+    """``governance adoption-calibration``: the model adoption test on synthetic trades. It
+    changes nothing; exit 1 when a target is missed or the rules are unusable."""
+    import yaml
+
+    from trading_system.governance.adoption import calibrate_adoption, write_adoption
+    from trading_system.governance.rules import load_rules
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    try:
+        rules = load_rules(_config_dir() / "intelligence" / "governance.yaml")
+        result = calibrate_adoption(rules)
+    except (OSError, ValueError, yaml.YAMLError) as exc:  # this file holds no secrets
+        print(json.dumps({"error": f"governance rules unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+    try:
+        write_adoption(result, args.out)
     except OSError as exc:
         print(json.dumps({"error": f"cannot write the report: {type(exc).__name__}: {exc}"}))
         return 1
@@ -475,6 +530,18 @@ def _governance_run_once() -> int:
                     }
                     for t in result.transitions
                 ],
+                "model_transitions": [
+                    {
+                        "model": t.name,
+                        "version": t.version,
+                        "strategy": t.strategy_key,
+                        "from": t.from_status.value,
+                        "to": t.to_status.value,
+                        "rule": t.rule,
+                        "reason": t.reason,
+                    }
+                    for t in result.model_transitions
+                ],
                 "frozen": result.frozen,
                 "notes": result.notes,
                 "alerts": [
@@ -506,6 +573,56 @@ def _governance_library() -> int:
     finally:
         engine.dispose()
     print(json.dumps([row.to_json() for row in rows]))
+    return 0
+
+
+def _governance_models() -> int:
+    """``governance models``: every model with its status and, under the current
+    governance.yaml (signed or not), whether the adoption test adopts its rung. Read only."""
+    from trading_system.governance import rules as gr
+    from trading_system.governance.models import model_rows
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    config_dir = _config_dir()
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        rules = gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger).current
+        rows = model_rows(ledger, None if rules is None else rules.models)
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"models unavailable: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps(rows))
+    return 0
+
+
+def _governance_model_retire(args: argparse.Namespace) -> int:
+    """``governance model-retire``: the owner retires one model, signed or not. Replacing an
+    ACTIVE model is only done this way."""
+    from trading_system.governance import owner
+    from trading_system.governance.states import TransitionRefused
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        stamp = _rule_stamp(ledger, _config_dir())
+        owner.retire_model(ledger, args.name, args.version, args.reason, datetime.now(UTC), stamp)
+    except TransitionRefused as exc:
+        print(json.dumps({"refused": exc.reasons}))
+        return 1
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"not written: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps({"retired": f"{args.name}@{args.version}"}))
     return 0
 
 
@@ -554,8 +671,37 @@ def _governance(args: argparse.Namespace) -> int:
     return 0
 
 
+def _evidence_cells(report_path: Path, config_dir: Path) -> int:
+    """``evidence cells``: the regime cells a promotion on this report would store, from the
+    current gate.yaml and governance.yaml. Read only; no ledger."""
+    import yaml
+
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance.rules import load_rules
+    from trading_system.strategies import promotion as pr
+
+    intelligence = config_dir / "intelligence"
+    try:
+        cfg = load_gate(intelligence / "gate.yaml")
+        section = load_rules(intelligence / "governance.yaml").regime_cells
+        if section is None:
+            raise ValueError(pr.NO_CELL_RULE)
+        report, _ = pr.read_report(report_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    try:
+        cells = pr.cells_for(report, cfg, section.params())
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as exc:
+        print(json.dumps({"error": f"{pr.NO_CELLS}: {type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps({"cells": cells.to_json(), "alpha": cells.alpha, "tested": cells.tested}))
+    return 0
+
+
 def _evidence(args: argparse.Namespace) -> int:
-    """Gate calibration, the owner's signature, the trial registry and legacy imports.
+    """Gate calibration, the owner's signature, the trial registry, regime cells and legacy
+    imports.
     An unusable gate.yaml or risk file prints a JSON error and exits 1 (as ``validate`` and
     ``strategy promote`` do)."""
     from datetime import timedelta
@@ -576,6 +722,8 @@ def _evidence(args: argparse.Namespace) -> int:
         print(json.dumps({"error": f"gate or risk config unusable: {type(exc).__name__}: {exc}"}))
         return 1
 
+    if args.evidence_command == "cells":
+        return _evidence_cells(args.report, _config_dir())
     if args.evidence_command == "calibrate":
         try:
             cfg = load_gate(gate_path)
@@ -1356,12 +1504,12 @@ def _research(args: argparse.Namespace) -> int:
         return _research_run(config_dir)
     if args.research_command == "inbox" and args.inbox_command == "check":
         return _research_inbox_check(args, config_dir)
-    if args.research_command in ("screen", "parity", "inbox", "governance"):
+    if args.research_command in ("screen", "parity", "inbox", "governance", "models"):
         # (``inbox check`` returned above)
         try:  # before anything is read: a later --now would reach the holdout window
             args.now = _past_now(args.now)
         except ValueError as exc:
-            key = "refused" if args.research_command == "governance" else "error"
+            key = "refused" if args.research_command in ("governance", "models") else "error"
             print(json.dumps({key: str(exc)}))
             return 1
     if args.root is None:  # the configured market-data root, as capture and ops health use
@@ -1373,6 +1521,8 @@ def _research(args: argparse.Namespace) -> int:
         return _research_screen(args, store, config_dir)
     if args.research_command == "governance":
         return _research_governance(args, store, config_dir)
+    if args.research_command == "models":
+        return _research_models(args, store, config_dir)
     if args.research_command == "parity":
         return _research_parity(args, store, config_dir)
     if args.research_command == "inbox":
@@ -2009,6 +2159,11 @@ def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledge
 
     target = _registry_target(config_dir, args.strategy)
     gov.check_screenable(target.strategy)
+    min_trades = _min_reference_trades(ledger, config_dir)
+    if min_trades is None:  # fail closed: the length a reference needs is unknown
+        raise gov.EvidenceRefused(
+            "governance rules unusable: the one-slot reference length cannot be checked"
+        )
     first = args.start
     if first is None:
         data = load_research_data_config(config_dir / "research" / "data.yaml")
@@ -2052,6 +2207,7 @@ def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledge
         min_quote_volume_24h=regime_cfg.min_quote_volume_24h,
         fundamentals=_fundamentals_view(config_dir, args.user_data_dir),
         now=args.now,
+        min_trades=min_trades,
     )
 
 
@@ -2135,6 +2291,141 @@ def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger:
     )
 
 
+def _research_models(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``research models train``: train one model ladder of a registry strategy over the
+    in-sample range and record its artefacts and raw walk-forward evidence. Public market data
+    only; no order, no key, no model status. Every refusal exits 1; the range and the window
+    are checked before any data is read."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        result, trades = _models_train(args, store, config_dir, ledger)
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
+        from trading_system.research.ml.ladder import LadderRefused
+
+        reason = str(exc) if isinstance(exc, LadderRefused) else f"{type(exc).__name__}: {exc}"
+        print(json.dumps({"refused": reason}))
+        return 1
+    finally:
+        engine.dispose()
+    out = {
+        "ladder_id": str(result.adoption.ladder_id),
+        "trades": trades,
+        "folds": len(result.adoption.folds),
+        "models": {rung: f"{a.name}@{a.version}" for rung, a in result.artefacts.items()},
+    }
+    print(json.dumps(out))
+    return 0
+
+
+def _models_train(
+    args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger
+) -> tuple[LadderResult, int]:
+    """The ladder (and how many labelled trades it was given) over the point-in-time universe
+    members, at the gate's stressed costs, over ``[--from or history_from, in_sample_end)``."""
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance.rules import load_rules
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.models.artefact import default_models_dir
+    from trading_system.research import governance as gov
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.ml.config import load_model_training_config
+    from trading_system.research.ml.dataset import labelled_trades
+    from trading_system.research.ml.ladder import LadderRefused, check_window, train_ladder
+    from trading_system.research.screener.costs import research_costs
+    from trading_system.research.screener.data import load_bases
+    from trading_system.research.screener.trials import ScreenRefused, in_sample_end
+    from trading_system.research.universe.select import universe_members
+
+    target = _registry_target(config_dir, args.strategy)
+    gov.check_screenable(target.strategy)
+    rule = load_rules(config_dir / "intelligence" / "governance.yaml").models
+    if rule is None:
+        raise LadderRefused("governance rules have no models section")
+    cfg = load_model_training_config(config_dir / "research" / "models.yaml")
+    try:
+        end = in_sample_end(ledger, args.now)
+    except ScreenRefused as exc:
+        raise LadderRefused(str(exc)) from exc
+    start = args.start
+    if start is None:
+        history = load_research_data_config(config_dir / "research" / "data.yaml")
+        first = history.universe.history_from
+        start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+    check_window(ledger, target.key, target.spec_hash, start, end, rule, args.now)
+    stress = load_gate(config_dir / "intelligence" / "gate.yaml").in_sample
+    costs = research_costs(
+        load_research_settings(config_dir / "intelligence" / "research.yaml")
+    ).stressed(float(stress.stress_fee_multiplier), float(stress.stress_slippage_multiplier))
+    regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+    symbols = universe_members(store)
+    if not symbols:
+        raise ValueError("no universe members yet: run research universe first")
+    bases = load_bases(store, symbols, start, end, end, regime_cfg, _state_columns(target.strategy))
+    trades = labelled_trades(
+        bases,
+        target.strategy,
+        target.params,
+        costs,
+        start,
+        end,
+        _fundamentals_view(config_dir, args.user_data_dir),
+    )
+    result = train_ladder(
+        ledger,
+        trades,
+        key=target.key,
+        version=target.version,
+        spec=target.spec_hash,
+        start=start,
+        end=end,
+        rule=rule,
+        cfg=cfg,
+        models_dir=default_models_dir(),
+        now=args.now,
+    )
+    return result, len(trades)
+
+
+def _models_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> Any:
+    """The research service's model job: ``research models train`` for the registry strategies
+    without a ladder for the current in-sample window."""
+    from trading_system.research.service import models_job, under_store_lock
+    from trading_system.strategies.registry import load_registry
+
+    def train(key: str, now: datetime) -> LadderResult:
+        _ledger_target(config_dir, ledger, key)
+        options = argparse.Namespace(
+            strategy=key, start=None, now=now, user_data_dir=Path("user_data")
+        )
+        return _models_train(options, store, config_dir, ledger)[0]
+
+    def run(now: datetime) -> Any:
+        keys = lambda: sorted(load_registry(config_dir / "strategies"))  # noqa: E731
+        return models_job(ledger, keys, train)(now)
+
+    return under_store_lock(store, run)
+
+
+def _ledger_target(config_dir: Path, ledger: Ledger, key: str) -> _ParityTarget:
+    """The registry module of ``key``, refused unless it is still the spec of the ledger row:
+    its evidence would be recorded under another hash and computed again every day."""
+    from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.governance.states import identity
+    from trading_system.research import governance as gov
+
+    target = _registry_target(config_dir, key)
+    row = ledger.latest(StrategyDefinition, strategy_key=key)
+    if row is None or identity(ledger, row) != target.spec_hash:
+        raise gov.EvidenceRefused(f"the registry module of {key} is no longer the ledger's spec")
+    return target
+
+
 FORWARD_EVERY_DAYS = 7
 """Used when ``governance.yaml`` cannot be read: producing evidence promotes nothing."""
 
@@ -2143,13 +2434,10 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
     """The research service's daily evidence job: ``research governance reference | forward``
     and ``research parity --strategy`` for the registry strategies that need them."""
     from trading_system.domain.governance import GovernanceEvidence
-    from trading_system.domain.intelligence import StrategyDefinition
     from trading_system.domain.research import ParityCheck
     from trading_system.evidence.gate import load_gate
     from trading_system.governance.rules import load_rules
-    from trading_system.governance.states import identity
     from trading_system.integrations.freqtrade.guard import load_allowlist  # pure Python
-    from trading_system.research import governance as gov
     from trading_system.research.config import load_research_data_config
     from trading_system.research.screener.trials import in_sample_end
     from trading_system.research.service import governance_job, under_store_lock
@@ -2168,19 +2456,8 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
             out=Path("reports"),
         )
 
-    def target_of_row(key: str) -> _ParityTarget:
-        """The registry module, refused unless it is still the spec of the ledger row: its
-        evidence would be recorded under another hash and computed again every day."""
-        target = _registry_target(config_dir, key)
-        row = ledger.latest(StrategyDefinition, strategy_key=key)
-        if row is None or identity(ledger, row) != target.spec_hash:
-            raise gov.EvidenceRefused(
-                f"the registry module of {key} is no longer the ledger's spec"
-            )
-        return target
-
     def reference(key: str, now: datetime) -> GovernanceEvidence:
-        target_of_row(key)
+        _ledger_target(config_dir, ledger, key)
         record: GovernanceEvidence = _reference_run(options(key, now), store, config_dir, ledger)
         return record
 
@@ -2189,7 +2466,7 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
         return record
 
     def parity(key: str, now: datetime) -> ParityCheck:
-        target = target_of_row(key)
+        target = _ledger_target(config_dir, ledger, key)
         data = load_research_data_config(config_dir / "research" / "data.yaml")
         first = data.universe.history_from
         start = datetime(first.year, first.month, first.day, tzinfo=UTC)
@@ -2225,8 +2502,8 @@ def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> An
 
 def _research_run(config_dir: Path) -> int:
     """The research service: weekly universe and archive update jobs (Phase 9), the hypothesis
-    inbox and the governance evidence job. Public market data only; ledger as the app role;
-    alerts to Telegram (send-only) or the log."""
+    inbox, the governance evidence job and the model job. Public market data only; ledger as the
+    app role; alerts to Telegram (send-only) or the log."""
     import os
 
     from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
@@ -2280,6 +2557,7 @@ def _research_run(config_dir: Path) -> int:
         alerter.send,
         inbox=run_inbox,
         governance=_governance_evidence_job(config_dir, ledger, store),
+        models=_models_evidence_job(config_dir, ledger, store),
     )
     _run_service(scheduler)
     return 0
@@ -2402,13 +2680,30 @@ def main(argv: list[str] | None = None) -> int:
         "replay", help="suspension and retirement on synthetic trades (changes nothing)"
     )
     greplay.add_argument("--out", type=Path, default=Path("reports/governance"))
-    greplay.add_argument("--runs", type=_positive_int, help="default: governance.yaml")
-    greplay.add_argument("--seed", type=_non_negative_int, help="default: governance.yaml")
+    greplay.add_argument(
+        "--runs", type=_positive_int, help="runs per replay; default: governance.yaml"
+    )
+    greplay.add_argument(
+        "--seed",
+        type=_non_negative_int,
+        help="one replay of this seed (diagnosis); default: the averaged replay over "
+        "REPLAY_RUNS seeds from governance.yaml's seed, as the rules are judged (D-82)",
+    )
+    gadopt = gov_sub.add_parser(
+        "adoption-calibration",
+        help="the model adoption test on synthetic trades (changes nothing)",
+    )
+    gadopt.add_argument("--out", type=Path, default=Path("reports/governance"))
     gbook = gov_sub.add_parser("rulebook", help="the rules in plain words with their test evidence")
     gbook.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
     gbook.add_argument("--out", type=Path, default=Path("docs/GOVERNANCE_RULEBOOK.md"))
     gbook.add_argument("--check", action="store_true", help="exit 1 if --out is not current")
     gov_sub.add_parser("library", help="the strategy library as JSON (changes nothing)")
+    gov_sub.add_parser("models", help="the models and their status as JSON (changes nothing)")
+    gretire = gov_sub.add_parser("model-retire", help="owner only: retire one model")
+    gretire.add_argument("--name", required=True)
+    gretire.add_argument("--version", required=True)
+    gretire.add_argument("--reason", required=True)
     gov_sub.add_parser(
         "run-once",
         help="one pass of the ops governance job: suspend and retire always, promote only "
@@ -2445,6 +2740,10 @@ def main(argv: list[str] | None = None) -> int:
     sign.add_argument("--result", type=Path, required=True, help="calibration .json report")
     trials = evid_sub.add_parser("trials", help="selecting trials in the registry (JSON)")
     trials.add_argument("--family", default=None)
+    cells = evid_sub.add_parser(
+        "cells", help="the regime cells of a validation report (changes nothing)"
+    )
+    cells.add_argument("--report", type=Path, required=True, help="the report's .json file")
     legacy = evid_sub.add_parser(
         "import-legacy", help="register pre-Phase-8 reports and holdout-log.jsonl"
     )
@@ -2573,6 +2872,24 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
         cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
         cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
+    rmod = research_sub.add_parser(
+        "models", help="the ML model ladder (research only; writes no model status)"
+    )
+    rmod_sub = rmod.add_subparsers(dest="research_models_command", required=True)
+    mtrain = rmod_sub.add_parser(
+        "train", help="train and record one model ladder of a strategy (in-sample)"
+    )
+    mtrain.add_argument("--strategy", required=True, help="registry strategy key")
+    mtrain.add_argument(
+        "--from",
+        dest="start",
+        type=_yyyymmdd,
+        default=None,
+        help="YYYYMMDD (default: universe history_from)",
+    )
+    mtrain.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
+    mtrain.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+    mtrain.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     par = research_sub.add_parser(
         "parity",
         help="screener vs Freqtrade on the same candles; records a parity check (gate item 6)",
@@ -2622,12 +2939,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "governance":
         if args.governance_command == "replay":
             return _governance_replay(args)
+        if args.governance_command == "adoption-calibration":
+            return _governance_adoption_calibration(args)
         if args.governance_command == "rulebook":
             return _governance_rulebook(args)
         if args.governance_command == "sign":
             return _governance_sign(args)
         if args.governance_command == "library":
             return _governance_library()
+        if args.governance_command == "models":
+            return _governance_models()
+        if args.governance_command == "model-retire":
+            return _governance_model_retire(args)
         if args.governance_command == "run-once":
             return _governance_run_once()
         if args.governance_command in ("kill-switch", "demote", "release"):

@@ -18,7 +18,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
 import trading_system.features.state  # noqa: F401  (registers the state features)
-from trading_system.domain.enums import RegimeLabel
+from trading_system.domain.enums import VOLATILITY_LABELS, RegimeLabel
 from trading_system.domain.versions import SemVer, Slug
 from trading_system.features.state.registry import FEATURES
 from trading_system.strategies.blocks import BLOCKS, ArgSpec
@@ -82,6 +82,10 @@ class MarketState(_Strict):
     def _unique(self) -> MarketState:
         if len(set(self.regimes)) != len(self.regimes):
             raise ValueError("regimes must be unique")
+        if VOLATILITY_LABELS.intersection(self.regimes):
+            raise ValueError(
+                "volatility labels are a separate axis (D-87); use a volatility feature condition"
+            )
         return self
 
 

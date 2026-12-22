@@ -32,10 +32,12 @@ from trading_system.domain.research import HoldoutAccess, ParityCheck
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import load_gate
 from trading_system.evidence.inputs import perturbations
+from trading_system.evidence.regime_cells import CellParams
 from trading_system.evidence.trials import spec_hash
 from trading_system.governance import owner
-from trading_system.governance.states import RuleStamp, TransitionRefused
+from trading_system.governance.states import RuleStamp, TransitionRefused, apply_transition
 from trading_system.integrations.freqtrade.guard import load_allowlist
+from trading_system.intelligence.selection import CELLS_BASIS
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
 from trading_system.risk import controls
@@ -53,6 +55,7 @@ APPROVED = CFG.model_copy(
         "calibration_sha256": CFG.calibration_key(*RISK),
     }
 )
+CELLS = CellParams(Decimal("0.95"), 30)
 T0 = datetime(2026, 12, 11, 12, tzinfo=UTC)
 S = timedelta(seconds=1)
 US = timedelta(microseconds=1)
@@ -122,8 +125,12 @@ def record_reference(
     pairs: list[str] | None = None,
     at: datetime = T0,
 ) -> GovernanceEvidence:
-    """A one-slot reference of the current engine over the full allowlist unless overridden."""
-    trades = [{"pair": "BTC/USDT", "closed": T0.isoformat(), "r": 1.0}]
+    """A one-slot reference of the current engine over the full allowlist unless overridden:
+    30 trades of +2, +2, -1 R (enough for the suspension rule's ``min_reference_trades``)."""
+    trades = [
+        {"pair": "BTC/USDT", "closed": T0.isoformat(), "r": -1.0 if i % 3 == 2 else 2.0}
+        for i in range(30)
+    ]
     return ledger.record(
         GovernanceEvidence(
             recorded_at=at,
@@ -177,6 +184,8 @@ def _rows(n: int, start: datetime, step_hours: float) -> list[dict[str, Any]]:
             "pair": f"P{i % 8}/USDT",
             "closed": (start + timedelta(hours=step_hours * i)).isoformat(),
             "r": -1.0 if i % 3 == 2 else 2.0,
+            "regime": "TREND_UP",
+            "volatility": "LOW_VOLATILITY" if i % 2 else "HIGH_VOLATILITY",
         }
         for i in range(n)
     ]
@@ -234,7 +243,17 @@ def promote(
     ledger: Ledger, report: Path, reason: str, cfg: Any, at: datetime, stamp: RuleStamp = STAMP
 ) -> Any:
     return pr.promote(
-        ledger, "trend-pullback", report, reason, cfg, *RISK, at, stamp=stamp, allowlist=ALLOW
+        ledger,
+        "trend-pullback",
+        report,
+        reason,
+        cfg,
+        *RISK,
+        at,
+        stamp=stamp,
+        allowlist=ALLOW,
+        cell_params=CELLS,
+        min_reference_trades=30,
     )
 
 
@@ -303,8 +322,10 @@ def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
     assert event.payload["gate_thresholds_sha256"] == CFG.thresholds_sha256()
 
     ev = pr.evidence_for(ledger, [row])
-    assert ev.basis == "holdout"
-    assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 20  # type: ignore[union-attr]
+    assert ev.basis == CELLS_BASIS
+    low = ev.lookup("trend-pullback", RegimeLabel.TREND_UP, RegimeLabel.LOW_VOLATILITY)
+    assert low is not None and low.trades == 200  # in-sample stressed cells, not the holdout
+    assert low.lower_bound_r == event.payload["cells"][0]["lower_bound_r"]
 
     suspended = demote(ledger, "SUSPENDED", "drift", T0 + 3 * S)
     assert pr.evidence_for(ledger, [suspended]).entries == ()  # not eligible: no evidence
@@ -358,8 +379,12 @@ def test_paper_strategy_is_eligible_and_ranked(ledger: Ledger, tmp_path: Path) -
     seed(ledger)
     row = promote(ledger, write_report(tmp_path), "ok", APPROVED, T0 + S)
     assert row.eligible
-    (entry,) = pr.evidence_for(ledger, [row]).entries
-    assert (entry.strategy_key, entry.expectancy_r, entry.trades) == ("trend-pullback", 0.15, 20)
+    entries = pr.evidence_for(ledger, [row]).entries
+    assert {e.strategy_key for e in entries} == {"trend-pullback"}
+    assert [(e.volatility, e.trades) for e in entries] == [
+        (RegimeLabel.HIGH_VOLATILITY, 200),
+        (RegimeLabel.LOW_VOLATILITY, 200),
+    ]
     assert pr.promoted_at(ledger, row) == T0 + S
 
 
@@ -551,3 +576,31 @@ def test_mark_backtested_command_gone(capsys: Any) -> None:
         main(["strategy", "mark-backtested", "trend-pullback", "--reason", "x"])
     assert info.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
+
+
+def test_evidence_for_ignores_events_without_cells(ledger: Ledger) -> None:
+    """A promotion recorded before Phase 12 holds only holdout evidence: it no longer ranks."""
+    row = seed(ledger)
+    holdout = {
+        "strategy_key": "trend-pullback",
+        "regime": "TREND_UP",
+        "expectancy_r": 1.0,
+        "trades": 80,
+    }
+    new, _ = apply_transition(
+        ledger,
+        row,
+        StrategyStatus.PAPER,
+        trigger="owner",
+        rule="owner.promote",
+        reason="test",
+        evidence={},
+        stamp=STAMP,
+        event_kind=pr.PROMOTED,
+        event_payload={"evidence": [holdout]},
+        now=T0 + S,
+    )
+    assert new.eligible
+    ev = pr.evidence_for(ledger, [new])
+    assert ev.entries == () and ev.basis == CELLS_BASIS
+    assert pr.promoted_at(ledger, new) == T0 + S

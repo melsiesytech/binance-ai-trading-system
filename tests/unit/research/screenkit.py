@@ -45,6 +45,7 @@ def frame(
     start: datetime = START,
     regime: str | Sequence[str] = "TREND_UP",
     atr: float = 1.0,
+    volatility: str | Sequence[str] = "LOW_VOLATILITY",
 ) -> pd.DataFrame:
     """``rows`` of (open, high, low, close); ``hours`` gives each row's offset from ``start``
     (default 0, 1, 2, ...), so a gap is a missing hour."""
@@ -52,6 +53,7 @@ def frame(
     assert len(offsets) == len(rows)
     o, h, lo, c = (np.array([r[k] for r in rows], dtype=float) for k in range(4))
     labels = [regime] * len(rows) if isinstance(regime, str) else list(regime)
+    vols = [volatility] * len(rows) if isinstance(volatility, str) else list(volatility)
     return pd.DataFrame(
         {
             "date": pd.DatetimeIndex([start + k * H for k in offsets]).as_unit("ns"),
@@ -62,6 +64,7 @@ def frame(
             "volume": np.full(len(rows), 1000.0),
             "atr14": np.full(len(rows), atr),
             "regime_label": labels,
+            "vol_label": vols,
             "regime_confidence": np.full(len(rows), 1.0),
             "quote_vol_24h": np.full(len(rows), 1e9),
         }

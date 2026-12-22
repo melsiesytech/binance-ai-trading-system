@@ -28,6 +28,11 @@ def _utc(moment: datetime) -> pd.Timestamp:
     return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
 
 
+def week_key(moment: datetime) -> pd.Period:
+    """The UTC calendar week (Monday start) of `moment`: the unit of the block bootstrap."""
+    return _utc(moment).tz_localize(None).to_period("W-SUN")
+
+
 def expectancy_lower_bound(
     trades: Sequence[TradeR], confidence: float, *, n_boot: int = 10_000, seed: int = 0
 ) -> float:
@@ -40,8 +45,7 @@ def expectancy_lower_bound(
     """
     weeks: dict[pd.Period, list[float]] = {}
     for trade in trades:
-        key = _utc(trade.closed).tz_localize(None).to_period("W-SUN")
-        weeks.setdefault(key, []).append(trade.r)
+        weeks.setdefault(week_key(trade.closed), []).append(trade.r)
     if len(weeks) < 2:
         raise Insufficient(f"need trades in at least 2 distinct weeks, got {len(weeks)}")
     sums = np.array([sum(v) for v in weeks.values()], dtype=float)

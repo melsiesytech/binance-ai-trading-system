@@ -62,6 +62,8 @@ All long-only spot. Excluded permanently: martingale, unlimited averaging down, 
 
 **Grammar 1.0 (verified fact).** A spec is JSON, validated by strict pydantic models in `strategies/grammar/model.py`; `schema.json` is generated from them (`scripts/build_grammar_schema.py`, checked by a test). It holds: `entry` (one trigger and 0 to 3 confirmations), up to 5 `filters`, one `stop`, `exits` (at least one, including exactly one `time_stop` fed by `$max_hours`), `params` with `default`/`min`/`max`, and the mandatory `mechanism`, `market_state` (regimes and at most 5 state-feature conditions), `sources` and `evidence_label` (verified fact, recommendation, assumption or open question; never "owner decision"). The 4.5% tradeable-stop rule is always applied; a spec cannot remove it.
 
+**Volatility labels (verified fact, code and tests; recommendation D-87).** `LOW_VOLATILITY` and `HIGH_VOLATILITY` are a separate axis from the trend label. The grammar (`market_state.regimes`) and the registry (`supported_regimes`) refuse them; a spec that wants a volatility condition uses a feature condition.
+
 **Behaviour (recommendation, D-58).** Regimes are applied by selection and conditions to entries. A condition on a missing value (NaN) is false, including `!=`; condition values are finite numbers. A missing column raises `MissingFeatureError` (never a silent "no trades"). `ParamRange` is the search space; the safety limits are each block argument's bounds, so a ±20% perturbation may leave the range but not the bounds; non-whole values of whole-number arguments are truncated as in the modules. Registry category for grammar specs: `grammar`. A spec that reads a research-only feature is not confirmable (D-57).
 
 **Library specs (verified fact).** `config/strategies/grammar/` holds `trend-pullback.json`, `range-reversion.json` and `vol-breakout.json`, the grammar form of the three baselines. They carry `evidence_label: assumption`. The module strategies in `config/strategies/*.yaml` remain the registered ones until the owner retires them after parity on PC data (recommendation, Phase 11).
@@ -76,7 +78,7 @@ All long-only spot. Excluded permanently: martingale, unlimited averaging down, 
 
 ## Status state machine (Phase 11)
 
-**Owner decision (spec 6.5, owner-approved design).** Statuses change only under the owner-signed rule set or by explicit owner command; there is no live status. **Open question (D-85):** the spec, and the code, also let suspension and retirement run while the rule set is unsigned.
+**Owner decision (spec 6.5, owner-approved design).** Statuses change only under the owner-signed rule set or by explicit owner command; there is no live status. **Owner decision (2026-12-22, D-85):** suspension and retirement (risk-reducing only) may also run while the rule set is unsigned; promotion stays frozen until it is signed.
 
 **Verified fact (code and tests).** Allowed transitions (`domain/intelligence.py`):
 

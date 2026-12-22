@@ -43,6 +43,7 @@ from trading_system.domain.intelligence import (
     StrategyEvaluation,
 )
 from trading_system.domain.market import MarketObservation
+from trading_system.domain.models import ModelAdoption, ModelArtefact, ModelTransition
 from trading_system.domain.portfolio import PerformanceRecord, PortfolioSnapshot
 from trading_system.domain.research import (
     HoldoutAccess,
@@ -111,6 +112,9 @@ LEDGER_RECORDS: dict[str, tuple[type[Record], dict[str, str]]] = {
         },
     ),
     "governance_evidence": (GovernanceEvidence, {}),
+    "model_artefacts": (ModelArtefact, {"model_version_id": "model_versions"}),
+    "model_adoptions": (ModelAdoption, {}),
+    "model_transitions": (ModelTransition, {"model_version_id": "model_versions"}),
 }
 LEDGER_TABLES: tuple[str, ...] = (*LEDGER_RECORDS, "system_events")
 TABLE_FOR: dict[type[Record], str] = {rec: name for name, (rec, _) in LEDGER_RECORDS.items()}
@@ -141,6 +145,9 @@ INDEXES: dict[str, list[tuple[str, ...]]] = {
     "hypotheses": [("commit",), ("spec_hash",)],
     "strategy_transitions": [("strategy_key", "recorded_at"), ("spec_hash",)],
     "governance_evidence": [("spec_hash", "kind", "recorded_at")],
+    "model_artefacts": [("spec_hash", "use")],
+    "model_adoptions": [("spec_hash", "use", "data_to")],
+    "model_transitions": [("strategy_key", "recorded_at"), ("model_version_id", "recorded_at")],
 }
 
 

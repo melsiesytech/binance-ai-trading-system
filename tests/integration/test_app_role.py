@@ -57,6 +57,15 @@ def test_app_role_can_insert_governance_rows(app_url: str) -> None:
     assert stored
 
 
+def test_app_role_can_insert_model_rows(app_url: str) -> None:
+    ledger = Ledger(make_engine(app_url))
+    chain = build_chain()
+    for record in chain.records():
+        ledger.record(record)
+    for record in (chain.regime, chain.artefact, chain.adoption, chain.model_transition):
+        assert ledger.get(type(record), record.id) == record
+
+
 def test_app_role_can_insert_and_select(app_url: str) -> None:
     ledger = Ledger(make_engine(app_url))
     e = ledger.record(SystemEvent(recorded_at=datetime.now(UTC), kind="ops.test"))

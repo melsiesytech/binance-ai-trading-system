@@ -114,10 +114,11 @@ def test_research_governance_cli_records_evidence(
     assert record.costs["fee_per_side"] == pytest.approx(0.002)
     assert record.costs["slippage_per_side"] == pytest.approx(0.0015)
 
-    # the reference needs 20 trades; this flat store has none: refused, nothing recorded
+    # the reference needs 30 trades (governance.yaml suspension.min_reference_trades); this
+    # flat store has none: refused, nothing recorded
     reference = ("reference", "--strategy", KEY, "--from", "20250106", "--now", NOW.isoformat())
     code, out = _run(capsys, root, *reference)
-    assert code == 1 and out == {"refused": "reference has 0 trades; at least 20 needed"}
+    assert code == 1 and out == {"refused": "reference has 0 trades; at least 30 needed"}
     assert ledger.latest(GovernanceEvidence, kind="one_slot_reference") is None
 
     # ... and with enough trades it is recorded on the allowlisted pairs over the in-sample range
@@ -130,14 +131,16 @@ def test_research_governance_cli_records_evidence(
         seen.update(pairs=sorted(bases), start=start, end=end, costs=costs)
         t = START + timedelta(days=1)
         return [
-            SimTrade("ETH/USDT", KEY, "TREND_UP", t, t, t, 1.0, 1.0, 0.9, 0.1, 0.5, "stop")
-        ] * 20
+            SimTrade(
+                "ETH/USDT", KEY, "TREND_UP", "UNCERTAIN", t, t, t, 1.0, 1.0, 0.9, 0.1, 0.5, "stop"
+            )
+        ] * 30
 
     monkeypatch.setattr(gov, "one_slot", fake_one_slot)
     code, out = _run(capsys, root, *reference)
     assert code == 0, out
     record = ledger.latest(GovernanceEvidence, kind="one_slot_reference")
-    assert record is not None and out["trades"] == 20 and out["evidence_id"] == str(record.id)
+    assert record is not None and out["trades"] == 30 and out["evidence_id"] == str(record.id)
     assert record.spec_hash == identity(ledger, row)
     assert seen["pairs"] == PAIRS == record.pairs  # the whole allowlist
     assert seen["start"] == START and seen["end"] == datetime(2025, 3, 3, tzinfo=UTC)
@@ -279,7 +282,7 @@ def test_a_later_listing_and_a_last_day_gap_are_accepted(
     argv = ("reference", "--strategy", KEY, "--from", "20250106", "--now", NOW.isoformat())
     code, out = _run(capsys, root, *argv)
     # past every coverage check: only the flat prices give no trades
-    assert code == 1 and out == {"refused": "reference has 0 trades; at least 20 needed"}
+    assert code == 1 and out == {"refused": "reference has 0 trades; at least 30 needed"}
 
 
 @pytest.mark.parametrize("command", ["reference", "forward"])
@@ -439,3 +442,19 @@ def test_the_service_job_runs_parity_over_the_in_sample_history(
     assert args.config == ROOT / "config" / "freqtrade" / "config.json"
     seen.clear()
     assert job(NOW + timedelta(days=1)).ok and not seen  # once for this in-sample end
+
+
+def test_reference_refused_without_usable_governance_rules(
+    env: tuple[Ledger, Path], capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reference length comes from the rules (D-76); without usable rules: refused."""
+    from trading_system.governance import decisions
+
+    ledger, root = env
+    monkeypatch.setattr(decisions, "risk_rule_sets", lambda state: [])
+    argv = ("reference", "--strategy", KEY, "--from", "20250106", "--now", NOW.isoformat())
+    code, out = _run(capsys, root, *argv)
+    assert code == 1 and out == {
+        "refused": "governance rules unusable: the one-slot reference length cannot be checked"
+    }
+    assert ledger.latest(GovernanceEvidence, kind="one_slot_reference") is None

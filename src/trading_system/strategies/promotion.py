@@ -6,15 +6,16 @@ ledger transaction of a new strategy row, its ``StrategyTransition`` and a ``str
 system event (``governance.states``). Promotion is CONFIRMED -> PAPER and is refused unless
 the evidence gate (config/intelligence/gate.yaml) is signed by the owner and calibrated for
 the current risk settings, the report (schema 2) belongs to exactly the current strategy
-version, config and code, the ledger holds a granted holdout access for that spec whose
+version, config and code, its stressed in-sample trades carry the regime and volatility of
+each trade (the regime cells), the ledger holds a granted holdout access for that spec whose
 window is the report's holdout (every holdout trade inside it) and a one-slot reference for
 it (computed by the current engine over the current pair allowlist), the perturbation runs are
 exactly those of the current parameters, and the gate, recomputed here from the report's raw
 per-trade R, the trial registry and the newest full-allowlist parity check, passes. The
 report's own verdict is never trusted. The owner's command also needs the governance rules
 signed (``governance sign``), as every move into PAPER does, and the kill switch off. The
-holdout evidence stored with the promotion is what dry-run ranking uses; a changed strategy
-goes back to DRAFT and loses it."""
+regime cells stored with the promotion (from the in-sample stressed trades) are what dry-run
+ranking uses; a changed strategy goes back to DRAFT and loses them."""
 
 from __future__ import annotations
 
@@ -44,10 +45,11 @@ from trading_system.evidence.inputs import (
     require_inside,
     trades_r,
 )
+from trading_system.evidence.regime_cells import CellMap, CellParams, cell_trades, regime_cells
 from trading_system.evidence.trials import selecting_trials, spec_hash
 from trading_system.governance.provenance import reference_mismatch
 from trading_system.governance.states import RuleStamp, TransitionRefused, apply_transition
-from trading_system.intelligence.selection import Evidence, EvidenceEntry
+from trading_system.intelligence.selection import CELLS_BASIS, Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
 from trading_system.risk import controls
 
@@ -59,6 +61,13 @@ NO_HOLDOUT_ACCESS = "no granted holdout access for this spec in the ledger"
 NO_REFERENCE = "no one-slot reference for this spec (research governance reference)"
 KILL_SWITCH = "kill switch is on"
 GOVERNANCE_UNSIGNED = "governance rules are not signed (governance sign)"
+NO_CELLS = (
+    "report has no regime cells (stressed in-sample rows need regime and volatility; "
+    "run validate again)"
+)
+NO_CELL_RULE = "governance rules lack regime_cells"
+NO_REFERENCE_RULE = "governance rules unusable: the one-slot reference length cannot be checked"
+_MALFORMED = (KeyError, TypeError, ValueError, AttributeError, ArithmeticError)
 _REASON_MAX = 500  # StrategyTransition.reason
 
 
@@ -66,6 +75,32 @@ class PromotionRefused(ValueError):
     def __init__(self, reasons: list[str]) -> None:
         super().__init__("; ".join(reasons))
         self.reasons = reasons
+
+
+def cells_for(report: dict[str, Any], cfg: GateConfig, params: CellParams) -> CellMap:
+    """The regime cells of the report's stressed in-sample trades, bounded as the gate bounds
+    its in-sample expectancy. A report without usable rows raises."""
+    trades = cell_trades(report["trades_r"]["stressed"])
+    if not trades:
+        raise ValueError("no stressed in-sample trades")
+    return regime_cells(
+        trades,
+        params,
+        bound_confidence=cfg.in_sample.lower_bound_confidence,
+        n_boot=cfg.bootstrap.samples,
+        seed=cfg.bootstrap.seed,
+    )
+
+
+def _cells_or_refusal(
+    report: dict[str, Any], cfg: GateConfig, params: CellParams | None
+) -> tuple[list[dict[str, Any]], str | None]:
+    if params is None:
+        return [], NO_CELL_RULE
+    try:
+        return cells_for(report, cfg, params).to_json(), None
+    except _MALFORMED as exc:  # the cause is shown: what to fix in the report
+        return [], f"{NO_CELLS}: {type(exc).__name__}: {exc}"[:_REASON_MAX]
 
 
 def check_promotion(
@@ -78,11 +113,16 @@ def check_promotion(
     risk_per_trade: Decimal,
     *,
     allowlist: Sequence[str],
+    cell_params: CellParams | None,
+    min_reference_trades: int | None,
 ) -> list[str]:
     """Every reason the report cannot promote ``current``; empty means it may. The gate is
     re-evaluated from the report's raw trades and the ledger; ``gate_v2`` is ignored.
     ``allowlist`` is the full pair allowlist: the reference must cover exactly it, and the
-    gate's parity item judges the newest check over exactly it."""
+    gate's parity item judges the newest check over exactly it. ``cell_params`` is the signed
+    rules' ``regime_cells`` section (None: the rules have none). ``min_reference_trades`` is
+    the largest ``suspension.min_reference_trades`` of the rule sets suspension runs with
+    (None: no usable rules, refused)."""
     if report.get("schema") != SCHEMA:
         return [LEGACY_REPORT]
     reasons: list[str] = []
@@ -108,11 +148,16 @@ def check_promotion(
         if not hold.get("evidence"):
             reasons.append("holdout evidence is missing")
     try:
-        _, missing = usable_reference(ledger, _spec_of(current, config_hash), allowlist)
+        _, missing = usable_reference(
+            ledger, _spec_of(current, config_hash), allowlist, min_reference_trades
+        )
         if missing is not None:
             reasons.append(missing)
     except ValueError as exc:  # a stored row that no longer validates: fail closed
         reasons.append(f"one-slot reference unusable: {type(exc).__name__}: {exc}")
+    _, no_cells = _cells_or_refusal(report, cfg, cell_params)
+    if no_cells is not None:
+        reasons.append(no_cells)
     params = current.parameters.get("values")
     if not isinstance(params, dict):
         reasons.append("the current strategy has no parameter values")
@@ -134,7 +179,7 @@ def check_promotion(
     except ReportRefused as exc:
         reasons.append(str(exc))
         return reasons
-    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as exc:
+    except _MALFORMED as exc:
         reasons.append(f"report is malformed: {type(exc).__name__}: {exc}")
         return reasons
     if result.verdict is not Verdict.PASS:
@@ -150,17 +195,27 @@ def _spec_of(current: StrategyDefinition, config_hash: str) -> str:
 
 
 def usable_reference(
-    ledger: Ledger, spec: str, allowlist: Sequence[str]
+    ledger: Ledger, spec: str, allowlist: Sequence[str], min_reference_trades: int | None
 ) -> tuple[GovernanceEvidence | None, str | None]:
     """The newest one-slot reference of exactly this spec, if the current engine computed it
-    over exactly ``allowlist``; else None and why. A mismatching newest one counts as missing
-    (``research governance reference`` computes a new one)."""
+    over exactly ``allowlist`` and it has at least ``min_reference_trades`` trades (the
+    governance rules' ``suspension.min_reference_trades``: a shorter one would suspend the
+    strategy at once, D-76); else None and why. A mismatching or short newest one counts as
+    missing (``research governance reference`` computes a new one). ``min_reference_trades``
+    None (no usable rules) refuses: fail closed."""
+    if min_reference_trades is None:
+        return None, NO_REFERENCE_RULE
     ref = ledger.latest(GovernanceEvidence, kind="one_slot_reference", spec_hash=spec)
     if ref is None:
         return None, NO_REFERENCE
     why = reference_mismatch(ref, allowlist)
     if why is not None:
         return None, f"{NO_REFERENCE}; the newest one was {why}"
+    if len(ref.trades) < min_reference_trades:
+        return None, (
+            f"{NO_REFERENCE}; the newest one has {len(ref.trades)} trades, the governance "
+            f"rules need at least {min_reference_trades}"
+        )
     return ref, None
 
 
@@ -259,9 +314,14 @@ def promotion_payload(
     key: str,
     cfg: GateConfig,
     reference_id: uuid.UUID,
+    *,
+    cells: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """What a ``strategy.promoted`` event carries besides the transition itself. The holdout
-    evidence in it is what dry-run ranking reads."""
+    """What a ``strategy.promoted`` event carries besides the transition itself. The regime
+    cells in it are what dry-run ranking reads; the holdout evidence is the record of the
+    holdout look."""
+    if not cells:
+        raise PromotionRefused([NO_CELLS])
     evidence = [
         EvidenceEntry.model_validate(e).model_dump(mode="json")
         for e in report["holdout"]["evidence"]
@@ -273,6 +333,7 @@ def promotion_payload(
         "report": report_name,
         "report_sha256": digest,
         "evidence": evidence,
+        "cells": cells,
         "holdout_metrics": report["holdout"].get("metrics", {}),
         "gate_thresholds_sha256": cfg.thresholds_sha256(),
         "thresholds": cfg.model_dump(mode="json"),
@@ -290,14 +351,21 @@ def promotion_record(
     cfg: GateConfig,
     *,
     allowlist: Sequence[str],
+    cell_params: CellParams | None,
+    min_reference_trades: int | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The transition evidence and the ``strategy.promoted`` event payload of a promotion that
     ``check_promotion`` allowed. ``parity_id`` names the newest parity check over exactly the
     full pair ``allowlist`` (as ``confirm.parity`` uses it), never a narrowed one."""
-    reference, missing = usable_reference(ledger, spec, allowlist)
+    reference, missing = usable_reference(ledger, spec, allowlist, min_reference_trades)
     if reference is None:  # checked by check_promotion; the ledger is append-only
         raise PromotionRefused([missing or NO_REFERENCE])
-    payload = promotion_payload(report, digest, report_name, row.strategy_key, cfg, reference.id)
+    cells, no_cells = _cells_or_refusal(report, cfg, cell_params)
+    if no_cells is not None:
+        raise PromotionRefused([no_cells])
+    payload = promotion_payload(
+        report, digest, report_name, row.strategy_key, cfg, reference.id, cells=cells
+    )
     parity = latest_full_parity(ledger, spec, allowlist)
     trials = selecting_trials(ledger)
     evidence = {
@@ -324,6 +392,8 @@ def promote(
     *,
     stamp: RuleStamp,
     allowlist: Sequence[str],
+    cell_params: CellParams | None,
+    min_reference_trades: int | None,
 ) -> StrategyDefinition:
     """CONFIRMED -> PAPER, only through ``check_promotion``, with the governance rules signed
     and the kill switch off. ``stamp`` is the rule state in force (``governance.rules.stamp``):
@@ -345,6 +415,8 @@ def promote(
         risk_max_drawdown,
         risk_per_trade,
         allowlist=allowlist,
+        cell_params=cell_params,
+        min_reference_trades=min_reference_trades,
     )
     if not stamp.rules_signed:
         refused.append(GOVERNANCE_UNSIGNED)
@@ -361,6 +433,8 @@ def promote(
         report_path.name,
         cfg,
         allowlist=allowlist,
+        cell_params=cell_params,
+        min_reference_trades=min_reference_trades,
     )
     return _change(
         ledger,
@@ -377,16 +451,28 @@ def promote(
 
 
 def evidence_for(ledger: Ledger, definitions: list[StrategyDefinition]) -> Evidence:
-    """Holdout evidence of each live (PAPER, legacy VALIDATED), enabled definition, from the
-    promotion event of exactly that spec. Anything else contributes nothing."""
+    """The regime cells of each live (PAPER, legacy VALIDATED), enabled definition, from the
+    promotion event of exactly that spec. Anything else, including a promotion recorded
+    without cells, contributes nothing."""
     entries: list[EvidenceEntry] = []
     for d in definitions:
         if not d.eligible:
             continue
         event = _promotion_event(ledger, d)
-        if event is not None:
-            entries += [EvidenceEntry.model_validate(e) for e in event.payload["evidence"]]
-    return Evidence(entries=tuple(entries), basis="holdout")
+        if event is None:
+            continue
+        entries += [
+            EvidenceEntry(
+                strategy_key=d.strategy_key,
+                regime=c["trend"],
+                volatility=c["volatility"],
+                expectancy_r=c["mean_r"],
+                trades=c["trades"],
+                lower_bound_r=c["lower_bound_r"],
+            )
+            for c in event.payload.get("cells", [])
+        ]
+    return Evidence(entries=tuple(entries), basis=CELLS_BASIS)
 
 
 def promoted_at(ledger: Ledger, d: StrategyDefinition) -> datetime | None:

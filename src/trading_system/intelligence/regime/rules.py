@@ -1,12 +1,16 @@
-"""Rule-based, explainable regime classifier ``regime-rules`` 1.0.0
+"""Rule-based, explainable regime classifier ``regime-rules`` 1.1.0
 (AI_INTELLIGENCE_SPECIFICATION.md, "Regime classification").
 
 Row-wise on the feature frame, so it inherits the features' causality. Precedence:
 STRESS > LOW_LIQUIDITY > BREAKOUT > TREND_UP / TREND_DOWN > RANGE; anything else, any
 missing input, or confidence below ``min_confidence`` → UNCERTAIN (the classifier
-abstains and no entry is allowed). Volatility percentile is recorded as evidence only.
-Confidence is the normalised distance of the evidence past the rule thresholds:
-0.5 at the threshold, 1.0 at one reference distance beyond it.
+abstains and no entry is allowed). Confidence is the normalised distance of the evidence past
+the rule thresholds: 0.5 at the threshold, 1.0 at one reference distance beyond it.
+
+Volatility is a separate axis beside the trend label (``vol_label``): the causal percentile
+rank of ``atr_pct`` over ``vol_rank_window`` candles, HIGH_VOLATILITY above ``vol_high_above``,
+LOW_VOLATILITY otherwise, UNCERTAIN until the window is full. It changes neither the trend
+label nor its confidence.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from trading_system.domain.enums import RegimeLabel
 from trading_system.domain.versions import ModelVersion
+from trading_system.features import indicators
 
 REQUIRED = [
     "close",
@@ -37,12 +42,12 @@ REQUIRED = [
     "h4_adx14",
     "h4_ema50_slope",
 ]
-EVIDENCE = [*REQUIRED, "ref_ret_z", "atr_pct", "atr_pct_rank"]
+EVIDENCE = [*REQUIRED, "ref_ret_z", "atr_pct", "atr_pct_rank", "vol_rank"]
 
 RULESET = ModelVersion(
-    recorded_at=datetime(2026, 12, 11, tzinfo=UTC),
+    recorded_at=datetime(2026, 12, 22, tzinfo=UTC),
     name="regime-rules",
-    version="1.0.0",
+    version="1.1.0",
     kind="ruleset",
     code_hash=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
 )
@@ -58,6 +63,8 @@ class RegimeConfig(BaseModel):
     stress_ref_return_z: float = Field(gt=0)
     stress_own_return_z: float = Field(gt=0)
     min_quote_volume_24h: float = Field(ge=0)
+    vol_rank_window: int = Field(ge=24, le=900)
+    vol_high_above: float = Field(gt=0, lt=1)
 
 
 def load_regime_config(path: Path) -> RegimeConfig:
@@ -125,6 +132,13 @@ def classify(features: pd.DataFrame, cfg: RegimeConfig) -> pd.DataFrame:
     out["regime_candidate"] = candidate.where(~missing, RegimeLabel.UNCERTAIN.value)
     out["regime_label"] = candidate.where(~abstain, RegimeLabel.UNCERTAIN.value)
     out["regime_confidence"] = confidence
+    rank = indicators.rolling_percentile(f["atr_pct"], cfg.vol_rank_window)
+    out["vol_rank"] = rank
+    out["vol_label"] = np.select(
+        [rank.isna(), rank > cfg.vol_high_above],
+        [RegimeLabel.UNCERTAIN.value, RegimeLabel.HIGH_VOLATILITY.value],
+        default=RegimeLabel.LOW_VOLATILITY.value,
+    )
     return out
 
 
@@ -132,4 +146,5 @@ def evidence_for(row: pd.Series) -> dict[str, Any]:
     """The values a classification rested on, as strings (stored with the classification)."""
     ev: dict[str, Any] = {k: str(row[k]) for k in EVIDENCE if k in row}
     ev["candidate"] = str(row.get("regime_candidate", RegimeLabel.UNCERTAIN.value))
+    ev["volatility"] = str(row.get("vol_label", RegimeLabel.UNCERTAIN.value))
     return ev

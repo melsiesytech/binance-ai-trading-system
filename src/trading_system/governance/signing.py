@@ -16,7 +16,13 @@ from trading_system.domain.events import SystemEvent
 from trading_system.evidence.calibration import set_hash_line
 from trading_system.evidence.gate import load_gate
 from trading_system.governance import rulebook as rb
-from trading_system.governance.rules import SIGNED, GovernanceRules, load_rules, signed_payload
+from trading_system.governance.rules import (
+    SECTIONS_MISSING,
+    SIGNED,
+    GovernanceRules,
+    load_rules,
+    signed_payload,
+)
 from trading_system.persistence.ledger import Ledger
 
 STALE = "rulebook is not current: regenerate it with governance rulebook"
@@ -65,6 +71,8 @@ def sign_rules(
             if item.status != "passing"
         ]
         reasons += failing or ["rulebook evidence is incomplete or failing"]
+    if rules.regime_cells is None or rules.models is None:
+        reasons.append(SECTIONS_MISSING)
     # what is signed must be what the rulebook describes, also if a file changed meanwhile
     gate_sha = gate.thresholds_sha256()
     if (
@@ -75,13 +83,14 @@ def sign_rules(
     if reasons:
         raise SignRefused(reasons)
 
-    calibration_sha = next(i.sha256 for i in book.evidence if i.name == "gate_calibration")
+    shas = {item.name: item.sha256 for item in book.evidence}
     payload = signed_payload(rules) | {
         "rulebook_sha256": hashlib.sha256(data).hexdigest(),
-        "calibration_file_sha256": calibration_sha,
+        "calibration_file_sha256": shas["gate_calibration"],
         # a passing replay item means the replay ran for exactly these rules
         "replay_rules_sha256": book.rules_sha256,
         "gate_thresholds_sha256": gate_sha,
+        "adoption_calibration_sha256": shas["model_adoption_calibration"],
     }
     _write_signature(path, rules, payload, ledger, now)
     return rules.rules_sha256()

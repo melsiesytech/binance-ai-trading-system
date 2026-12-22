@@ -13,14 +13,16 @@ from functools import cache
 from pathlib import Path
 
 import pytest
+import yaml
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.events import SystemEvent
 from trading_system.evidence import calibration as cal
 from trading_system.evidence.gate import load_gate
+from trading_system.governance import adoption as ad
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
-from trading_system.governance.replay import ReplayResult, replay
+from trading_system.governance.replay import AveragedReplay, averaged_replay
 from trading_system.governance.signing import SignRefused, sign_rules
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
@@ -36,21 +38,35 @@ NOT_SIGNED = "governance rules not signed (approved_sha256 does not match the cu
 
 
 @cache
-def _replayed(rules: str) -> ReplayResult:
-    return replay(gr.GovernanceRules.model_validate_json(rules))
+def _replayed(rules: str) -> AveragedReplay:
+    return averaged_replay(gr.GovernanceRules.model_validate_json(rules))
 
 
-def _real(rules: gr.GovernanceRules) -> ReplayResult:
+def _real(rules: gr.GovernanceRules) -> AveragedReplay:
     return _replayed(rules.model_dump_json())
 
 
-def _passing(rules: gr.GovernanceRules) -> ReplayResult:
+def _passing(rules: gr.GovernanceRules) -> AveragedReplay:
     return replace(_real(rules), passed=True, failed=[])
+
+
+@cache
+def _calibrated(rules: str) -> ad.AdoptionCalibration:
+    return ad.calibrate_adoption(gr.GovernanceRules.model_validate_json(rules))
+
+
+def _real_adoption(rules: gr.GovernanceRules) -> ad.AdoptionCalibration:
+    return _calibrated(rules.model_dump_json())
+
+
+def _passing_adoption(rules: gr.GovernanceRules) -> ad.AdoptionCalibration:
+    return ad.AdoptionCalibration(rules.rules_sha256(), 100, 0, 0, 100, True, [])
 
 
 @pytest.fixture(autouse=True)
 def cached_replay(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(rb, "replay", _real)
+    monkeypatch.setattr(rb, "averaged_replay", _real)
+    monkeypatch.setattr(rb, "calibrate_adoption", _real_adoption)
 
 
 @pytest.fixture
@@ -100,7 +116,8 @@ def _book(config_dir: Path, calibration: Path | None, out: Path) -> Path:
 @pytest.fixture
 def passing(config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """A current rulebook with passing evidence, and its calibration report."""
-    monkeypatch.setattr(rb, "replay", _passing)
+    monkeypatch.setattr(rb, "averaged_replay", _passing)
+    monkeypatch.setattr(rb, "calibrate_adoption", _passing_adoption)
     calibration = _calibrate(config_dir, tmp_path / "reports")
     return _book(config_dir, calibration, tmp_path / "RULEBOOK.md"), calibration
 
@@ -120,9 +137,9 @@ def _refused(config_dir: Path, book: Path, calibration: Path | None, ledger: Led
 
 def test_sign_refused_today(config_dir: Path, ledger: Ledger, tmp_path: Path) -> None:
     book = _book(config_dir, None, tmp_path / "RULEBOOK.md")
-    assert _refused(config_dir, book, None, ledger) == [
+    assert _refused(config_dir, book, None, ledger) == [  # the averaged replay passes (D-82)
         EVIDENCE + "gate_calibration: missing",
-        EVIDENCE + "governance_replay: failing",
+        EVIDENCE + "model_adoption_calibration: failing",
     ]
 
 
@@ -140,12 +157,45 @@ def test_sign_lists_every_reason(config_dir: Path, ledger: Ledger, tmp_path: Pat
     assert reasons[0] == STALE and len(reasons) == 3
 
 
-def test_sign_refused_when_replay_fails(config_dir: Path, ledger: Ledger, tmp_path: Path) -> None:
+def _failing(rules: gr.GovernanceRules) -> AveragedReplay:
+    return replace(
+        _real(rules),
+        mean_detections=79.5,
+        passed=False,
+        failed=["mean detections 79.50 < 80 over 100 replays"],
+    )
+
+
+def test_sign_refused_when_replay_fails(
+    config_dir: Path, ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rb, "averaged_replay", _failing)
     calibration = _calibrate(config_dir, tmp_path / "reports")
     book = _book(config_dir, calibration, tmp_path / "RULEBOOK.md")
     assert _refused(config_dir, book, calibration, ledger) == [
-        EVIDENCE + "governance_replay: failing"
+        EVIDENCE + "governance_replay: failing",
+        EVIDENCE + "model_adoption_calibration: failing",
     ]
+
+
+@pytest.mark.parametrize("section", ["regime_cells", "models"])
+def test_sign_refused_without_new_section(
+    config_dir: Path,
+    ledger: Ledger,
+    passing: tuple[Path, Path],
+    tmp_path: Path,
+    section: str,
+) -> None:
+    _, calibration = passing
+    path = config_dir / "intelligence/governance.yaml"
+    data = yaml.safe_load(path.read_text())
+    del data[section]
+    path.write_text(yaml.safe_dump(data))
+    book = _book(config_dir, calibration, tmp_path / "RULEBOOK.md")  # current again
+    reasons = _refused(config_dir, book, calibration, ledger)
+    assert gr.SECTIONS_MISSING in reasons
+    if section == "regime_cells":  # no evidence item covers it: the only reason
+        assert reasons == [gr.SECTIONS_MISSING]
 
 
 @pytest.mark.parametrize("name", FILES)
@@ -181,9 +231,27 @@ def test_sign_succeeds_with_passing_evidence(
         "calibration_file_sha256": hashlib.sha256(calibration.read_bytes()).hexdigest(),
         "replay_rules_sha256": signed,
         "gate_thresholds_sha256": gate.thresholds_sha256(),
+        "adoption_calibration_sha256": _adoption_sha(rules),
     }
     reasons = gr.freeze_reasons(state, gate, RISK.max_drawdown, RISK.risk_per_trade, False)
     assert reasons == [promotion.UNSIGNED]  # only the gate still freezes
+
+
+def _adoption_sha(rules: gr.GovernanceRules) -> str | None:
+    return rb.adoption_evidence(_passing_adoption(rules), rules).sha256
+
+
+def test_sign_records_adoption_sha(
+    config_dir: Path, ledger: Ledger, passing: tuple[Path, Path]
+) -> None:
+    book, calibration = passing
+    sign_rules(config_dir, book, calibration, ledger, T0)
+    event = ledger.latest_event([gr.SIGNED])
+    assert event is not None
+    recorded = event.payload["adoption_calibration_sha256"]
+    assert "\n### model_adoption_calibration: passing\n" in book.read_text()
+    assert len(recorded) == 64
+    assert recorded == _adoption_sha(gr.load_rules(config_dir / "intelligence/governance.yaml"))
 
 
 def test_sign_again_after_newer_event_still_takes_effect(

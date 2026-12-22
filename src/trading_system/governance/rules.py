@@ -16,23 +16,25 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from trading_system.evidence.gate import GateConfig
+from trading_system.evidence.regime_cells import CellParams
 from trading_system.governance.states import RuleStamp
 from trading_system.persistence.ledger import Ledger
 from trading_system.strategies import promotion
 
 # Version of the code that applies the rules. Bump it whenever the meaning of a rule changes:
 # it is inside the rules hash, so a code change voids the signature.
-GOVERNANCE_CODE_VERSION = "11.0"
+GOVERNANCE_CODE_VERSION = "12.1"
 SIGNED = "governance.signed"
 _APPROVED = "approved_sha256"
 UNUSABLE_SNAPSHOT = "last signed rules unusable: re-sign required"
 GATE_CHANGED = "gate thresholds changed since governance signing"
+SECTIONS_MISSING = "governance rules lack the regime_cells or models section"
 
 
 def snapshot_sha256(rules: dict[str, Any], code_version: str) -> str:
@@ -54,10 +56,14 @@ class ScreenRule(_Strict):
 
 
 class SuspensionRule(_Strict):
+    """The CUSUM shortfall rule (D-82): suspend once the running shortfall of the dry-run
+    trades against ``bar_r`` exceeds ``threshold_sd`` times the reference's trade SD."""
+
     min_dry_run_trades: int = Field(ge=1, strict=True)
-    percentile: Decimal = Field(gt=0, le=Decimal("0.5"))
-    bootstrap_samples: int = Field(ge=100, strict=True)
-    seed: int = Field(ge=0, strict=True)
+    method: Literal["cusum"]
+    bar_r: Decimal = Field(ge=-1, le=1)
+    threshold_sd: Decimal = Field(gt=0, le=100)
+    min_reference_trades: int = Field(ge=2, strict=True)
 
 
 class ReinstatementRule(_Strict):
@@ -96,6 +102,52 @@ class ReplayTargets(_Strict):
         return self
 
 
+class RegimeCellRule(_Strict):
+    confidence: Decimal = Field(ge=Decimal("0.5"), lt=1)
+    min_cell_trades: int = Field(ge=2, strict=True)
+
+    def params(self) -> CellParams:
+        return CellParams(self.confidence, self.min_cell_trades)
+
+
+class AdoptionCalibrationTargets(_Strict):
+    runs: int = Field(ge=1, strict=True)
+    seed: int = Field(ge=0, strict=True)
+    trades_per_fold: int = Field(ge=1, strict=True)
+    weeks_per_fold: int = Field(ge=2, strict=True)
+    win_r: Decimal = Field(gt=0)
+    loss_r: Decimal = Field(lt=0)
+    planted_edge_r: Decimal = Field(gt=0)
+    planted_accuracy: Decimal = Field(gt=Decimal("0.5"), le=1)
+    keep_share: Decimal = Field(gt=0, lt=1)
+    max_null_adoptions: int = Field(ge=0, strict=True)
+    min_power_adoptions: int = Field(ge=1, strict=True)
+
+    @model_validator(mode="after")
+    def _edge_between_outcomes(self) -> AdoptionCalibrationTargets:
+        if not (self.planted_edge_r < self.win_r and -self.planted_edge_r > self.loss_r):
+            raise ValueError("planted_edge_r and its negative must be between loss_r and win_r")
+        return self
+
+
+class ModelRule(_Strict):
+    folds: int = Field(ge=1, strict=True)
+    min_folds_improved: int = Field(ge=1, strict=True)
+    embargo_hours: int = Field(ge=0, strict=True)
+    min_fold_trades: int = Field(ge=1, strict=True)
+    lower_bound_confidence: Decimal = Field(ge=Decimal("0.5"), lt=1)
+    bootstrap_samples: int = Field(ge=100, strict=True)
+    seed: int = Field(ge=0, strict=True)
+    max_ladders_per_window: int = Field(ge=1, strict=True)
+    calibration: AdoptionCalibrationTargets
+
+    @model_validator(mode="after")
+    def _folds_suffice(self) -> ModelRule:
+        if self.min_folds_improved > self.folds:
+            raise ValueError("min_folds_improved must be at most folds")
+        return self
+
+
 class GovernanceRules(_Strict):
     approved_sha256: str | None = None
     screen: ScreenRule
@@ -103,6 +155,10 @@ class GovernanceRules(_Strict):
     reinstatement: ReinstatementRule
     retirement: RetirementRule
     replay: ReplayTargets
+    # Optional so that a rule set signed under 11.0 still validates for suspension and
+    # retirement; a current file without them freezes promotion.
+    regime_cells: RegimeCellRule | None = None
+    models: ModelRule | None = None
 
     def rules_sha256(self) -> str:
         """sha256 over every value except ``approved_sha256``, plus
@@ -214,6 +270,10 @@ def freeze_reasons(
             reasons.append("no governance.signed ledger event for the current rules")
     if state.snapshot_unusable:
         reasons.append(UNUSABLE_SNAPSHOT)
+    if state.current is not None and (
+        state.current.regime_cells is None or state.current.models is None
+    ):
+        reasons.append(SECTIONS_MISSING)
     # an event without the hash counts as changed (fail closed)
     if (
         state.signed_event

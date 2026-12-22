@@ -137,3 +137,27 @@ def test_phase11_governance_commands_documented() -> None:
         text,
     )
     assert elsewhere == []
+
+
+def test_phase12_commands_documented() -> None:
+    """Phase 12: model and cell commands run in `ops`; training and `evaluate regime` run in
+    `research` (ruling R6: the trading-side `ops` container has no candles)."""
+    text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+    ops = "docker compose exec ops python -m trading_system"
+    research = "docker compose exec research python -m trading_system"
+    for command in (
+        f"{ops} governance models",
+        f"{ops} governance model-retire --name",
+        f"{ops} governance adoption-calibration --out /freqtrade/reports/governance",
+        f"{ops} evidence cells --report",
+        f"{research} research models train --strategy",
+        f"{research} evaluate regime --datadir /freqtrade/user_data/data/binance",
+    ):
+        assert command in text, command
+    assert f"{ops} evaluate regime" not in text
+    elsewhere = re.findall(
+        r"docker compose (?:exec|run)[^\n`]*?(?<!trading_system)[ \t](?:research|freqtrade)[ \t]+"
+        r"(?:(?:python )?-m trading_system[ \t]+)?governance\b.*",
+        text,
+    )
+    assert elsewhere == []

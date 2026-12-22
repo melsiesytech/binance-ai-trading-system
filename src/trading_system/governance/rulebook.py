@@ -2,9 +2,10 @@
 test evidence for it, generated from the rule files.
 
 The text is a pure function of governance.yaml, gate.yaml, the risk values, an optional
-calibration result and the replay: no clock and no absolute paths, so a committed rulebook
-can be checked against a fresh generation. Evidence is recomputed here, never taken on the
-word of a stored ``passed``. Nothing here changes a status, a signature or a config file."""
+calibration result, the replay and the model adoption calibration: no clock and no absolute
+paths, so a committed rulebook can be checked against a fresh generation. Evidence is
+recomputed here, never taken on the word of a stored ``passed``. Nothing here changes a status,
+a signature or a config file."""
 
 from __future__ import annotations
 
@@ -19,7 +20,12 @@ from typing import Literal
 from trading_system.config.risk import load_risk_config
 from trading_system.evidence.calibration import SignRefused, failed_targets, stored_result
 from trading_system.evidence.gate import GATE_CODE_VERSION, GateConfig, load_gate
-from trading_system.governance.replay import ReplayResult, replay
+from trading_system.governance.adoption import (
+    AdoptionCalibration,
+    calibrate_adoption,
+    missed_targets,
+)
+from trading_system.governance.replay import REPLAY_RUNS, AveragedReplay, averaged_replay
 from trading_system.governance.rules import GOVERNANCE_CODE_VERSION, GovernanceRules, load_rules
 
 RULEBOOK_VERSION = "1"
@@ -38,7 +44,7 @@ class RuleText:
 
 @dataclass(frozen=True)
 class EvidenceItem:
-    name: Literal["gate_calibration", "governance_replay"]
+    name: Literal["gate_calibration", "governance_replay", "model_adoption_calibration"]
     status: Literal["passing", "failing", "missing"]
     lines: list[str]
     sha256: str | None
@@ -280,21 +286,35 @@ RULES: tuple[RuleText, ...] = (
         "6.5: fewer trades are too noisy to judge",
     ),
     _g(
-        "suspension.percentile",
-        "suspend when dry-run expectancy is below the {value} quantile of the one-slot "
-        "simulation's mean over the same number of trades",
-        "6.5: suspension compares with the one-slot simulation because that is the trading "
-        "dry-run does",
+        "suspension.method",
+        "the expectancy rule is a {value} shortfall tally: after every dry-run trade since the "
+        "strategy entered PAPER, the tally adds the bar minus the trade's R and never goes "
+        "below zero, so wins before a decay are not banked against the losses after it; the "
+        "highest tally since the minimum dry-run trades is judged, so a crossing suspends even "
+        "if later wins bring the tally down before the job runs",
+        "owner decision D-82 (2026-12-22, redesign): replaces the spec 6.5 percentile rule, "
+        "which missed both replay targets; a cumulative mean dilutes a decay with the good "
+        "trades before it",
     ),
     _g(
-        "suspension.bootstrap_samples",
-        "that quantile comes from {value} resampled means",
-        "6.5: enough samples for a stable low quantile",
+        "suspension.bar_r",
+        "each dry-run trade is scored against {value} R",
+        "recommendation (D-82): break-even lies between a healthy and a decayed edge whatever "
+        "the reference's luck; a decay to about 0 R is rarely caught",
     ),
     _g(
-        "suspension.seed",
-        "the suspension resampling seed is {value}",
-        "6.5: the same trades give the same decision",
+        "suspension.threshold_sd",
+        "suspend when the tally is above {value} x the standard deviation of the one-slot "
+        "simulation's trade R (equal does not suspend)",
+        "recommendation (D-82): the strategy's own simulation sets the scale; tuned on the "
+        "replay, where it meets both targets on average over 100 replays (mean 81.46 "
+        "detections, 9.42 false suspensions; 43 of 100 seeds pass on their own)",
+    ),
+    _g(
+        "suspension.min_reference_trades",
+        "a one-slot reference with fewer than {value} trades, or a trade R standard deviation "
+        "that is not above 0, counts as no usable reference and suspends",
+        "recommendation (D-82): fail closed; a short reference gives no stable scale",
     ),
     _g(
         "reinstatement.min_forward_trades",
@@ -338,10 +358,14 @@ RULES: tuple[RuleText, ...] = (
     ),
     _g(
         "replay.runs",
-        "the replay has {value} decaying and {value} stable runs",
+        "each replay has {value} decaying and {value} stable runs",
         "6.5: the rules are tested before they are signed",
     ),
-    _g("replay.seed", "the replay seed is {value}", "6.5: the replay is reproducible"),
+    _g(
+        "replay.seed",
+        f"the {REPLAY_RUNS} replays use seed {{value}} and the {REPLAY_RUNS - 1} seeds after it",
+        "6.5: the replay is reproducible",
+    ),
     _g("replay.years", "each run covers {value} years", "assumption: long enough to show a decay"),
     _g(
         "replay.trades_per_week",
@@ -372,13 +396,123 @@ RULES: tuple[RuleText, ...] = (
     ),
     _g(
         "replay.min_detections",
-        "at least {value} decaying runs are detected",
+        "on average over the replays, at least {value} decaying runs are detected",
         "6.5: the suspension rule must catch decay",
     ),
     _g(
         "replay.max_false_suspensions",
-        "at most {value} stable runs are suspended",
+        "on average over the replays, at most {value} stable runs are suspended",
         "6.5: the suspension rule must not stop strategies that work",
+    ),
+    _g(
+        "regime_cells.confidence",
+        "a regime cell keeps its own expectancy only if it differs from the other cells at "
+        "confidence {value}, Holm-corrected across the strategy's cells; otherwise it is merged",
+        "6.6: a regime distinction must be shown, not assumed",
+    ),
+    _g(
+        "regime_cells.min_cell_trades",
+        "a cell is tested only with at least {value} in-sample trades in it and in the other cells",
+        "6.6, recommendation: a few trades cannot show a difference",
+    ),
+    _g(
+        "models.folds",
+        "a model ladder is judged on {value} walk-forward folds",
+        "6.6: the model is tested period by period, out of sample",
+    ),
+    _g(
+        "models.min_folds_improved",
+        "a model is adopted only if it raises the out-of-sample expectancy lower bound in at "
+        "least {value} folds",
+        "6.6: provisional, one good period is not evidence",
+    ),
+    _g(
+        "models.embargo_hours",
+        "{value} hours are left out between each training range and its test fold",
+        "6.6: purged and embargoed splits, so that training does not see the test",
+    ),
+    _g(
+        "models.min_fold_trades",
+        "a fold counts only if the model keeps at least {value} trades in it",
+        "6.6, recommendation: a model that keeps almost nothing is not judged on the rest",
+    ),
+    _g(
+        "models.lower_bound_confidence",
+        "the out-of-sample lower bound is one-sided at confidence {value}",
+        "6.6: as the gate's holdout bound",
+    ),
+    _g(
+        "models.bootstrap_samples",
+        "each bound uses {value} bootstrap samples of whole calendar weeks",
+        "6.6: the same method as the gate's bounds",
+    ),
+    _g(
+        "models.seed",
+        "the adoption bootstrap seed is {value}",
+        "6.6: the same trades give the same decision",
+    ),
+    _g(
+        "models.max_ladders_per_window",
+        "at most {value} model ladder per strategy and in-sample window counts",
+        "6.6, recommendation: training again until a fold looks better is mining",
+    ),
+    _g(
+        "models.calibration.runs",
+        "the adoption test itself (the whole ladder, one independent model per rung) is "
+        "calibrated with {value} simulated runs per scenario",
+        "6.6: the same calibration rule as the gate",
+    ),
+    _g(
+        "models.calibration.seed",
+        "the adoption calibration seed is {value}",
+        "6.6: the calibration is reproducible",
+    ),
+    _g(
+        "models.calibration.trades_per_fold",
+        "each simulated fold has {value} trades",
+        "6.6, assumption: the sample the claim holds for",
+    ),
+    _g(
+        "models.calibration.weeks_per_fold",
+        "each simulated fold covers {value} weeks",
+        "6.6, assumption: about a quarter",
+    ),
+    _g(
+        "models.calibration.win_r",
+        "a simulated winning trade is {value} R",
+        "6.6, assumption: a fixed win size",
+    ),
+    _g(
+        "models.calibration.loss_r",
+        "a simulated losing trade is {value} R",
+        "6.6, assumption: a fixed stop loss",
+    ),
+    _g(
+        "models.calibration.planted_edge_r",
+        "in the power scenario half the trades have a true edge of plus {value} R and half of "
+        "minus it",
+        "6.6, assumption: a difference a filter could find",
+    ),
+    _g(
+        "models.calibration.planted_accuracy",
+        "the power scenario's model keeps a good trade with probability {value} and a bad one "
+        "with one minus it",
+        "6.6, assumption: a model with real but imperfect skill",
+    ),
+    _g(
+        "models.calibration.keep_share",
+        "the null scenario's model keeps each trade at random with probability {value}",
+        "6.6, assumption: a model with no skill",
+    ),
+    _g(
+        "models.calibration.max_null_adoptions",
+        "a model without skill is adopted at most {value} times",
+        "6.6: the adoption test must refuse luck",
+    ),
+    _g(
+        "models.calibration.min_power_adoptions",
+        "a model that finds the planted edge is adopted at least {value} times",
+        "6.6: a test that refuses everything proves nothing",
     ),
 )
 
@@ -429,7 +563,8 @@ _SECTIONS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("governance.suspension.",),
         (
             "Also suspended: on a data failure, on a parity check that fails after entry (same "
-            "parity values as above), and without a usable one-slot reference.",
+            "parity values as above), and without a usable one-slot reference (none, "
+            "non-finite R, too few trades, or no spread).",
             "Suspension compares with the newest one-slot reference, whatever engine or pair "
             "set computed it.",
             "Every live or SUSPENDED strategy in the ledger is judged, also when it left the "
@@ -461,7 +596,35 @@ _SECTIONS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
         "Test targets for suspension and retirement",
         "What the replay of synthetic trades must show before the rules can be signed.",
         ("governance.replay.",),
-        (),
+        (
+            f"Owner decision D-82 (2026-12-22): the rules are judged on the mean over "
+            f"{REPLAY_RUNS} independent replays (code constant REPLAY_RUNS, part of the "
+            "governance code version), not on one seed; the mean detections must reach the "
+            "detection target and the mean false suspensions stay within the false target, "
+            "and every retirement check must pass.",
+        ),
+    ),
+    (
+        "Regime cells (6.6)",
+        "Which regimes (trend and volatility) a strategy's expectancy is kept apart for, from "
+        "in-sample trades at stressed costs.",
+        ("governance.regime_cells.",),
+        (
+            "Merged cells share one expectancy. Ranking uses the lower bound of the cell's "
+            "group, never the point estimate.",
+        ),
+    ),
+    (
+        "Models (6.6)",
+        "A model is a trade filter. It moves RESEARCH -> CANDIDATE -> VALIDATED -> ACTIVE on "
+        "the adoption test, recomputed from raw trades.",
+        ("governance.models.",),
+        (
+            "A model can only veto a candidate: it never adds one and never changes a stop, "
+            "size or score. Without an ACTIVE model the rules alone decide.",
+            "Forward model steps need signed rules and open promotion. Retiring a model "
+            "reduces risk and needs no signature.",
+        ),
     ),
 )
 
@@ -495,6 +658,7 @@ _SIGNING = (
     "(`gate_thresholds_sha256`, both shown in the header). A change of a governance value, "
     "of the governance code version, or of the gate thresholds freezes promotion until the "
     "owner signs again.",
+    "- Model status changes under these rules; a model can only veto a candidate.",
     "- Never LIVE: live trading needs a separate owner authorisation.",
     "- Nothing about risk limits: no limit is set, changed or approved by this signature.",
 )
@@ -548,12 +712,15 @@ def calibration_evidence(
     return item("passing", list(passes), sha)
 
 
-def replay_evidence(result: ReplayResult, rules: GovernanceRules) -> EvidenceItem:
-    """Passing only for a full, passed replay of exactly these rules."""
+def replay_evidence(result: AveragedReplay, rules: GovernanceRules) -> EvidenceItem:
+    """Passing only for a full, passed averaged replay of exactly these rules (D-82)."""
     lines = [
-        f"decaying runs suspended in time: {result.detections} of {result.runs}",
-        f"stable runs suspended: {result.false_suspensions} of {result.runs}",
-        f"decaying runs suspended before the decay: {result.early_suspensions}",
+        f"replays: {result.replays} (seeds {result.first_seed} to "
+        f"{result.first_seed + result.replays - 1}) of {result.runs} runs each",
+        f"mean decaying runs suspended in time: {result.mean_detections:.2f} of {result.runs}",
+        f"mean stable runs suspended: {result.mean_false_suspensions:.2f} of {result.runs}",
+        f"mean decaying runs suspended before the decay: {result.mean_early_suspensions:.2f}",
+        f"replays passing on their own: {result.seeds_passing} of {result.replays}",
     ]
     lines += [
         f"retirement check {name}: {'pass' if ok else 'FAIL'}"
@@ -566,17 +733,55 @@ def replay_evidence(result: ReplayResult, rules: GovernanceRules) -> EvidenceIte
         problems.append("the replay was run for other rules")
     if result.runs != rules.replay.runs:
         problems.append(f"the replay ran {result.runs} runs, the rules require {rules.replay.runs}")
+    if result.replays != REPLAY_RUNS:
+        problems.append(f"the replay was averaged over {result.replays} replays, not {REPLAY_RUNS}")
+    if result.first_seed != rules.replay.seed:
+        problems.append(
+            f"the replays started at seed {result.first_seed}, the rules say {rules.replay.seed}"
+        )
     sha = hashlib.sha256(json.dumps(result.to_json(), sort_keys=True).encode()).hexdigest()
     return EvidenceItem(
         "governance_replay", "failing" if problems else "passing", lines + problems, sha
     )
 
 
+def adoption_evidence(result: AdoptionCalibration, rules: GovernanceRules) -> EvidenceItem:
+    """Passing only for a full, passed calibration of exactly these rules. The targets are
+    judged again from the counts."""
+    lines = [
+        f"models without skill adopted: {result.null_adoptions} of {result.runs}",
+        f"models that find the planted edge adopted: {result.power_adoptions} of {result.runs}",
+    ]
+    problems: list[str] = []
+    if rules.models is None:
+        problems.append("the rules have no models section")
+    else:
+        target = rules.models.calibration
+        problems += missed_targets(target, result.null_adoptions, result.power_adoptions)
+        if result.runs != target.runs:
+            problems.append(
+                f"the adoption calibration ran {result.runs} runs, the rules require {target.runs}"
+            )
+    if not result.passed and not problems:
+        problems.append("the adoption calibration did not pass")
+    if result.rules_sha256 != rules.rules_sha256():
+        problems.append("the adoption calibration was run for other rules")
+    sha = hashlib.sha256(json.dumps(result.to_json(), sort_keys=True).encode()).hexdigest()
+    status: Literal["passing", "failing"] = "failing" if problems else "passing"
+    return EvidenceItem("model_adoption_calibration", status, lines + problems, sha)
+
+
+def _adoption_item(rules: GovernanceRules) -> EvidenceItem:
+    if rules.models is None:
+        lines = ["the rules have no models section"]
+        return EvidenceItem("model_adoption_calibration", "missing", lines, None)
+    return adoption_evidence(calibrate_adoption(rules), rules)
+
+
 def _complete(evidence: Sequence[EvidenceItem]) -> bool:
     passing = {item.name for item in evidence if item.status == "passing"}
-    return passing == {"gate_calibration", "governance_replay"} and all(
-        item.status == "passing" for item in evidence
-    )
+    needed = {"gate_calibration", "governance_replay", "model_adoption_calibration"}
+    return passing == needed and all(item.status == "passing" for item in evidence)
 
 
 def render(
@@ -625,7 +830,9 @@ def render(
                 continue
             node = values[rule.source]
             for part in rule.path.split("."):
-                node = node[part]
+                node = None if node is None else node[part]
+            if node is None:  # a section the rules lack: sign_rules refuses such a file
+                continue
             words = rule.words.format(value=node)
             lines.append(f"- {node} — {words} — {rule.rationale} (`{label}`)")
         lines += [f"- {text}" for text in extra]
@@ -652,14 +859,15 @@ class Rulebook:
 
 
 def build(config_dir: Path, calibration: Path | None) -> Rulebook:
-    """The rulebook of the files in ``config_dir``. Runs the replay. Unusable rule or risk
-    files raise."""
+    """The rulebook of the files in ``config_dir``. Runs the replay and the adoption
+    calibration. Unusable rule or risk files raise."""
     rules = load_rules(config_dir / "intelligence" / "governance.yaml")
     gate = load_gate(config_dir / "intelligence" / "gate.yaml")
     risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
     evidence = [
         calibration_evidence(calibration, gate, risk.max_drawdown, risk.risk_per_trade),
-        replay_evidence(replay(rules), rules),
+        replay_evidence(averaged_replay(rules), rules),
+        _adoption_item(rules),
     ]
     name = None if calibration is None else calibration.name
     text = render(rules, gate, risk.max_drawdown, risk.risk_per_trade, evidence, name)

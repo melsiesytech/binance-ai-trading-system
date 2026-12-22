@@ -87,6 +87,7 @@ def _reference(ledger: Ledger, bases: Mapping[str, PairBase], **kw: Any) -> Gove
         "min_quote_volume_24h": 1e6,
         "fundamentals": None,
         "now": NOW,
+        "min_trades": 30,
     }
     return one_slot_reference(
         ledger,
@@ -172,6 +173,7 @@ def test_reference_is_one_slot_base_costs(ledger: Ledger) -> None:
         min_quote_volume_24h=1.0,
         fundamentals=None,
         now=NOW,
+        min_trades=30,
     )
     expected = one_slot(bases, strategy, params, COSTS, start, end, SETTINGS.half_spread, 1.0)
     closed = [x for x in expected if x.exit_reason != "end_of_range"]
@@ -207,10 +209,14 @@ def test_reference_refuses_without_anchor(tmp_path: Path) -> None:
     assert spy.reads == 0
 
 
-def test_reference_refuses_under_20_trades(ledger: Ledger) -> None:
-    with pytest.raises(EvidenceRefused, match=r"^reference has 4 trades; at least 20 needed$"):
+def test_reference_refuses_under_min_trades(ledger: Ledger) -> None:
+    """The minimum is the rules' suspension.min_reference_trades (D-76), passed in."""
+    with pytest.raises(EvidenceRefused, match=r"^reference has 4 trades; at least 30 needed$"):
         _reference(ledger, _bases(), strategy=_strategy(every=30))
     assert ledger.latest(GovernanceEvidence) is None
+    with pytest.raises(EvidenceRefused, match=r"^reference has 4 trades; at least 5 needed$"):
+        _reference(ledger, _bases(), strategy=_strategy(every=30), min_trades=5)
+    assert _reference(ledger, _bases(), strategy=_strategy(every=30), min_trades=4).trades
 
 
 def test_forward_uses_only_post_suspension_signals(ledger: Ledger) -> None:
@@ -279,7 +285,7 @@ def test_reference_drops_every_trade_open_at_the_end(ledger: Ledger, close: floa
     )
     assert simulated[-1].exit_reason == "end_of_range"
     assert (simulated[-1].r > 0) is (close > 100)
-    got = _reference(ledger, bases, strategy=strategy)
+    got = _reference(ledger, bases, strategy=strategy, min_trades=len(simulated) - 1)
     assert got.trades == _rows(simulated[:-1])
     assert got.costs["open_at_end_dropped"] == 1
 

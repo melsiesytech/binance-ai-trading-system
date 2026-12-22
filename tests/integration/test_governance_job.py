@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import statistics
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -14,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from sqlalchemy import insert
-from test_promotion_flow import ITEM, SPEC, STAMP, T0, seed, write_report
+from test_promotion_flow import CELLS, ITEM, SPEC, STAMP, T0, seed, write_report
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.decisions import RiskDecision, TradeProposal
@@ -37,7 +39,8 @@ from trading_system.evidence.trials import spec_hash
 from trading_system.governance import owner, signing
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
-from trading_system.governance.replay import ReplayResult
+from trading_system.governance.adoption import AdoptionCalibration
+from trading_system.governance.replay import REPLAY_RUNS, AveragedReplay
 from trading_system.governance.states import TransitionRefused, apply_transition
 from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.intelligence.evaluation.trades import TradeOutcome
@@ -54,7 +57,15 @@ OTHER = "range-reversion"
 ALLOW = load_allowlist(ROOT / "config/freqtrade/pairs.json")
 PAPER_AT = T0 + timedelta(seconds=2)
 H = timedelta(hours=1)
-EVIDENCE = [{"strategy_key": KEY, "regime": "TREND_UP", "expectancy_r": 0.2, "trades": 30}]
+CELL_ROWS = [
+    {
+        "trend": "TREND_UP",
+        "volatility": "LOW_VOLATILITY",
+        "mean_r": 0.2,
+        "trades": 30,
+        "lower_bound_r": 0.1,
+    }
+]
 # what research records on a forward test: gate.yaml's in-sample stress multipliers
 STRESS = {"stress_fee_multiplier": 2.0, "stress_slippage_multiplier": 3.0}
 
@@ -222,15 +233,17 @@ def paper(ledger: Ledger, *, with_reference: bool = True) -> StrategyDefinition:
         evidence={},
         stamp=STAMP,
         event_kind=pr.PROMOTED,
-        event_payload={"evidence": EVIDENCE},
+        event_payload={"cells": CELL_ROWS},
         now=PAPER_AT,
     )
     return new
 
 
 def outcomes(
-    row: StrategyDefinition, n: int, start: datetime, r: float = -1.0
+    row: StrategyDefinition, n: int, start: datetime, r: float = -2.0
 ) -> list[TradeOutcome]:
+    """``n`` closed trades of ``r`` each. 20 of the default -2 R give a shortfall tally of
+    40 R, above the threshold for the test reference (15.5 x its SD 1.42 R = 22.04 R)."""
     return [
         TradeOutcome(
             score=1.0,
@@ -270,7 +283,7 @@ def suspended_at(ledger: Ledger, key: str = KEY) -> datetime:
 def suspend_by_rules(
     ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch, at: datetime
 ) -> StrategyDefinition:
-    """The PAPER row loses 20 trades in a row and the job suspends it at ``at``."""
+    """The PAPER row loses 20 trades of -2 R in a row and the job suspends it at ``at``."""
     row = current(ledger)
     feed(monkeypatch, outcomes(row, 20, at - 10 * H))
     result = run(ledger, paths, at)
@@ -295,21 +308,26 @@ def test_unsigned_no_forward_transition(ledger: Ledger, paths: gov.GovernancePat
     assert "governance rules not signed" in job.summary
 
 
-def _passing_replay(rules: gr.GovernanceRules) -> ReplayResult:
-    return ReplayResult(
+def _passing_replay(rules: gr.GovernanceRules) -> AveragedReplay:
+    return AveragedReplay(
         rules_sha256=rules.rules_sha256(),
+        replays=REPLAY_RUNS,
+        first_seed=rules.replay.seed,
         runs=rules.replay.runs,
-        seed=rules.replay.seed,
         trades_per_run=312,
-        detections=rules.replay.runs,
-        early_suspensions=0,
-        false_suspensions=0,
-        median_trades_to_suspend=40.0,
-        p80_trades_to_suspend=60.0,
+        mean_detections=float(rules.replay.runs),
+        mean_false_suspensions=0.0,
+        mean_early_suspensions=0.0,
+        seeds_passing=REPLAY_RUNS,
         retirement_checks={"suspended_twice": True, "suspended_days": True},
+        per_seed=[],
         passed=True,
         failed=[],
     )
+
+
+def _passing_adoption(rules: gr.GovernanceRules) -> AdoptionCalibration:
+    return AdoptionCalibration(rules.rules_sha256(), 100, 0, 0, 100, True, [])
 
 
 def test_signed_but_gate_unsigned_still_frozen(
@@ -319,7 +337,8 @@ def test_signed_but_gate_unsigned_still_frozen(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(rb, "replay", _passing_replay)
+    monkeypatch.setattr(rb, "averaged_replay", _passing_replay)
+    monkeypatch.setattr(rb, "calibrate_adoption", _passing_adoption)
     gate_path = config_dir / "intelligence/gate.yaml"
     gate = load_gate(gate_path)
     max_dd, per_trade = _risk(config_dir)
@@ -394,8 +413,8 @@ def test_signed_open_advances_one_step_per_run(
     assert current(ledger).status is StrategyStatus.PAPER
     event = ledger.latest_event([pr.PROMOTED])
     assert event is not None and event.payload["report"] == report.name
-    # dry-run ranking now uses the stored holdout evidence
-    assert [e.strategy_key for e in pr.evidence_for(ledger, [current(ledger)]).entries] == [KEY]
+    # dry-run ranking now uses the stored regime cells
+    assert {e.strategy_key for e in pr.evidence_for(ledger, [current(ledger)]).entries} == {KEY}
     out = run(ledger, paths, T0 + 4 * H)
     assert out.transitions == []  # nothing further: one step per run, and PAPER is the end
 
@@ -432,7 +451,7 @@ def test_kill_switch_freezes_promotion_not_suspension(
 # --- suspension ---------------------------------------------------------------------------
 
 
-def test_suspends_below_p5_unsigned(
+def test_suspends_above_shortfall_threshold_unsigned(
     ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     row = paper(ledger)
@@ -450,8 +469,13 @@ def test_suspends_below_p5_unsigned(
         "rules",
     )
     assert t.rules_signed is False
-    assert t.evidence["n"] == 20 and t.evidence["mean_r"] == -1.0
-    assert t.evidence["p5_r"] > -1.0
+    assert t.evidence["n"] == 20 and t.evidence["mean_r"] == -2.0
+    assert "p5_r" not in t.evidence
+    sigma = statistics.stdev(r.r for r in ref.trade_rs())
+    assert t.evidence["sigma_ref"] == pytest.approx(sigma)
+    assert t.evidence["cusum_r"] == 40.0
+    assert t.evidence["threshold_r"] == pytest.approx(15.5 * sigma)
+    assert 22.0 < t.evidence["threshold_r"] < 22.1
     assert t.evidence["reference_id"] == str(ref.id) and t.evidence["reference_trades"] == 90
     assert t.evidence["parity_check_id"] is None
     assert [c["rule"] for c in t.evidence["checks"]] == ["suspend.expectancy"]
@@ -542,9 +566,9 @@ def test_narrowed_pass_newer_than_failing_full_check_still_suspends(
 def _loosen(config_dir: Path) -> None:
     path = config_dir / "intelligence/governance.yaml"
     text = path.read_text()
-    assert "min_dry_run_trades: 20" in text and 'percentile: "0.05"' in text
+    assert "min_dry_run_trades: 20" in text and 'threshold_sd: "15.5"' in text
     text = text.replace("min_dry_run_trades: 20", "min_dry_run_trades: 500")
-    path.write_text(text.replace('percentile: "0.05"', 'percentile: "0.001"'))
+    path.write_text(text.replace('threshold_sd: "15.5"', 'threshold_sd: "1000"'))
 
 
 def test_edited_rules_still_suspend_with_signed_snapshot(
@@ -598,6 +622,45 @@ def test_unusable_snapshot_suspends_paper(
     feed(monkeypatch, [])
     out = run(ledger, paths, T0 + H)
     assert [t.rule for t in out.transitions] == ["suspend.rules_unusable"]
+
+
+def test_snapshot_signed_with_the_percentile_rule_suspends_paper(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rules signed under 12.0 (percentile suspension, D-82 replaced it) cannot be evaluated:
+    no strategy keeps trading on them."""
+    old = yaml.safe_load((config_dir / "intelligence/governance.yaml").read_text())
+    del old["approved_sha256"]
+    old["suspension"] = {
+        "min_dry_run_trades": 20,
+        "percentile": "0.05",
+        "bootstrap_samples": 10000,
+        "seed": 0,
+    }
+    payload = {
+        "rules": old,
+        "governance_code_version": "12.0",
+        "rules_sha256": gr.snapshot_sha256(old, "12.0"),
+    }
+    ledger.record(SystemEvent(recorded_at=T0 - H, kind=gr.SIGNED, payload=payload))
+    row = paper(ledger)
+    feed(monkeypatch, outcomes(row, 5, T0 + H, r=2.0))  # winning: the file alone would not fire
+    out = run(ledger, paths, T0 + 2 * H)
+    assert [t.rule for t in out.transitions] == ["suspend.rules_unusable"]
+    assert gr.UNUSABLE_SNAPSHOT in out.transitions[0].reason
+
+
+def test_shortfall_evidence_without_expectancy_firing(
+    ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = paper(ledger)
+    parity(ledger, PAPER_AT + H, share=0.5)
+    feed(monkeypatch, outcomes(row, 3, PAPER_AT + H))
+    out = run(ledger, paths, PAPER_AT + 2 * H)
+    assert [t.rule for t in out.transitions] == ["suspend.parity"]
+    evidence = out.transitions[0].evidence
+    assert (evidence["n"], evidence["cusum_r"]) == (3, 6.0)
+    assert 22.0 < evidence["threshold_r"] < 22.1 and evidence["sigma_ref"] > 1.4
 
 
 def test_error_while_evaluating_live_suspends(
@@ -1251,6 +1314,8 @@ def test_owner_promotion_refused_when_paper_appears_before_write(
             T0 + timedelta(days=2),
             stamp=STAMP,
             allowlist=ALLOW,
+            cell_params=CELLS,
+            min_reference_trades=30,
         )
     assert current(ledger).status is StrategyStatus.CONFIRMED
 
@@ -1387,3 +1452,38 @@ def test_owner_promote_cli_needs_the_governance_signature(
     assert json.loads(capsys.readouterr().out)["status"] == "PAPER"
     change = ledger.latest(StrategyTransition, strategy_key=KEY)
     assert change is not None and change.rule == "owner.promote" and change.rules_signed
+
+
+def test_failed_model_retirement_alerted_once_per_repeat_window(
+    ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retirement of an ACTIVE model that keeps failing is a persisting condition
+    (``governance.model.<key>``) that the ops Alerter de-duplicates, not a new critical alert
+    every hour; it resolves once the retirement is written."""
+    from trading_system.governance import models as gm
+    from trading_system.ops.alerts import Alert, Alerter
+
+    key = gm.model_condition(KEY)
+    detail: list[str | None] = ["ACTIVE model m 1.0.0 should be RETIRED (x) but ..."]
+
+    def models(*_a: Any, **_k: Any) -> gm.ModelRun:
+        failing = detail[0] is not None
+        return gm.ModelRun([], [], [], failing, {key: detail[0]})
+
+    monkeypatch.setattr(gov, "run_models", models)
+    sent: list[Alert] = []
+
+    class Sink:
+        def send(self, alert: Alert) -> bool:
+            sent.append(alert)
+            return True
+
+    alerter = Alerter(Sink(), repeat_after=timedelta(hours=6))
+    job = gov.governance_job(ledger, lambda: [KEY], paths, observe=alerter.observe)
+    for hour in range(1, 4):  # three hourly runs: one critical alert
+        result = job(T0 + hour * H)
+        assert not result.ok and result.alerts == []
+    assert [(a.level, a.key) for a in sent if a.key == key] == [("critical", key)]
+    detail[0] = None  # written now
+    assert job(T0 + 4 * H).ok
+    assert [a.level for a in sent if a.key == key] == ["critical", "info"]  # resolved
