@@ -18,6 +18,7 @@ import trading_system.__main__ as cli
 from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.domain.governance import GovernanceEvidence
 from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.research import ParityCheck
 from trading_system.evidence.holdout import anchor_end
 from trading_system.governance.states import RuleStamp, apply_transition, identity
 from trading_system.persistence.db import make_engine, run_migrations
@@ -330,3 +331,111 @@ def test_forward_accepts_a_former_member_that_stopped_and_keeps_its_open_loser(
     sol = [t for t in record.trades if t["pair"] == "SOL/USDT"]
     assert len(sol) == 1 and sol[0]["r"] < 0  # flat prices: the costs make it a loser
     assert datetime.fromisoformat(sol[0]["closed"]) == stopped - timedelta(hours=1)
+
+
+# --- the research service's daily job ----------------------------------------------------
+
+
+def _job(ledger: Ledger, root: Path) -> Any:
+    return cli._governance_evidence_job(ROOT / "config", ledger, ResearchStore(root))
+
+
+def _advance(ledger: Ledger, to: StrategyStatus) -> StrategyDefinition:
+    item = load_registry(ROOT / "config" / "strategies", START)[KEY]
+    ledger.record(item.config_version)
+    row = ledger.record(item.definition)
+    path = (StrategyStatus.SCREENED, StrategyStatus.CONFIRMED, StrategyStatus.PAPER)
+    for hours, status in enumerate(path[: path.index(to) + 1], 1):
+        row = apply_transition(
+            ledger,
+            row,
+            status,
+            trigger="owner",
+            rule="test.rule",
+            reason="test",
+            evidence={},
+            stamp=RuleStamp(None, False, None),
+            event_kind="strategy.changed",
+            now=START + timedelta(hours=hours),
+        )[0]
+    return row
+
+
+def test_the_service_job_records_the_forward_test(env: tuple[Ledger, Path]) -> None:
+    ledger, root = env
+    _suspend(ledger, START + timedelta(days=20))
+    result = _job(ledger, root)(END)
+    assert result.ok, result.summary
+    record = ledger.latest(GovernanceEvidence, kind="forward_test")
+    assert record is not None and record.recorded_at == END and record.pairs == ["ETH/USDT"]
+    assert f"{KEY} forward test" in result.summary
+
+
+def test_the_service_job_notes_coverage_refusals(env: tuple[Ledger, Path]) -> None:
+    ledger, root = env
+    _advance(ledger, StrategyStatus.CONFIRMED)
+    _restore(root, "SOLUSDT", START, START)
+    result = _job(ledger, root)(NOW)
+    assert result.ok and not result.alerts, result.summary
+    assert "allowlisted pairs not in the store: SOL/USDT" in result.summary
+    assert ledger.latest(GovernanceEvidence) is None
+
+
+def test_the_service_job_refuses_a_registry_module_that_is_not_the_rows_spec(
+    env: tuple[Ledger, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger, root = env
+    _advance(ledger, StrategyStatus.CONFIRMED)
+    real = cli._registry_target
+
+    def changed(config_dir: Path, key: str) -> Any:
+        target = real(config_dir, key)
+        target.spec_hash = "e" * 64
+        return target
+
+    monkeypatch.setattr(cli, "_registry_target", changed)
+    result = _job(ledger, root)(NOW)
+    assert result.ok and "no longer the ledger's spec" in result.summary
+    assert ledger.latest(GovernanceEvidence) is None
+
+
+def test_the_service_job_runs_parity_over_the_in_sample_history(
+    env: tuple[Ledger, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger, root = env
+    row = _advance(ledger, StrategyStatus.PAPER)
+    seen: dict[str, Any] = {}
+
+    def fake_parity_run(
+        args: Any, store: Any, config_dir: Path, ledger: Ledger, target: Any,
+        span: tuple[datetime, datetime], now: datetime, gate: Any,
+    ) -> int:  # fmt: skip
+        seen.update(args=args, target=target, span=span, gate=gate)
+        ledger.record(
+            ParityCheck(
+                recorded_at=now,
+                spec_hash=target.spec_hash,
+                strategy_key=target.key,
+                version=target.version,
+                data_from=span[0],
+                data_to=span[1],
+                passed=False,
+                metrics={},
+                report_path="r.json",
+                report_sha256="0" * 64,
+            )
+        )
+        return 1  # a failed check is still a recorded one
+
+    monkeypatch.setattr(cli, "_parity_run", fake_parity_run)
+    job = _job(ledger, root)
+    result = job(NOW)
+    assert result.ok, result.summary
+    assert f"{KEY} parity (failed)" in result.summary
+    assert seen["target"].spec_hash == identity(ledger, row) and seen["target"].confirmable
+    assert seen["span"] == (datetime(2023, 1, 2, tzinfo=UTC), END)  # history_from, in-sample end
+    args = seen["args"]
+    assert args.pairs is None and args.out == Path("reports")
+    assert args.config == ROOT / "config" / "freqtrade" / "config.json"
+    seen.clear()
+    assert job(NOW + timedelta(days=1)).ok and not seen  # once for this in-sample end

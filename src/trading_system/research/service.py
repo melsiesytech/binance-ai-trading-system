@@ -1,4 +1,4 @@
-"""The research service (``python -m trading_system research run``): three scheduled jobs.
+"""The research service (``python -m trading_system research run``): four scheduled jobs.
 
 ``archive_update`` syncs the checksum-verified archive every few hours: 1h klines for every
 USDT symbol and 1m klines for every pair ever selected (``config/research/data.yaml``
@@ -28,6 +28,12 @@ failed pull or a refused screen is not ok with a warning and is retried by the n
 results of the folders judged before a refusal are still written). A missing or invalid
 ``inbox.yaml`` does not stop the service: only the inbox job reports it.
 
+``governance`` (Phase 11) produces, once a day and after the inbox, the evidence the governance
+rules are judged on, per registry strategy: a missing one-slot reference (CONFIRMED, PAPER or
+legacy VALIDATED), a parity check once new in-sample data exists (PAPER or VALIDATED; D-77:
+once a quarter) and a forward test every ``forward_every_days`` days (SUSPENDED). A refusal
+is a note; any other failure is not ok with a warning. The job changes no status.
+
 All jobs hold the store lock (``ResearchStore.lock``) while they run; a job that finds it
 held by a manual command returns "busy" (not ok, no alert): the scheduler logs it and runs the
 job again on the next tick.
@@ -40,10 +46,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from trading_system.domain.enums import StrategyStatus
+from trading_system.domain.governance import GovernanceEvidence
+from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.research import ParityCheck
+from trading_system.governance.states import identity
 from trading_system.ops.alerts import Alert
 from trading_system.ops.config import OpsConfig
 from trading_system.ops.disk import BudgetExceeded, DiskBudget
@@ -54,6 +66,7 @@ from trading_system.research.data.archive import usdt_symbols
 from trading_system.research.data.fetch import Fetch, FetchError
 from trading_system.research.data.store import ResearchStore, StoreBusy
 from trading_system.research.data.sync import Manifest, sync_symbol
+from trading_system.research.governance import EvidenceRefused, suspension_time
 from trading_system.research.inbox import (
     FOLDER_NAME,
     Git,
@@ -69,6 +82,7 @@ from trading_system.research.inbox import (
     run_git,
     write_results,
 )
+from trading_system.research.screener.trials import ScreenRefused, in_sample_end
 from trading_system.research.universe import select as uni
 from trading_system.research.universe.metrics import StopFn
 from trading_system.research.universe.report import render_markdown, report
@@ -80,6 +94,9 @@ LATE_AFTER = timedelta(hours=24)
 WAITING_KEY = "research.universe.waiting"
 INBOX_KEY = "research.inbox"
 INBOX_ALERT_ITEMS = 5
+GOVERNANCE_KEY = "research.governance"
+ALERT_CHARS = 400
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _names(items: Sequence[str]) -> str:
@@ -431,6 +448,120 @@ def unusable_inbox_job(path: Path) -> Callable[[datetime], JobResult] | None:
     return None
 
 
+# ---- governance -------------------------------------------------------------------------
+
+
+_REFERENCE_STATUSES = frozenset(
+    {StrategyStatus.CONFIRMED, StrategyStatus.PAPER, StrategyStatus.VALIDATED}
+)
+_PARITY_STATUSES = frozenset({StrategyStatus.PAPER, StrategyStatus.VALIDATED})
+
+
+def _forward_due(ledger: Ledger, key: str, spec: str, now: datetime, every_days: int) -> bool:
+    """No forward test of this suspension yet, or the newest is ``every_days`` calendar days
+    old (dates, so a run a few seconds early in the day is not put off to the next)."""
+    _row, suspended_at = suspension_time(ledger, key)
+    tests = ledger.recorded_since(GovernanceEvidence, _EPOCH, kind="forward_test", spec_hash=spec)
+    newest = next((t for t in tests if t.data_from == suspended_at), None)  # newest first
+    return newest is None or (now.date() - newest.recorded_at.date()).days >= every_days
+
+
+def governance_job(
+    ledger: Ledger,
+    keys: Callable[[], Sequence[str]],
+    reference: Callable[[str, datetime], GovernanceEvidence],
+    forward: Callable[[str, datetime], GovernanceEvidence],
+    parity: Callable[[str, datetime], ParityCheck],
+    every_days: int,
+) -> Callable[[datetime], JobResult]:
+    """The daily evidence pass over the registry ``keys``. Each piece of evidence is tried on
+    its own: a refusal is a note, any other failure makes the run not ok with one warning, and
+    neither stops the rest. Writes no status."""
+
+    def run(now: datetime) -> JobResult:
+        done: list[str] = []
+        notes: list[str] = []
+        failed: list[str] = []
+
+        def attempt(label: str, step: Callable[[], str | None]) -> None:
+            try:
+                made = step()
+            except (EvidenceRefused, ScreenRefused) as exc:
+                notes.append(f"{label}: {exc}")
+            except Exception as exc:  # the other strategies must still get their evidence
+                failed.append(f"{label}: {type(exc).__name__}: {' '.join(str(exc).split())}")
+            else:
+                if made is not None:
+                    done.append(made)
+
+        def evaluate(key: str) -> None:
+            row = ledger.latest(StrategyDefinition, strategy_key=key)
+            if row is None:
+                return
+            status, spec = row.status, identity(ledger, row)
+
+            def make_reference() -> str | None:
+                if ledger.latest(GovernanceEvidence, kind="one_slot_reference", spec_hash=spec):
+                    return None
+                reference(key, now)
+                return f"{key} reference"
+
+            def make_parity() -> str | None:
+                check = ledger.latest(ParityCheck, spec_hash=spec)
+                if check is not None and check.data_to >= in_sample_end(ledger, now):
+                    return None
+                passed = parity(key, now).passed
+                return f"{key} parity ({'passed' if passed else 'failed'})"
+
+            def make_forward() -> str | None:
+                if not _forward_due(ledger, key, spec, now, every_days):
+                    return None
+                forward(key, now)
+                return f"{key} forward test"
+
+            if status in _REFERENCE_STATUSES:
+                attempt(f"{key} reference", make_reference)
+            if status in _PARITY_STATUSES:
+                attempt(f"{key} parity", make_parity)
+            if status is StrategyStatus.SUSPENDED:
+                attempt(f"{key} forward test", make_forward)
+
+        names: list[str] = []
+
+        def read_keys() -> None:
+            names.extend(keys())
+
+        attempt("registry", read_keys)
+        for key in names:  # one that cannot be evaluated at all stops only itself
+            attempt(key, partial(evaluate, key))
+        summary = f"recorded: {', '.join(done) or 'nothing'}"
+        if notes:
+            summary += "; " + _names(notes)
+        if not failed:
+            return JobResult(True, summary)
+        text = f"Research governance evidence failed: {_names(failed)}"[:ALERT_CHARS]
+        return JobResult(
+            False, f"{summary}; {_names(failed)}", [Alert("warning", GOVERNANCE_KEY, text)]
+        )
+
+    return run
+
+
+def under_store_lock(
+    store: ResearchStore, job: Callable[[datetime], JobResult]
+) -> Callable[[datetime], JobResult]:
+    """``job`` under the store lock; "busy" (retried) while another command holds it."""
+
+    def run(now: datetime) -> JobResult:
+        try:
+            with store.lock():
+                return job(now)
+        except StoreBusy as exc:
+            return _busy(exc)
+
+    return run
+
+
 # ---- wiring -----------------------------------------------------------------------------
 
 
@@ -444,9 +575,11 @@ def research_jobs(
     stops: StopFn,
     reports_dir: Path,
     inbox: Callable[[datetime], JobResult] | None = None,
+    governance: Callable[[datetime], JobResult] | None = None,
 ) -> list[Job]:
     """The archive job first: on a start both are due, and the selection needs fresh data.
-    The inbox job (when given) runs last, after the data it screens on."""
+    The inbox job (when given) runs after the data it screens on, and the governance job
+    (when given) last."""
     budget = ops_cfg.marketdata.budget_bytes
     warned: dict[str, datetime] = {}
     s = cfg.schedules
@@ -475,6 +608,8 @@ def research_jobs(
     ]
     if inbox is not None:
         jobs.append(Job("inbox", s["inbox"], inbox))
+    if governance is not None:
+        jobs.append(Job("governance", s["governance"], governance))
     return jobs
 
 
@@ -489,9 +624,19 @@ def build_research_scheduler(
     reports_dir: Path,
     notify: Callable[[Alert], object],
     inbox: Callable[[datetime], JobResult] | None = None,
+    governance: Callable[[datetime], JobResult] | None = None,
 ) -> Scheduler:
     jobs = research_jobs(
-        cfg, ops_cfg, store, ledger, fetch, announcements_fetch, stops, reports_dir, inbox
+        cfg,
+        ops_cfg,
+        store,
+        ledger,
+        fetch,
+        announcements_fetch,
+        stops,
+        reports_dir,
+        inbox,
+        governance,
     )
     # one archive pass can outlast several ticks: that is not a resume from sleep
     return Scheduler(jobs, ledger, notify=notify, tick=ops_cfg.tick, detect_resume=False)

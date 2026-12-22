@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaml
 from sqlalchemy import Engine
 
 from trading_system.config.safety import UnsafeConfigurationError
@@ -1880,9 +1881,96 @@ def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger:
     )
 
 
+FORWARD_EVERY_DAYS = 7
+"""Used when ``governance.yaml`` cannot be read: producing evidence promotes nothing."""
+
+
+def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> Any:
+    """The research service's daily evidence job: ``research governance reference | forward``
+    and ``research parity --strategy`` for the registry strategies that need them."""
+    from trading_system.domain.governance import GovernanceEvidence
+    from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.domain.research import ParityCheck
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance.rules import load_rules
+    from trading_system.governance.states import identity
+    from trading_system.research import governance as gov
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.screener.trials import in_sample_end
+    from trading_system.research.service import governance_job, under_store_lock
+    from trading_system.strategies.registry import load_registry
+
+    def options(key: str, now: datetime) -> argparse.Namespace:
+        """What the CLI commands would be given with every option at its default."""
+        return argparse.Namespace(
+            strategy=key,
+            spec=None,
+            start=None,
+            now=now,
+            pairs=None,
+            user_data_dir=Path("user_data"),
+            config=config_dir / "freqtrade" / "config.json",
+            out=Path("reports"),
+        )
+
+    def target_of_row(key: str) -> _ParityTarget:
+        """The registry module, refused unless it is still the spec of the ledger row: its
+        evidence would be recorded under another hash and computed again every day."""
+        target = _registry_target(config_dir, key)
+        row = ledger.latest(StrategyDefinition, strategy_key=key)
+        if row is None or identity(ledger, row) != target.spec_hash:
+            raise gov.EvidenceRefused(
+                f"the registry module of {key} is no longer the ledger's spec"
+            )
+        return target
+
+    def reference(key: str, now: datetime) -> GovernanceEvidence:
+        target_of_row(key)
+        record: GovernanceEvidence = _reference_run(options(key, now), store, config_dir, ledger)
+        return record
+
+    def forward(key: str, now: datetime) -> GovernanceEvidence:
+        record: GovernanceEvidence = _forward_run(options(key, now), store, config_dir, ledger)
+        return record
+
+    def parity(key: str, now: datetime) -> ParityCheck:
+        target = target_of_row(key)
+        data = load_research_data_config(config_dir / "research" / "data.yaml")
+        first = data.universe.history_from
+        start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+        span = (start, in_sample_end(ledger, now))
+        thresholds = load_gate(config_dir / "intelligence" / "gate.yaml").parity
+        _parity_run(
+            options(key, now), store, config_dir, ledger, target, span, now, thresholds
+        )  # its exit code only says whether the check passed; the record says it too
+        check = ledger.latest(ParityCheck, spec_hash=target.spec_hash)
+        if check is None or check.recorded_at != now:
+            raise RuntimeError(f"parity of {key} recorded no check")
+        return check
+
+    def run(now: datetime) -> Any:
+        try:  # read on every run, so an edit needs no restart
+            rules = load_rules(config_dir / "intelligence" / "governance.yaml")
+            every_days = rules.reinstatement.forward_every_days
+        except (OSError, ValueError, yaml.YAMLError):
+            every_days = FORWARD_EVERY_DAYS
+        job = governance_job(
+            ledger,
+            lambda: sorted(load_registry(config_dir / "strategies")),
+            reference,
+            forward,
+            parity,
+            every_days,
+        )
+        return job(now)
+
+    return under_store_lock(store, run)
+
+
 def _research_run(config_dir: Path) -> int:
-    """The research service: weekly universe and archive update jobs (Phase 9). Public market
-    data only; ledger as the app role; alerts to Telegram (send-only) or the log."""
+    """The research service: weekly universe and archive update jobs (Phase 9), the hypothesis
+    inbox and the governance evidence job. Public market data only; ledger as the app role;
+    alerts to Telegram (send-only) or the log."""
     import os
 
     from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
@@ -1935,6 +2023,7 @@ def _research_run(config_dir: Path) -> int:
         Path("reports/universe"),
         alerter.send,
         inbox=run_inbox,
+        governance=_governance_evidence_job(config_dir, ledger, store),
     )
     _run_service(scheduler)
     return 0

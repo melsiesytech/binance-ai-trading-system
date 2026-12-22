@@ -451,7 +451,7 @@ def test_cli_research_run_wires_the_configured_root(
     assert cli.main(["research", "run"]) == 0
     assert built["store"].root == custom  # not the old user_data/marketdata default
     jobs = {j.name: j for j in got["s"]._jobs}  # noqa: SLF001
-    assert set(jobs) == {"archive_update", "universe", "inbox"}
+    assert set(jobs) == {"archive_update", "universe", "inbox", "governance"}
     monkeypatch.setattr(cli, "_ledger_from_settings", lambda: None)
     assert cli.main(["research", "run"]) == 1
 
@@ -483,7 +483,7 @@ def test_cli_research_run_survives_a_missing_or_invalid_inbox_config(
     monkeypatch.setattr(cli, "_run_service", lambda scheduler: got.setdefault("s", scheduler))
     assert cli.main(["research", "run"]) == 0
     jobs = {j.name: j for j in got["s"]._jobs}  # noqa: SLF001
-    assert set(jobs) == {"archive_update", "universe", "inbox"}
+    assert set(jobs) == {"archive_update", "universe", "inbox", "governance"}
     result = jobs["inbox"].run(NOW)
     assert result.ok is ok and result.summary.startswith(summary)
     assert [a.level for a in result.alerts] == ([] if ok else ["warning"])
