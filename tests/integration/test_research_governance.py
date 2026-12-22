@@ -1,0 +1,188 @@
+"""``research governance reference | forward`` against a SQLite ledger and a small store."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from research.helpers import put_hourly  # pythonpath = tests/unit (pyproject)
+from research.screenkit import save_week
+
+import trading_system.__main__ as cli
+from trading_system.domain.enums import StrategyStatus
+from trading_system.domain.governance import GovernanceEvidence
+from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.evidence.holdout import anchor_end
+from trading_system.governance.states import RuleStamp, apply_transition, identity
+from trading_system.persistence.db import make_engine, run_migrations
+from trading_system.persistence.ledger import Ledger
+from trading_system.research.data.store import ResearchStore
+from trading_system.research.screener import data as data_module
+from trading_system.research.universe import select as select_module
+from trading_system.strategies.registry import load_registry
+
+ROOT = Path(__file__).resolve().parents[2]
+START = datetime(2025, 1, 6, tzinfo=UTC)
+NOW = datetime(2025, 9, 1, 12, tzinfo=UTC)  # holdout window starts 2025-03-03
+KEY = "trend-pullback"
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Ledger, Path]]:
+    root = tmp_path / "md"
+    store = ResearchStore(root)
+    for symbol in ("BTCUSDT", "ETHUSDT"):
+        put_hourly(store, symbol, START, START + timedelta(days=42), quote_volume=1e7)
+    for week in range(6):
+        save_week(store, (START + timedelta(days=7 * week)).date(), ["ETHUSDT"])
+    url = f"sqlite:///{tmp_path / 'ledger.db'}"
+    run_migrations(url)
+    engine = make_engine(url)
+    ledger = Ledger(engine)
+    anchor_end(ledger, NOW)
+    # save_week stores selections without metric rows; the member listing is tested elsewhere
+    monkeypatch.setattr(select_module, "universe_members", lambda _store: ["ETHUSDT"])
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.chdir(tmp_path)
+    yield ledger, root
+    engine.dispose()
+
+
+def _run(capsys: Any, root: Path, *argv: str) -> tuple[int, dict[str, Any]]:
+    code = cli.main(["research", "governance", *argv, "--root", str(root)])
+    return code, json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def _suspend(ledger: Ledger, at: datetime) -> StrategyDefinition:
+    item = load_registry(ROOT / "config" / "strategies", START)[KEY]
+    ledger.record(item.config_version)
+    row = ledger.record(item.definition)
+    steps = (
+        (StrategyStatus.SCREENED, START + timedelta(hours=1)),
+        (StrategyStatus.CONFIRMED, START + timedelta(hours=2)),
+        (StrategyStatus.PAPER, START + timedelta(hours=3)),
+        (StrategyStatus.SUSPENDED, at),
+    )
+    for to, when in steps:
+        row = apply_transition(
+            ledger,
+            row,
+            to,
+            trigger="owner",
+            rule="test.rule",
+            reason="test",
+            evidence={},
+            stamp=RuleStamp(None, False, None),
+            event_kind="strategy.changed",
+            now=when,
+        )[0]
+    return row
+
+
+def test_research_governance_cli_records_evidence(
+    env: tuple[Ledger, Path], capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trading_system.research import governance as gov
+
+    ledger, root = env
+    suspended_at = START + timedelta(days=20)
+    row = _suspend(ledger, suspended_at)
+    code, out = _run(capsys, root, "forward", "--strategy", KEY, "--now", NOW.isoformat())
+    assert code == 0, out
+    record = ledger.latest(GovernanceEvidence, kind="forward_test")
+    assert record is not None
+    assert out == {
+        "kind": "forward_test",
+        "spec_hash": identity(ledger, row),
+        "trades": len(record.trades),
+        "evidence_id": str(record.id),
+    }
+    assert record.data_from == suspended_at and record.data_to == NOW
+    assert record.pairs == ["ETH/USDT"]  # universe members, not the allowlist
+    assert record.costs["stress_fee_multiplier"] == 2.0
+    assert record.costs["stress_slippage_multiplier"] == 3.0
+    assert record.costs["fee_per_side"] == pytest.approx(0.002)
+    assert record.costs["slippage_per_side"] == pytest.approx(0.0015)
+
+    # the reference needs 20 trades; this flat store has none: refused, nothing recorded
+    code, out = _run(capsys, root, "reference", "--strategy", KEY, "--now", NOW.isoformat())
+    assert code == 1 and out == {"refused": "reference has 0 trades; at least 20 needed"}
+    assert ledger.latest(GovernanceEvidence, kind="one_slot_reference") is None
+
+    # ... and with enough trades it is recorded on the allowlisted pairs over the in-sample range
+    from trading_system.research.screener.engine import SimTrade
+
+    seen: dict[str, Any] = {}
+
+    def fake_one_slot(bases: Any, strategy: Any, params: Any, costs: Any, start: datetime,
+                      end: datetime, *rest: Any) -> list[SimTrade]:  # fmt: skip
+        seen.update(pairs=sorted(bases), start=start, end=end, costs=costs)
+        t = START + timedelta(days=1)
+        return [
+            SimTrade("ETH/USDT", KEY, "TREND_UP", t, t, t, 1.0, 1.0, 0.9, 0.1, 0.5, "stop")
+        ] * 20
+
+    monkeypatch.setattr(gov, "one_slot", fake_one_slot)
+    code, out = _run(
+        capsys, root, "reference", "--strategy", KEY, "--from", "20250106", "--now", NOW.isoformat()
+    )
+    assert code == 0, out
+    record = ledger.latest(GovernanceEvidence, kind="one_slot_reference")
+    assert record is not None and out["trades"] == 20 and out["evidence_id"] == str(record.id)
+    assert record.spec_hash == identity(ledger, row)
+    assert seen["pairs"] == ["BTC/USDT", "ETH/USDT"] == record.pairs  # allowlist ∩ store
+    assert seen["start"] == START and seen["end"] == datetime(2025, 3, 3, tzinfo=UTC)
+    assert seen["costs"].fee_per_side == 0.001
+
+
+def test_reference_from_in_the_holdout_reads_nothing(
+    env: tuple[Ledger, Path], capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger, root = env
+    read: list[str] = []
+    monkeypatch.setattr(data_module, "load_frames", lambda *a, **k: read.append("frames"))
+    code, out = _run(
+        capsys, root, "reference", "--strategy", KEY, "--from", "20250401", "--now", NOW.isoformat()
+    )
+    assert code == 1 and read == []
+    assert out["refused"] == "start 2025-04-01 is not before the end 2025-03-03"
+    assert ledger.latest(GovernanceEvidence) is None
+
+
+def test_forward_refuses_when_not_suspended_and_reads_nothing(
+    env: tuple[Ledger, Path], capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger, root = env
+    read: list[str] = []
+    monkeypatch.setattr(data_module, "load_bases", lambda *a, **k: read.append("bases"))
+    code, out = _run(capsys, root, "forward", "--strategy", KEY, "--now", NOW.isoformat())
+    assert code == 1 and "not SUSPENDED" in out["refused"] and read == []
+
+
+def test_forward_refuses_when_the_registry_no_longer_matches_the_row(
+    env: tuple[Ledger, Path], capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger, root = env
+    _suspend(ledger, START + timedelta(days=20))
+    real = cli._registry_target
+
+    def changed(config_dir: Path, key: str) -> Any:
+        target = real(config_dir, key)
+        target.spec_hash = "e" * 64
+        return target
+
+    monkeypatch.setattr(cli, "_registry_target", changed)
+    code, out = _run(capsys, root, "forward", "--strategy", KEY, "--now", NOW.isoformat())
+    assert code == 1 and "no longer the suspended spec" in out["refused"]
+    assert ledger.latest(GovernanceEvidence) is None
+
+
+@pytest.mark.parametrize("command", ["reference", "forward"])
+def test_unknown_strategy_is_refused(command: str, env: tuple[Ledger, Path], capsys: Any) -> None:
+    _ledger, root = env
+    code, out = _run(capsys, root, command, "--strategy", "nope", "--now", NOW.isoformat())
+    assert code == 1 and "unknown strategy 'nope'" in out["refused"]

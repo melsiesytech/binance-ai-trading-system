@@ -1103,7 +1103,8 @@ def _research(args: argparse.Namespace) -> int:
         return _research_run(config_dir)
     if args.research_command == "inbox" and args.inbox_command == "check":
         return _research_inbox_check(args, config_dir)
-    if args.research_command in ("screen", "parity", "inbox"):  # inbox check returned above
+    if args.research_command in ("screen", "parity", "inbox", "governance"):
+        # (``inbox check`` returned above)
         try:  # before anything is read: a later --now would reach the holdout window
             args.now = _past_now(args.now)
         except ValueError as exc:
@@ -1116,6 +1117,8 @@ def _research(args: argparse.Namespace) -> int:
         return _research_universe(args, store, config_dir)
     if args.research_command == "screen":
         return _research_screen(args, store, config_dir)
+    if args.research_command == "governance":
+        return _research_governance(args, store, config_dir)
     if args.research_command == "parity":
         return _research_parity(args, store, config_dir)
     if args.research_command == "inbox":
@@ -1389,27 +1392,53 @@ class _ParityTarget:
         self.confirmable = confirmable
 
 
+def _registry_target(config_dir: Path, key: str) -> _ParityTarget:
+    """The registry module of ``key``, hashed as ``validate`` reports it."""
+    from trading_system.evidence.trials import spec_hash
+    from trading_system.strategies.registry import load_registry
+
+    registry = load_registry(config_dir / "strategies")
+    if key not in registry:
+        raise ValueError(f"unknown strategy {key!r}")
+    item = registry[key]
+    version = item.definition.version
+    spec = spec_hash(key, version, item.config_version.config_hash, item.definition.code_hash)
+    return _ParityTarget(key, version, spec, item.spec, dict(item.params), None, confirmable=True)
+
+
+def _fundamentals_view(config_dir: Path, user_data_dir: Path) -> Any:
+    """The fundamentals flags of a research run (fixed sources; unreadable ones raise)."""
+    from trading_system.intelligence.fundamentals import FundamentalsView, file_loader, load_policy
+
+    return FundamentalsView(
+        file_loader(config_dir / "fundamentals", user_data_dir / "fundamentals"),
+        load_policy(config_dir / "fundamentals" / "policy.yaml"),
+        research=True,
+    )
+
+
+def _state_columns(strategy: Any) -> list[str]:
+    features = getattr(strategy, "features", None) or ()
+    return sorted(str(c) for c in features if str(c).startswith("st_"))
+
+
+def _frame_bases(frames: dict[str, Any], regime_cfg: Any, strategy: Any) -> dict[str, Any]:
+    """Screener bases of stored 1h frames, BTC as the reference when it is among them."""
+    from trading_system.research.screener.data import bases_from_frames
+
+    reference = "BTC/USDT" if "BTC/USDT" in frames else None
+    return bases_from_frames(frames, regime_cfg, _state_columns(strategy), reference=reference)
+
+
 def _parity_target(args: argparse.Namespace, config_dir: Path) -> _ParityTarget:
     """``--strategy``: the registry module, hashed as ``validate`` reports it. ``--spec``: the
     grammar spec at its default parameters, hashed as the screener registers that variant."""
-    from trading_system.evidence.trials import spec_hash
     from trading_system.research.screener.trials import variant_identity
     from trading_system.strategies.grammar.compile import compile_spec
     from trading_system.strategies.grammar.model import load_spec
-    from trading_system.strategies.registry import load_registry
 
     if args.strategy is not None:
-        registry = load_registry(config_dir / "strategies")
-        if args.strategy not in registry:
-            raise ValueError(f"unknown strategy {args.strategy!r}")
-        item = registry[args.strategy]
-        version = item.definition.version
-        spec = spec_hash(
-            args.strategy, version, item.config_version.config_hash, item.definition.code_hash
-        )
-        return _ParityTarget(
-            args.strategy, version, spec, item.spec, dict(item.params), None, confirmable=True
-        )
+        return _registry_target(config_dir, args.strategy)
     doc = load_spec(args.spec)
     params = {k: float(p.default) for k, p in doc.params.items()}
     grammar = json.loads(doc.model_dump_json())
@@ -1593,15 +1622,10 @@ def _parity_run(
         write_datadir,
     )
     from trading_system.integrations.freqtrade.validation import base_config
-    from trading_system.intelligence.fundamentals import FundamentalsView, file_loader, load_policy
     from trading_system.intelligence.regime.rules import load_regime_config
     from trading_system.intelligence.settings import load_research_settings
     from trading_system.research.screener.costs import PARITY_COSTS
-    from trading_system.research.screener.data import (
-        WARMUP_CANDLES,
-        bases_from_frames,
-        load_frames,
-    )
+    from trading_system.research.screener.data import WARMUP_CANDLES, load_frames
     from trading_system.research.screener.oneslot import one_slot
     from trading_system.research.screener.trials import SCREENER_VERSION
 
@@ -1614,15 +1638,8 @@ def _parity_run(
         raise ValueError(f"pairs {short} have no candles from {first:%Y-%m-%d %H:%M} (warm-up)")
     regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
     settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
-    fundamentals = FundamentalsView(
-        file_loader(config_dir / "fundamentals", args.user_data_dir / "fundamentals"),
-        load_policy(config_dir / "fundamentals" / "policy.yaml"),
-        research=True,
-    )
-    features = getattr(target.strategy, "features", None) or ()
-    state = sorted(str(c) for c in features if str(c).startswith("st_"))
-    reference = "BTC/USDT" if "BTC/USDT" in frames else None
-    bases = bases_from_frames(frames, regime_cfg, state, reference=reference)
+    fundamentals = _fundamentals_view(config_dir, args.user_data_dir)
+    bases = _frame_bases(frames, regime_cfg, target.strategy)
     sim = one_slot(
         bases,
         target.strategy,
@@ -1688,6 +1705,137 @@ def _parity_run(
         )
     )
     return 0 if passed else 1
+
+
+def _research_governance(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``research governance reference | forward``: compute the trades the governance rules
+    are judged on and record them as ``GovernanceEvidence``. Public market data only; no
+    order, no key, no status change. Every refusal exits 1 before anything is recorded."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        run = _reference_run if args.research_governance_command == "reference" else _forward_run
+        record = run(args, store, config_dir, ledger)
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
+        from trading_system.research.governance import EvidenceRefused
+
+        reason = str(exc) if isinstance(exc, EvidenceRefused) else f"{type(exc).__name__}: {exc}"
+        print(json.dumps({"refused": reason}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "kind": record.kind,
+                "spec_hash": record.spec_hash,
+                "trades": len(record.trades),
+                "evidence_id": str(record.id),
+            }
+        )
+    )
+    return 0
+
+
+def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger) -> Any:
+    """The one-slot reference on allowlist ∩ store, from ``--from`` to the in-sample end."""
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research import governance as gov
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.screener.costs import research_costs
+    from trading_system.research.screener.data import load_frames
+    from trading_system.research.screener.trials import in_sample_end
+
+    target = _registry_target(config_dir, args.strategy)
+    gov.check_screenable(target.strategy)
+    first = args.start
+    if first is None:
+        data = load_research_data_config(config_dir / "research" / "data.yaml")
+        history = data.universe.history_from
+        first = datetime(history.year, history.month, history.day, tzinfo=UTC)
+    end = in_sample_end(ledger, args.now)
+    gov.check_reference_range(ledger, first, end, args.now)  # before any data is read
+    frames = load_frames(store, _parity_pairs(args, store, config_dir), first, end)
+    regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+    settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
+    return gov.one_slot_reference(
+        ledger,
+        _frame_bases(frames, regime_cfg, target.strategy),
+        target.key,
+        target.version,
+        target.spec_hash,
+        target.strategy,
+        target.params,
+        start=first,
+        end=end,
+        costs=research_costs(settings),
+        half_spread=settings.half_spread,
+        min_quote_volume_24h=regime_cfg.min_quote_volume_24h,
+        fundamentals=_fundamentals_view(config_dir, args.user_data_dir),
+        now=args.now,
+    )
+
+
+def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger) -> Any:
+    """The forward test of a SUSPENDED strategy on the universe members' candles since its
+    suspension, up to the last whole hour, at the gate's stressed costs."""
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance.states import identity
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research import governance as gov
+    from trading_system.research.screener.costs import research_costs
+    from trading_system.research.screener.data import load_bases
+    from trading_system.research.universe.select import universe_members
+
+    target = _registry_target(config_dir, args.strategy)
+    gov.check_screenable(target.strategy)
+    row, suspended_at = gov.suspension_time(ledger, target.key)
+    if identity(ledger, row) != target.spec_hash:
+        raise gov.EvidenceRefused(
+            f"the registry module of {target.key} is no longer the suspended spec"
+        )
+    end = args.now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    if end <= suspended_at:
+        raise gov.EvidenceRefused(f"no data after the suspension ({suspended_at.isoformat()}) yet")
+    stress = load_gate(config_dir / "intelligence" / "gate.yaml").in_sample
+    fee = float(stress.stress_fee_multiplier)
+    slippage = float(stress.stress_slippage_multiplier)
+    regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+    settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
+    symbols = universe_members(store)
+    if not symbols:
+        raise ValueError("no universe members yet: run research universe first")
+    bases = load_bases(
+        store,
+        symbols,
+        suspended_at,
+        end,
+        args.now,
+        regime_cfg,
+        _state_columns(target.strategy),
+    )
+    return gov.forward_test(
+        ledger,
+        bases,
+        target.key,
+        target.version,
+        target.spec_hash,
+        target.strategy,
+        target.params,
+        suspended_at=suspended_at,
+        end=end,
+        costs=research_costs(settings).stressed(fee, slippage),
+        half_spread=settings.half_spread,
+        fundamentals=_fundamentals_view(config_dir, args.user_data_dir),
+        now=args.now,
+        multipliers={"stress_fee_multiplier": fee, "stress_slippage_multiplier": slippage},
+    )
 
 
 def _research_run(config_dir: Path) -> int:
@@ -1989,6 +2137,28 @@ def main(argv: list[str] | None = None) -> int:
         "check", help="check a local folder as the runner would; exit 1 on any problem"
     )
     icheck.add_argument("dir", type=Path)
+    rgov = research_sub.add_parser(
+        "governance", help="evidence for the governance rules (changes no status)"
+    )
+    rgov_sub = rgov.add_subparsers(dest="research_governance_command", required=True)
+    for name, text in (
+        ("reference", "record the one-slot reference on the allowlisted pairs (in-sample)"),
+        ("forward", "record the forward test of a SUSPENDED strategy since its suspension"),
+    ):
+        cmd = rgov_sub.add_parser(name, help=text)
+        cmd.add_argument("--strategy", required=True, help="registry strategy key")
+        if name == "reference":
+            cmd.add_argument(
+                "--from",
+                dest="start",
+                type=_yyyymmdd,
+                default=None,
+                help="YYYYMMDD (default: universe history_from)",
+            )
+            cmd.set_defaults(pairs=None)  # the whole allowlist, as the dry-run trades
+        cmd.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
+        cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+        cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     par = research_sub.add_parser(
         "parity",
         help="screener vs Freqtrade on the same candles; records a parity check (gate item 6)",

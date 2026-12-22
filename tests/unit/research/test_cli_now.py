@@ -18,6 +18,8 @@ COMMANDS = {
     "parity": ["research", "parity", "--spec", "spec.json", "--from", "20240101", "--to",
                "20240201"],
     "inbox pull": ["research", "inbox", "pull"],
+    "governance reference": ["research", "governance", "reference", "--strategy", "x"],
+    "governance forward": ["research", "governance", "forward", "--strategy", "x"],
 }  # fmt: skip
 
 
@@ -62,7 +64,10 @@ def test_naive_future_now_is_refused(capsys: Any, tmp_path: Path, no_ledger: lis
     assert code == 1 and "timezone" in out["error"] and no_ledger == []
 
 
-@pytest.mark.parametrize("name", ["screen run", "screen bench", "parity"])
+@pytest.mark.parametrize(
+    "name",
+    ["screen run", "screen bench", "parity", "governance reference", "governance forward"],
+)
 def test_past_aware_now_passes_the_clock_check(
     name: str, tmp_path: Path, capsys: Any, no_ledger: list[int]
 ) -> None:
