@@ -55,7 +55,7 @@ def _report() -> dict[str, Any]:
         for i in range(40)
     ]
     return {
-        "schema": 2,
+        "schema": 3,
         "strategy": "trend-pullback",
         "version": "1.0.0",
         "config_hash": H,
@@ -68,7 +68,7 @@ def _report() -> dict[str, Any]:
             {"params": p, "bound": 0.2}
             for p in perturbations(PARAMS, float(CFG.robustness.perturbation))
         ],
-        "one_slot": {"max_drawdown": 0.01, "trades": 40},
+        "one_slot": {"max_drawdown": 0.01, "typical_year_drawdown": 0.01, "trades": 40},
     }
 
 
@@ -181,7 +181,7 @@ def _screen_world(tmp_path: Path, ledger_url: str, monkeypatch: pytest.MonkeyPat
     for week in range(3):
         save_week(store, (start + timedelta(days=7 * week)).date(), ["ETHUSDT"])
     engine = make_engine(ledger_url)
-    anchor_end(Ledger(engine), datetime(2025, 9, 1, 12, tzinfo=UTC))  # holdout from 2025-03-03
+    anchor_end(Ledger(engine), datetime(2026, 3, 2, 12, tzinfo=UTC))  # holdout from 2025-03-03
     engine.dispose()
     monkeypatch.setenv("DATABASE_URL", ledger_url)
     monkeypatch.chdir(tmp_path)
@@ -199,7 +199,7 @@ def test_screen_run_cli_registers_trials(
     spec.write_text(library()["vol-breakout"].model_dump_json())
     argv = [
         "research", "screen", "run", "--spec", str(spec), "--from", "2025-01-06",
-        "--root", str(root), "--now", "2025-09-01T12:00:00+00:00",
+        "--root", str(root), "--now", "2026-03-02T12:00:00+00:00",
     ]  # fmt: skip
     code = cli.main(argv)
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
@@ -229,7 +229,7 @@ def test_screen_run_cli_refuses_range_into_holdout(
     spec.write_text(library()["vol-breakout"].model_dump_json())
     code = cli.main(
         ["research", "screen", "run", "--spec", str(spec), "--from", "2025-04-01",
-         "--root", str(root), "--now", "2025-09-01T12:00:00+00:00"]
+         "--root", str(root), "--now", "2026-03-02T12:00:00+00:00"]
     )  # fmt: skip
     assert code == 1
     assert "not before the in-sample end" in json.loads(capsys.readouterr().out)["error"]
@@ -245,7 +245,7 @@ def test_screen_run_cli_refuses_calendar_features(
     spec.write_text(json.dumps(data))
     code = cli.main(
         ["research", "screen", "run", "--spec", str(spec), "--from", "2025-01-06",
-         "--root", str(root), "--now", "2025-09-01T12:00:00+00:00"]
+         "--root", str(root), "--now", "2026-03-02T12:00:00+00:00"]
     )  # fmt: skip
     assert code == 1
     error = json.loads(capsys.readouterr().out)["error"]
@@ -281,7 +281,7 @@ def test_parity_cli_refuses_without_anchor(
     code = cli.main(
         ["research", "parity", "--spec", str(spec), "--from", "20250101", "--to", "20250301",
          "--root", str(tmp_path / "md"), "--out", str(tmp_path / "reports"),
-         "--now", "2025-09-01T12:00:00+00:00"]
+         "--now", "2026-03-02T12:00:00+00:00"]
     )  # fmt: skip
     assert code == 1
     assert "no holdout anchor recorded yet" in json.loads(capsys.readouterr().out)["error"]

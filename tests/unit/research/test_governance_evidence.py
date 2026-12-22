@@ -52,7 +52,7 @@ H = sk.H
 TIME_ONLY = [{"block": "time_stop", "args": {"hours": "$max_hours"}}]
 STOP = (98.0, None)
 SPEC = "d" * 64
-NOW = datetime(2025, 9, 1, 12, tzinfo=UTC)  # anchor: holdout window starts 2025-03-03
+NOW = datetime(2026, 3, 2, 12, tzinfo=UTC)  # anchor: holdout window starts 2025-03-03
 LIMIT = datetime(2025, 3, 3, tzinfo=UTC)
 N = 120
 

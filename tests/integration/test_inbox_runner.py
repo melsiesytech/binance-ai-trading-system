@@ -31,7 +31,7 @@ from trading_system.strategies.grammar.model import family_key, library
 
 ROOT = Path(__file__).resolve().parents[2]
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-NOW = datetime(2025, 9, 1, 12, tzinfo=UTC)  # holdout from 2025-03-03
+NOW = datetime(2026, 3, 2, 12, tzinfo=UTC)  # holdout from 2025-03-03
 START = datetime(2025, 1, 6, tzinfo=UTC)
 
 
@@ -378,7 +378,7 @@ def test_process_function_with_real_screen_fn(
         ledger, store, ROOT / "config", tmp_path / "reports", START.date(), clock=lambda: NOW
     )
     report = process(ledger, pull(cfg), cfg, screen, NOW)
-    assert len(report.screened) == 5 and date(2025, 9, 1) == report.at.date()
+    assert len(report.screened) == 5 and date(2026, 3, 2) == report.at.date()
     git(repo, "status")  # the origin stays untouched by the runner
 
 

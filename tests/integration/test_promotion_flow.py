@@ -192,10 +192,10 @@ def _rows(n: int, start: datetime, step_hours: float) -> list[dict[str, Any]]:
 
 
 def write_report(tmp_path: Path, **over: Any) -> Path:
-    """A schema-2 report whose raw trades pass the evidence gate."""
-    base = _rows(400, datetime(2023, 1, 2, 9, tzinfo=UTC), 60.0)
+    """A schema-3 report whose raw trades pass the evidence gate."""
+    base = _rows(600, datetime(2023, 1, 2, 9, tzinfo=UTC), 40.0)
     r: dict[str, Any] = {
-        "schema": 2,
+        "schema": 3,
         "strategy": "trend-pullback",
         "version": ITEM.definition.version,
         "config_hash": ITEM.config_version.config_hash,
@@ -210,7 +210,7 @@ def write_report(tmp_path: Path, **over: Any) -> Path:
         "daily_r_path": str(tmp_path / "daily.csv"),
         "daily_r_sha256": "f" * 64,
         "perturbations": PERTURBATIONS,
-        "one_slot": {"max_drawdown": 0.02, "trades": 400},
+        "one_slot": {"max_drawdown": 0.02, "typical_year_drawdown": 0.02, "trades": 600},
         "gate_v2": {"verdict": "PASS", "checks": []},
         "holdout": {
             "label": "holdout (first use)",
@@ -311,7 +311,7 @@ def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
     with pytest.raises(pr.PromotionRefused, match="500 characters"):
         promote(ledger, report, "x" * 501, APPROVED, T0 + 2 * S)
     legacy = write_report(tmp_path, schema=None)
-    with pytest.raises(pr.PromotionRefused, match=r"predates the Phase 8 gate \(schema 1\)"):
+    with pytest.raises(pr.PromotionRefused, match=r"predates the current gate \(schema 3\)"):
         promote(ledger, legacy, "old report", APPROVED, T0 + 2 * S)
     report = write_report(tmp_path)
     row = promote(ledger, report, "holdout passed", APPROVED, T0 + 2 * S)
@@ -324,7 +324,7 @@ def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
     ev = pr.evidence_for(ledger, [row])
     assert ev.basis == CELLS_BASIS
     low = ev.lookup("trend-pullback", RegimeLabel.TREND_UP, RegimeLabel.LOW_VOLATILITY)
-    assert low is not None and low.trades == 200  # in-sample stressed cells, not the holdout
+    assert low is not None and low.trades == 300  # in-sample stressed cells, not the holdout
     assert low.lower_bound_r == event.payload["cells"][0]["lower_bound_r"]
 
     suspended = demote(ledger, "SUSPENDED", "drift", T0 + 3 * S)
@@ -382,8 +382,8 @@ def test_paper_strategy_is_eligible_and_ranked(ledger: Ledger, tmp_path: Path) -
     entries = pr.evidence_for(ledger, [row]).entries
     assert {e.strategy_key for e in entries} == {"trend-pullback"}
     assert [(e.volatility, e.trades) for e in entries] == [
-        (RegimeLabel.HIGH_VOLATILITY, 200),
-        (RegimeLabel.LOW_VOLATILITY, 200),
+        (RegimeLabel.HIGH_VOLATILITY, 300),
+        (RegimeLabel.LOW_VOLATILITY, 300),
     ]
     assert pr.promoted_at(ledger, row) == T0 + S
 

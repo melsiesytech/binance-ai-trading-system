@@ -2,14 +2,15 @@
 
 A model is a trade filter. It raises a walk-forward fold when the out-of-sample expectancy
 lower bound of the trades it keeps is above the bound of the trades it is compared with. A
-rung of the ladder is adopted when it raises enough folds. Pure: no ledger, no market data;
-only ``write_adoption`` touches the disk."""
+rung of the ladder is adopted when it raises enough folds and, over all folds together, the
+trades it keeps beat the compared ones at ``pooled_confidence`` (D-92). Pure: no ledger, no market
+data; only ``write_adoption`` touches the disk."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,12 @@ from typing import Any
 import numpy as np
 
 from trading_system.domain.models import RUNGS
-from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
+from trading_system.evidence.stats import (
+    Insufficient,
+    TradeR,
+    expectancy_difference_lower_bound,
+    expectancy_lower_bound,
+)
 from trading_system.governance.rules import AdoptionCalibrationTargets, GovernanceRules, ModelRule
 
 _T0 = datetime(2000, 1, 3, tzinfo=UTC)  # a Monday, so a fold covers whole calendar weeks
@@ -38,6 +44,8 @@ class AdoptionResult:
     folds: dict[str, list[FoldResult]]
     adopted: str
     reasons: list[str]
+    # per judged rung: lower bound of kept minus compared mean R over all folds, None without one
+    pooled: dict[str, float | None] = field(default_factory=dict)
 
 
 def fold_raised(
@@ -66,6 +74,22 @@ def fold_raised(
     return FoldResult(fold, len(model), len(baseline), ours, theirs, raised)
 
 
+def pooled_gain(
+    model: Sequence[TradeR], baseline: Sequence[TradeR], rule: ModelRule
+) -> float | None:
+    """Lower bound of the gain in mean R over all folds together, or None if undefined."""
+    try:
+        return expectancy_difference_lower_bound(
+            model,
+            baseline,
+            float(rule.pooled_confidence),
+            n_boot=rule.bootstrap_samples,
+            seed=[rule.seed, rule.folds + 1],  # folds use [seed, 1..folds]
+        )
+    except Insufficient:
+        return None
+
+
 def ladder_decision(folds: Sequence[Mapping[str, Any]], rule: ModelRule) -> AdoptionResult:
     """Judge each rung of ``ModelAdoption.folds``, lowest first, against the highest rung below
     it that was adopted (the rules keep every trade)."""
@@ -75,11 +99,14 @@ def ladder_decision(folds: Sequence[Mapping[str, Any]], rule: ModelRule) -> Adop
     present = {rung for fold in folds for trade in fold["trades"] for rung in trade["kept"]}
     results: dict[str, list[FoldResult]] = {}
     reasons: list[str] = []
+    pooled: dict[str, float | None] = {}
     adopted = RUNGS[0]
     for rung in RUNGS[1:]:
         if rung not in present:
             continue
         judged = []
+        all_model: list[TradeR] = []
+        all_baseline: list[TradeR] = []
         for fold in folds:
             model: list[TradeR] = []
             baseline: list[TradeR] = []
@@ -91,15 +118,20 @@ def ladder_decision(folds: Sequence[Mapping[str, Any]], rule: ModelRule) -> Adop
                 if adopted == RUNGS[0] or row["kept"][adopted]:
                     baseline.append(trade)
             judged.append(fold_raised(fold["fold"], model, baseline, rule))
+            all_model += model
+            all_baseline += baseline
         results[rung] = judged
         count = sum(f.raised for f in judged)
+        gain = pooled[rung] = pooled_gain(all_model, all_baseline, rule)
+        shown = "none" if gain is None else f"{gain:.4f}"
         reasons.append(
             f"{rung} against {adopted}: raised {count} of {rule.folds} folds, needs "
-            f"{rule.min_folds_improved}"
+            f"{rule.min_folds_improved}; pooled gain at {rule.pooled_confidence}: {shown} R, "
+            "needs above 0"
         )
-        if count >= rule.min_folds_improved:
+        if count >= rule.min_folds_improved and gain is not None and gain > 0:
             adopted = rung
-    return AdoptionResult(results, adopted, reasons)
+    return AdoptionResult(results, adopted, reasons, pooled)
 
 
 @dataclass(frozen=True)

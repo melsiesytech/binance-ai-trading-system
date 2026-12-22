@@ -34,10 +34,10 @@ def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _cheap(gate: Path, *, runs: int, max_null: int, min_power: int) -> None:
     """Fewer bootstrap samples and run targets (tests only); comments stay."""
     text = gate.read_text().replace("samples: 10000", "samples: 200")
-    text = text.replace("  runs: 100", f"  runs: {runs}")
-    text = text.replace("max_null_passes: 5", f"max_null_passes: {max_null}")
-    text = text.replace("max_null_clustered_passes: 5", f"max_null_clustered_passes: {max_null}")
-    text = text.replace("min_power_passes: 80", f"min_power_passes: {min_power}")
+    text = text.replace("  runs: 1000", f"  runs: {runs}")
+    text = text.replace("max_null_passes: 50", f"max_null_passes: {max_null}")
+    text = text.replace("max_null_clustered_passes: 50", f"max_null_clustered_passes: {max_null}")
+    text = text.replace("min_power_passes: 800", f"min_power_passes: {min_power}")
     gate.write_text(text)
 
 
@@ -51,7 +51,7 @@ def test_cli_calibrate_writes_report(
     config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     gate = config_dir / "intelligence/gate.yaml"
-    _cheap(gate, runs=2, max_null=5, min_power=2)  # 2 of 2 planted-edge passes: unreachable
+    _cheap(gate, runs=2, max_null=5, min_power=3)  # 3 passes in 2 runs: unreachable
     before = gate.read_text()
     out = tmp_path / "cal"
     assert main(["evidence", "calibrate", "--out", str(out), "--seed", "3"]) == 1
@@ -139,7 +139,7 @@ def test_cli_sign_refused_without_calibration(
     result = tmp_path / "result.json"
     sha = load_gate(gate).thresholds_sha256()
     counts = {"null_single_pass": 0, "null_best_of_50_pass": 0, "null_clustered_pass": 0}
-    body = {"passed": True, "thresholds_sha256": sha, "runs": 100, "power_pass": 100} | counts
+    body = {"passed": True, "thresholds_sha256": sha, "runs": 1000, "power_pass": 1000} | counts
     result.write_text(json.dumps(body))
     assert main(["evidence", "sign", "--result", str(result)]) == 1
     assert "calibration_sha256" in json.loads(capsys.readouterr().out)["refused"]

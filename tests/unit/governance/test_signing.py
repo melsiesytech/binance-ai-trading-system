@@ -96,8 +96,8 @@ def _calibrate(config_dir: Path, out: Path) -> Path:
         null_single_pass=0,
         null_best_of_50_pass=0,
         null_clustered_pass=0,
-        power_pass=90,
-        runs=100,
+        power_pass=900,
+        runs=1000,
         thresholds_sha256=gate.thresholds_sha256(),
         risk_max_drawdown=str(RISK.max_drawdown),
         risk_per_trade=str(RISK.risk_per_trade),
@@ -137,9 +137,8 @@ def _refused(config_dir: Path, book: Path, calibration: Path | None, ledger: Led
 
 def test_sign_refused_today(config_dir: Path, ledger: Ledger, tmp_path: Path) -> None:
     book = _book(config_dir, None, tmp_path / "RULEBOOK.md")
-    assert _refused(config_dir, book, None, ledger) == [  # the averaged replay passes (D-82)
+    assert _refused(config_dir, book, None, ledger) == [  # replay (D-82) and adoption (D-92) pass
         EVIDENCE + "gate_calibration: missing",
-        EVIDENCE + "model_adoption_calibration: failing",
     ]
 
 
@@ -154,7 +153,7 @@ def test_sign_refused_when_rulebook_stale(
 
 def test_sign_lists_every_reason(config_dir: Path, ledger: Ledger, tmp_path: Path) -> None:
     reasons = _refused(config_dir, tmp_path / "absent.md", None, ledger)
-    assert reasons[0] == STALE and len(reasons) == 3
+    assert reasons[0] == STALE and len(reasons) == 2
 
 
 def _failing(rules: gr.GovernanceRules) -> AveragedReplay:
@@ -174,7 +173,6 @@ def test_sign_refused_when_replay_fails(
     book = _book(config_dir, calibration, tmp_path / "RULEBOOK.md")
     assert _refused(config_dir, book, calibration, ledger) == [
         EVIDENCE + "governance_replay: failing",
-        EVIDENCE + "model_adoption_calibration: failing",
     ]
 
 

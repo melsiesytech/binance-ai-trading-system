@@ -90,8 +90,8 @@ def _calibration_file(tmp_path: Path, gate: GateConfig, **changes: Any) -> tuple
         "null_single_pass": 0,
         "null_best_of_50_pass": 0,
         "null_clustered_pass": 0,
-        "power_pass": 90,
-        "runs": 100,
+        "power_pass": 900,
+        "runs": 1000,
         "thresholds_sha256": gate.thresholds_sha256(),
         "risk_max_drawdown": str(RISK.max_drawdown),
         "risk_per_trade": str(RISK.risk_per_trade),
@@ -238,10 +238,10 @@ def test_calibration_not_recorded_in_gate_fails(gate: GateConfig, tmp_path: Path
 
 
 def test_calibration_targets_recomputed(gate: GateConfig, tmp_path: Path) -> None:
-    path, calibrated = _calibration_file(tmp_path, gate, power_pass=23)
+    path, calibrated = _calibration_file(tmp_path, gate, power_pass=230)
     item = _calibration(path, calibrated)
     assert item.status == "failing"
-    assert item.lines == ["power: 23 of 100 passed, at least 80/100"]
+    assert item.lines == ["power: 230 of 1000 passed, at least 800/1000"]
 
 
 @pytest.mark.parametrize("content", ["not json", "[]", '{"passed": true}'])
@@ -315,7 +315,7 @@ def test_rulebook_every_leaf_has_text() -> None:
     documented = {path for source, path in _shipped() if source == "governance"}
     texts = {rule.path for rule in rb.RULES if rule.source == "governance"}
     new = {p for p in documented if p.startswith(("regime_cells.", "models."))}
-    assert len(new) == 2 + 8 + 11 and new <= texts
+    assert len(new) == 2 + 9 + 11 and new <= texts
     assert all("6.6" in r.rationale for r in rb.RULES if r.path in new)
 
 
@@ -355,11 +355,11 @@ def test_adoption_evidence_fails(
     assert item.status == "failing" and line in item.lines
 
 
-def test_shipped_rules_adoption_evidence_fails(
+def test_shipped_rules_adoption_evidence_passes(
     rules: GovernanceRules, adopted: ad.AdoptionCalibration
 ) -> None:
     item = rb.adoption_evidence(adopted, rules)
-    assert item.status == "failing" and "null adoptions 20 > 5" in item.lines
+    assert item.status == "passing"
 
 
 def test_rulebook_without_model_sections(rules: GovernanceRules, gate: GateConfig) -> None:

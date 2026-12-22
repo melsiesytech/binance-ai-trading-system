@@ -4,8 +4,10 @@ The window is the most recent ``span`` of data before a fixed anchor, rolled for
 whole quarters (``roll``) as time passes. The anchor is recorded once in the ledger as a
 ``holdout.anchored`` system event, so the window cannot be moved by re-running anything.
 A strategy specification (spec hash) gets at most one granted access, ever; a window gets
-at most ``max_per_window`` granted accesses across all specs. Every request, granted or
-refused, is an append-only ``HoldoutAccess`` row."""
+at most ``max_per_window`` granted accesses across all specs. A strategy whose own
+selecting (in-sample) trials used data inside the window is refused until the window has
+rolled past them; an earlier version's holdout look does not count (D-97). Every request,
+granted or refused, is an append-only ``HoldoutAccess`` row."""
 
 from __future__ import annotations
 
@@ -15,14 +17,17 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from trading_system.domain.events import SystemEvent
-from trading_system.domain.research import HoldoutAccess
+from trading_system.domain.research import HoldoutAccess, ResearchTrial
 from trading_system.evidence.trials import spec_hash
 from trading_system.persistence.ledger import Ledger
 
 ANCHOR_KIND = "holdout.anchored"
 LEGACY_CODE_HASH = "legacy"
 LEGACY_REASON = "imported from holdout-log.jsonl"
-SPAN = timedelta(days=182)
+# The one holdout length for validate, the screener, model training and governance: gate.yaml
+# must name the same values (gate.HoldoutGate refuses others), or research would read holdout
+# data. Four rolls of 91 days, about 12 months (D-42).
+SPAN = timedelta(days=364)
 ROLL = timedelta(days=91)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -87,9 +92,35 @@ def _granted(ledger: Ledger) -> list[HoldoutAccess]:
     return ledger.recorded_since(HoldoutAccess, _EPOCH, granted=True)
 
 
-def refusal_reason(ledger: Ledger, spec: str, window: HoldoutWindow, max_per_window: int) -> str:
+def _used_inside(
+    ledger: Ledger, spec: str, strategy_key: str | None, window: HoldoutWindow
+) -> ResearchTrial | None:
+    """A selecting trial of the spec, or of any version of the strategy, whose data reach into
+    ``window``: for that strategy the window is not unseen data (it happened when the window
+    was lengthened, D-42). Time cures it: the window rolls past the trial's data."""
+    trials = ledger.recorded_since(ResearchTrial, _EPOCH, selecting=True)
+    return next(
+        (
+            t
+            for t in trials
+            if t.data_to > window.start
+            and t.data_from < window.end
+            and (t.spec_hash == spec or t.strategy_key == strategy_key)
+        ),
+        None,
+    )
+
+
+def refusal_reason(
+    ledger: Ledger,
+    spec: str,
+    window: HoldoutWindow,
+    max_per_window: int,
+    strategy_key: str | None = None,
+) -> str:
     """Why ``request_access`` would refuse ``spec`` now, or "" if it would grant. Reads
-    only; records nothing (a caller may check before expensive work, then request)."""
+    only; records nothing (a caller may check before expensive work, then request).
+    ``strategy_key`` also counts earlier trials of the strategy's other versions."""
     granted = _granted(ledger)
     reason = ""
     previous = next((a for a in granted if a.spec_hash == spec), None)
@@ -97,6 +128,12 @@ def refusal_reason(ledger: Ledger, spec: str, window: HoldoutWindow, max_per_win
         reason = (
             f"refused: spec {spec[:12]} already used the holdout "
             f"({previous.recorded_at.isoformat()}); one access per spec"
+        )
+    elif (seen := _used_inside(ledger, spec, strategy_key, window)) is not None:
+        reason = (
+            f"refused: {seen.strategy_key} already used data inside the holdout window (a "
+            f"trial up to {seen.data_to.date()}, the window starts {window.start.date()}); "
+            "wait until the window has rolled past it"
         )
     else:
         # overlapping windows share data, so they share the budget: editing span or roll
@@ -113,11 +150,16 @@ def refusal_reason(ledger: Ledger, spec: str, window: HoldoutWindow, max_per_win
 
 
 def request_access(
-    ledger: Ledger, spec: str, window: HoldoutWindow, now: datetime, max_per_window: int
+    ledger: Ledger,
+    spec: str,
+    window: HoldoutWindow,
+    now: datetime,
+    max_per_window: int,
+    strategy_key: str | None = None,
 ) -> HoldoutAccess:
     """Grant or refuse one look at ``window`` for ``spec``. Both outcomes are recorded;
     a refusal raises ``HoldoutRefused`` after it is recorded."""
-    reason = refusal_reason(ledger, spec, window, max_per_window)
+    reason = refusal_reason(ledger, spec, window, max_per_window, strategy_key)
     access = HoldoutAccess(
         recorded_at=now,
         spec_hash=spec,

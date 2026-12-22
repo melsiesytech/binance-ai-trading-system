@@ -1,4 +1,4 @@
-"""Gate inputs from a schema-2 validation report and the trial registry.
+"""Gate inputs from a schema-3 validation report and the trial registry.
 
 Used by ``validate`` (to fill the report's ``gate_v2``) and by ``strategy promote`` (which
 recomputes the gate from the report's raw per-trade R and the ledger, never trusting
@@ -34,8 +34,8 @@ from trading_system.evidence.stats import TradeR, daily_r
 from trading_system.evidence.trials import family_of, selecting_trials, spec_hash
 from trading_system.persistence.ledger import Ledger
 
-SCHEMA = 2
-LEGACY_REPORT = "report predates the Phase 8 gate (schema 1)"
+SCHEMA = 3  # 3: one_slot carries typical_year_drawdown (D-42)
+LEGACY_REPORT = "report predates the current gate (schema 3): run validate again"
 PHASE_11 = "system comparison with PAPER strategies is not built (D-44)"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -61,13 +61,18 @@ def perturbations(params: Mapping[str, float], size: float) -> list[dict[str, fl
 
 
 def window_bounds(start: datetime, end: datetime, months: int) -> list[tuple[datetime, datetime]]:
-    """Consecutive calendar windows of ``months`` months over [start, end); the last one
-    ends at ``end``."""
-    out = []
+    """Consecutive calendar windows of ``months`` months over [start, end). A leftover shorter
+    than a full window joins the window before it (D-42): a few days are not a period of their
+    own, and an empty one would count as not positive. A range shorter than one window is one
+    window."""
+    out: list[tuple[datetime, datetime]] = []
     lo = start
     while lo < end:
-        hi = min((pd.Timestamp(lo) + pd.DateOffset(months=months)).to_pydatetime(), end)
-        out.append((lo, hi))
+        hi = (pd.Timestamp(lo) + pd.DateOffset(months=months)).to_pydatetime()
+        if hi > end and out:
+            out[-1] = (out[-1][0], end)
+        else:
+            out.append((lo, min(hi, end)))
         lo = hi
     return out
 
@@ -316,9 +321,12 @@ def gate_inputs_from(
         every[str(trial.id)] = series
         if trial.family in families:
             family[str(trial.id)] = series
-    drawdown = float(report["one_slot"]["max_drawdown"])
-    if not (math.isfinite(drawdown) and drawdown >= 0.0):
-        raise ValueError(f"one-slot max_drawdown must be a positive fraction, got {drawdown}")
+    drawdowns = {
+        name: float(report["one_slot"][name]) for name in ("max_drawdown", "typical_year_drawdown")
+    }
+    for name, value in drawdowns.items():
+        if not (math.isfinite(value) and value >= 0.0):
+            raise ValueError(f"one-slot {name} must be a positive fraction, got {value}")
     perturbation_bounds = [float("nan") if p["bound"] is None else float(p["bound"]) for p in rows]
     family_daily = _frame(family)
     return GateInputs(
@@ -331,7 +339,7 @@ def gate_inputs_from(
         family_daily=family_daily,
         all_selecting_daily=_frame(every),
         family_size=family_daily.shape[1],
-        one_slot=OneSlotResult(trades=stressed, max_drawdown=drawdown),
+        one_slot=OneSlotResult(trades=stressed, **drawdowns),
         baseline=None,
         missing_r_share=float(report["missing_r_share"]),
         extra_independent_trials=extra,

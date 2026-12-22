@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from trading_system.evidence import Insufficient, TradeR, daily_r, expectancy_lower_bound, stats
+from trading_system.evidence.stats import expectancy_difference_lower_bound, typical_year_drawdown
 
 MONDAY = datetime(2026, 1, 5, 12, tzinfo=UTC)
 
@@ -73,3 +74,77 @@ def test_daily_r_zero_fills() -> None:
     assert list(s.values) == [1.5, 0.0, 0.0, -1.0, 0.0]
     assert s.index[0].isoformat().startswith("2026-01-01")
     assert len(s) == 5
+
+
+def test_difference_bound_of_identical_sides_is_zero() -> None:
+    trades = _weekly([1.0, -1.0, 2.0, 0.5, -0.5] * 4, per_week=2)
+    assert expectancy_difference_lower_bound(trades, trades, 0.99, n_boot=500) == 0.0
+
+
+def test_difference_bound_shows_a_gain_and_is_deterministic() -> None:
+    base = [t for i in range(20) for t in (_weekly([2.0] * 20)[i], _weekly([-1.0] * 20)[i])]
+    kept = [t for t in base if t.r > 0]
+    bound = expectancy_difference_lower_bound(kept, base, 0.99, n_boot=500, seed=[0, 5])
+    assert bound == pytest.approx(1.5)  # every week: 2 against 0.5
+    assert bound == expectancy_difference_lower_bound(kept, base, 0.99, n_boot=500, seed=[0, 5])
+    assert expectancy_difference_lower_bound(base, kept, 0.99, n_boot=500) < 0
+
+
+def test_difference_bound_insufficient() -> None:
+    base = _weekly([1.0] * 100)
+    for kept in ([], base[:1], base[:2]):  # none, one week, and two weeks often not drawn
+        with pytest.raises(Insufficient):
+            expectancy_difference_lower_bound(kept, base, 0.99, n_boot=500)
+
+
+def _dips(months: int, dips: list[int]) -> tuple[list[datetime], list[float]]:
+    """Monthly closes at equity 100; in the listed months it is 90, back at 100 a month later."""
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    closes = [start + timedelta(days=30 * m + 15) for m in range(months)]
+    return closes, [90.0 if m in dips else 100.0 for m in range(months)]
+
+
+def _typical(months: int, dips: list[int]) -> float:
+    closes, equity = _dips(months, dips)
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    return typical_year_drawdown(closes, equity, 100.0, start, start + timedelta(days=30 * months))
+
+
+def test_typical_year_drawdown_is_the_median_year() -> None:
+    assert _typical(24, [3]) == 0.0  # only the first few 12-month windows contain the dip
+    assert _typical(24, list(range(2, 24, 3))) == pytest.approx(0.10)  # every window has one
+
+
+def test_typical_year_drawdown_under_a_year_is_the_plain_drawdown() -> None:
+    assert _typical(6, [2]) == pytest.approx(0.10)
+    assert _typical(6, []) == 0.0
+
+
+def test_typical_year_drawdown_without_trades_is_zero() -> None:
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    assert typical_year_drawdown([], [], 100.0, start, start + timedelta(days=900)) == 0.0
+
+
+def test_typical_year_drawdown_window_opens_at_the_current_equity() -> None:
+    """Equity falls from 100 to 80 at once, then to 72 every year: windows that open at 80
+    measure 10% from there, not 28% from the old peak."""
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    closes = [start + timedelta(days=d) for d in range(5, 1500, 20)]
+    equity = [72.0 if i % 9 == 8 else 80.0 for i in range(len(closes))]
+    end = start + timedelta(days=1500)
+    assert typical_year_drawdown(closes, equity, 100.0, start, end) == pytest.approx(0.10)
+
+
+def test_typical_year_drawdown_includes_the_last_days() -> None:
+    """393 days hold one 30-day step; the losses fall after the first 365 days."""
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    closes = [start + timedelta(days=d) for d in (10, 366, 390)]
+    end = start + timedelta(days=393)
+    got = typical_year_drawdown(closes, [100.0, 90.0, 80.0], 100.0, start, end)
+    assert got == pytest.approx(0.10)  # median of 0 (first 365 days) and 0.20 (last 365)
+
+
+def test_typical_year_drawdown_counts_a_loss_on_the_start_equity() -> None:
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    got = typical_year_drawdown([start], [95.0], 100.0, start, start + timedelta(days=100))
+    assert got == pytest.approx(0.05)

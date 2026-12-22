@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from trading_system.domain.events import SystemEvent
-from trading_system.domain.research import HoldoutAccess
+from trading_system.domain.research import HoldoutAccess, ResearchTrial
 from trading_system.evidence.gate import GateConfig, load_gate
 from trading_system.evidence.holdout import (
     HoldoutRefused,
@@ -25,9 +25,11 @@ from trading_system.evidence.holdout import (
     request_access,
 )
 from trading_system.evidence.trials import spec_hash
+from trading_system.governance.models import _in_sample_end
 from trading_system.integrations.freqtrade import validation as v
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
+from trading_system.research.screener.trials import in_sample_end
 from trading_system.strategies.registry import load_registry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,7 +37,7 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 NOW = datetime(2026, 12, 12, 15, 30, tzinfo=UTC)
 DAY = datetime(2026, 12, 12, tzinfo=UTC)
 H = "a" * 64
-SPAN = timedelta(days=182)
+SPAN = timedelta(days=364)
 ROLL = timedelta(days=91)
 
 
@@ -61,8 +63,8 @@ def _accesses(ledger: Ledger) -> list[HoldoutAccess]:
 
 def test_window_uses_gate_span_and_roll(gate: GateConfig) -> None:
     w = current_window(DAY, NOW)
-    assert w == HoldoutWindow(start=DAY - timedelta(days=182), end=DAY)
-    assert gate.holdout.span_days == 182 and gate.holdout.roll_days == 91
+    assert w == HoldoutWindow(start=DAY - SPAN, end=DAY)
+    assert gate.holdout.span_days == 364 and gate.holdout.roll_days == 91
     w2 = current_window(DAY, NOW, timedelta(days=7), timedelta(days=3))
     assert w2 == HoldoutWindow(start=DAY - timedelta(days=7), end=DAY)
 
@@ -72,7 +74,7 @@ def test_window_rolls_quarterly(ledger: Ledger) -> None:
     assert current_window(DAY, DAY + timedelta(days=90)) == window
     later = current_window(DAY, DAY + timedelta(days=92))
     assert later.end == DAY + timedelta(days=91)
-    assert later.start == later.end - timedelta(days=182)
+    assert later.start == later.end - SPAN
     assert current_window(DAY, DAY + timedelta(days=200)).end == DAY + timedelta(days=182)
     for n in range(10):
         request_access(ledger, _spec(n), window, NOW, max_per_window=10)
@@ -82,8 +84,8 @@ def test_window_rolls_quarterly(ledger: Ledger) -> None:
     with pytest.raises(HoldoutRefused):
         request_access(ledger, _spec(11), later, DAY + timedelta(days=92), max_per_window=10)
     # a window that no longer overlaps starts a fresh budget
-    clear = current_window(DAY, DAY + timedelta(days=200))
-    granted = request_access(ledger, _spec(12), clear, DAY + timedelta(days=200), max_per_window=10)
+    clear = current_window(DAY, DAY + timedelta(days=400))
+    granted = request_access(ledger, _spec(12), clear, DAY + timedelta(days=400), max_per_window=10)
     assert granted.granted and granted.window_end == clear.end
 
 
@@ -91,7 +93,7 @@ def test_overlapping_window_shares_the_budget(ledger: Ledger) -> None:
     window = current_window(DAY, NOW)
     for n in range(10):
         request_access(ledger, _spec(n), window, NOW, max_per_window=10)
-    wider = current_window(DAY, NOW, timedelta(days=183), ROLL)  # span edited in gate.yaml
+    wider = current_window(DAY, NOW, timedelta(days=365), ROLL)
     assert wider != window
     with pytest.raises(HoldoutRefused, match="window"):
         request_access(ledger, _spec(10), wider, NOW, max_per_window=10)
@@ -171,12 +173,61 @@ def test_legacy_log_imported(ledger: Ledger, tmp_path: Path) -> None:
     # no anchor before: anchored at the earliest access, day-truncated
     anchor = datetime(2026, 6, 2, tzinfo=UTC)
     assert anchor_end(ledger, NOW) == anchor
-    assert (rows[0].window_start, rows[0].window_end) == (anchor - timedelta(days=182), anchor)
+    assert (rows[0].window_start, rows[0].window_end) == (anchor - SPAN, anchor)
     second = current_window(anchor, datetime(2026, 12, 1, 9, tzinfo=UTC))
     assert (rows[1].window_start, rows[1].window_end) == (second.start, second.end)
     # an imported spec cannot be granted again
     with pytest.raises(HoldoutRefused):
         request_access(ledger, rows[0].spec_hash, second, NOW, max_per_window=10)
+
+
+def _used(spec: str, data_to: datetime, **changes: Any) -> ResearchTrial:
+    fields: dict[str, Any] = {
+        "recorded_at": NOW,
+        "spec_hash": spec,
+        "strategy_key": "s1",
+        "version": "1.0.0",
+        "config_hash": H,
+        "family": "fam",
+        "data_from": datetime(2023, 1, 1, tzinfo=UTC),
+        "data_to": data_to,
+        "engine": "freqtrade",
+        "selecting": True,
+        "metrics": {},
+    }
+    return ResearchTrial(**(fields | changes))
+
+
+def test_spec_that_already_used_the_window_is_refused(ledger: Ledger) -> None:
+    window = current_window(DAY, NOW)
+    ledger.record(_used(_spec(1), window.start))  # up to the window: fine
+    assert refusal_reason(ledger, _spec(1), window, 10) == ""
+    ledger.record(_used(_spec(1), window.start + timedelta(days=1)))
+    assert "already used data inside the holdout window" in refusal_reason(
+        ledger, _spec(1), window, 10
+    )
+    with pytest.raises(HoldoutRefused, match="inside the holdout window"):
+        request_access(ledger, _spec(1), window, NOW, max_per_window=10)
+    # another version of the same strategy knows that data too; another strategy does not
+    assert refusal_reason(ledger, _spec(2), window, 10, "s1") != ""
+    assert refusal_reason(ledger, _spec(2), window, 10, "s2") == ""
+    # the window rolls past it
+    later = current_window(DAY, DAY + ROLL)
+    assert refusal_reason(ledger, _spec(1), later, 10, "s1") == ""
+
+
+def test_non_selecting_trials_do_not_count(ledger: Ledger) -> None:
+    window = current_window(DAY, NOW)
+    ledger.record(_used(_spec(1), window.end, selecting=False))
+    assert refusal_reason(ledger, _spec(1), window, 10, "s1") == ""
+
+
+def test_research_and_validate_share_the_holdout_start(ledger: Ledger, gate: GateConfig) -> None:
+    anchor = anchor_end(ledger, NOW)
+    span, roll = timedelta(days=gate.holdout.span_days), timedelta(days=gate.holdout.roll_days)
+    for now in (NOW, NOW + timedelta(days=100)):
+        start = current_window(anchor, now, span, roll).start
+        assert in_sample_end(ledger, now) == _in_sample_end(ledger, now) == start
 
 
 def test_missing_legacy_log_imports_nothing(ledger: Ledger, tmp_path: Path) -> None:

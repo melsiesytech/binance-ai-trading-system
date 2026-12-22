@@ -33,7 +33,7 @@ CFG = load_model_training_config(ROOT / "config" / "research" / "models.yaml")
 _RULES = load_rules(ROOT / "config" / "intelligence" / "governance.yaml").models
 assert _RULES is not None
 RULE: ModelRule = _RULES
-NOW = datetime(2025, 9, 1, 12, tzinfo=UTC)  # anchor: holdout window starts 2025-03-03
+NOW = datetime(2026, 3, 2, 12, tzinfo=UTC)  # anchor: holdout window starts 2025-03-03
 LIMIT = datetime(2025, 3, 3, tzinfo=UTC)
 START = datetime(2024, 1, 1, tzinfo=UTC)
 KEY = "trend-pullback"

@@ -79,10 +79,11 @@ def test_validate_writes_a_complete_report(
     assert {"profit_factor", "max_drawdown"} <= set(hold["stressed"])
     assert hold["stressed"]["fees"] > hold["metrics"]["fees"]
     assert hold["evidence"] and {e["strategy_key"] for e in hold["evidence"]} == {"trend-pullback"}
-    # schema 2: raw per-trade R, the gate inputs, and every backtest in the trial registry
-    assert first["schema"] == 2
+    # schema 3: raw per-trade R, the gate inputs, and every backtest in the trial registry
+    assert first["schema"] == 3
     assert first["trades_r"]["base"] and first["trades_r"]["stressed"]
     assert first["trades_r"]["holdout_stressed"] is not None
+    assert 0.0 <= first["one_slot"]["typical_year_drawdown"] <= first["one_slot"]["max_drawdown"]
     assert set(first["trades_r"]["base"][0]) == {"pair", "closed", "r", "regime", "volatility"}
     assert Path(first["daily_r_path"]).is_file()
     assert first["gate_v2"]["verdict"] in {"PASS", "FAIL", "INSUFFICIENT"}

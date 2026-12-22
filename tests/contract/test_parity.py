@@ -218,7 +218,7 @@ def test_parity_cli_records_check(
     monkeypatch: pytest.MonkeyPatch,
     capsys: Any,
 ) -> None:
-    now = datetime(2026, 4, 1, 12, tzinfo=UTC)  # holdout from 2025-09-30: the range is in-sample
+    now = datetime(2026, 9, 30, 12, tzinfo=UTC)  # holdout from 2025-10-01: the range is in-sample
     root, url = _cli_world(tmp_path, market, monkeypatch, now)
     argv = [
         "research", "parity", "--strategy", "trend-pullback",
@@ -254,7 +254,7 @@ def test_parity_cli_records_check(
     assert check.passed
     report = Path(check.report_path)
     assert report.parent == (tmp_path / "reports" / "parity").resolve()
-    assert report.name == f"trend-pullback-{item.definition.version}-20260401T120000Z.json"
+    assert report.name == f"trend-pullback-{item.definition.version}-20260930T120000Z.json"
     assert hashlib.sha256(report.read_bytes()).hexdigest() == check.report_sha256
     body = json.loads(report.read_text())
     assert len(body["freqtrade_trades"]) == m["freqtrade_trades"]
@@ -266,7 +266,7 @@ def test_parity_cli_records_check(
 def test_parity_refuses_range_into_holdout(
     market: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
-    now = datetime(2026, 1, 1, 12, tzinfo=UTC)  # holdout from 2025-07-03
+    now = datetime(2026, 7, 2, 12, tzinfo=UTC)  # holdout from 2025-07-03
     root, url = _cli_world(tmp_path, market, monkeypatch, now)
     code = cli.main(
         ["research", "parity", "--strategy", "trend-pullback",
@@ -283,7 +283,7 @@ def test_parity_refuses_range_into_holdout(
 def test_parity_refuses_non_confirmable_spec_and_records_failure(
     market: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
-    now = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    now = datetime(2026, 9, 30, 12, tzinfo=UTC)
     root, url = _cli_world(tmp_path, market, monkeypatch, now)
     doc = library()["trend-pullback"]
     data = json.loads(doc.model_dump_json())
@@ -309,7 +309,7 @@ def test_parity_refuses_non_confirmable_spec_and_records_failure(
 def test_parity_refuses_bad_pairs_and_short_warmup(
     market: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
-    now = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    now = datetime(2026, 9, 30, 12, tzinfo=UTC)
     root, url = _cli_world(tmp_path, market, monkeypatch, now)
     base = ["research", "parity", "--strategy", "trend-pullback", "--to", f"{END:%Y%m%d}",
             "--root", str(root), "--now", now.isoformat()]  # fmt: skip
@@ -337,7 +337,7 @@ def test_parity_reports_freqtrade_operational_errors(
         raise OperationalException("No data found. Terminating.")
 
     monkeypatch.setattr("trading_system.integrations.freqtrade.parity.run_backtest", refuse)
-    now = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    now = datetime(2026, 9, 30, 12, tzinfo=UTC)
     root, url = _cli_world(tmp_path, market, monkeypatch, now)
     code = cli.main(
         ["research", "parity", "--strategy", "trend-pullback",

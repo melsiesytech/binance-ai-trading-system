@@ -54,7 +54,8 @@ def _changed(value: Any) -> Any:
     """Another value that stays inside the field's bounds."""
     if type(value) is int:
         return value + 1
-    return str(Decimal(value) + Decimal("0.01"))
+    moved = Decimal(value) + Decimal("0.01")
+    return str(moved if moved != 1 else Decimal(value) - Decimal("0.01"))
 
 
 def _file(tmp_path: Path, data: dict[str, Any]) -> Path:
@@ -153,8 +154,8 @@ def test_suspension_method_is_in_the_hash() -> None:
         gr.GovernanceRules.model_validate(data)
 
 
-def test_code_version_12_1() -> None:
-    assert gr.GOVERNANCE_CODE_VERSION == "12.1"
+def test_code_version_13_0() -> None:
+    assert gr.GOVERNANCE_CODE_VERSION == "13.0"
 
 
 def _percentile_suspension() -> dict[str, Any]:
@@ -190,6 +191,7 @@ def test_shipped_rules_have_cells_and_models() -> None:
     assert (models.folds, models.min_folds_improved, models.embargo_hours) == (4, 3, 168)
     assert (models.min_fold_trades, models.lower_bound_confidence) == (30, Decimal("0.80"))
     assert (models.bootstrap_samples, models.seed, models.max_ladders_per_window) == (2000, 0, 1)
+    assert models.pooled_confidence == Decimal("0.99")  # owner decision D-92
     target = models.calibration
     assert (target.runs, target.seed, target.trades_per_fold) == (100, 0, 150)
     assert (target.weeks_per_fold, target.win_r, target.loss_r) == (13, Decimal(2), Decimal(-1))
@@ -249,6 +251,8 @@ def test_missing_section_freezes(tmp_path: Path, ledger: Ledger, section: str) -
         (("models",), "min_folds_improved", 0),
         (("models",), "min_folds_improved", 5),
         (("models",), "extra", 1),
+        (("models",), "pooled_confidence", "0.49"),
+        (("models",), "pooled_confidence", "1"),
         (("models", "calibration"), "win_r", "0"),
         (("models", "calibration"), "loss_r", "0"),
         (("models", "calibration"), "keep_share", "0"),
@@ -353,7 +357,7 @@ def test_signed_payload_format() -> None:
     assert payload["governance_code_version"] == gr.GOVERNANCE_CODE_VERSION
     assert "approved_sha256" not in payload["rules"]
     assert payload["rules_sha256"] == rules.rules_sha256()
-    assert gr.snapshot_sha256(payload["rules"], "12.1") == rules.rules_sha256()
+    assert gr.snapshot_sha256(payload["rules"], "13.0") == rules.rules_sha256()
 
 
 def test_snapshot_survives_code_upgrade(
@@ -395,7 +399,7 @@ def test_unusable_snapshot(tmp_path: Path, ledger: Ledger, damage: str) -> None:
         payload["rules"] = None
     elif damage == "missing_field":  # intact, but the current models require more
         del payload["rules"]["suspension"]["threshold_sd"]
-        payload["rules_sha256"] = gr.snapshot_sha256(payload["rules"], "12.1")
+        payload["rules_sha256"] = gr.snapshot_sha256(payload["rules"], "13.0")
     else:
         del payload["rules_sha256"]
     ledger.record(SystemEvent(recorded_at=T0, kind=gr.SIGNED, payload=payload))

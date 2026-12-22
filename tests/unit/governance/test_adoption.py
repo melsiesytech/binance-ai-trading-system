@@ -10,15 +10,15 @@ from typing import Any
 import numpy as np
 import pytest
 
-from trading_system.evidence.stats import TradeR
+from trading_system.evidence.stats import Insufficient, TradeR
 from trading_system.governance import adoption as ad
 from trading_system.governance.rules import GovernanceRules, ModelRule, load_rules
 
 ROOT = Path(__file__).resolve().parents[3]
 T0 = datetime(2026, 1, 5, tzinfo=UTC)  # a Monday
-# Measured with the shipped values (deterministic): the null target of 5 is missed. Nothing is
-# tuned to meet it (ruling R1); it is an owner question and blocks signing, as D-82 does.
-MEASURED = (20, 100, False, ["null adoptions 20 > 5"])
+# Measured with the shipped values (deterministic). Seeds 1000 and 2000 give (4 at most, 87 at
+# least) and pass too (D-92); without the pooled check seed 0 gave 20 null adoptions.
+MEASURED = (1, 93, True, [])
 
 
 @pytest.fixture(scope="module")
@@ -119,6 +119,40 @@ def test_ladder_needs_min_folds_improved(rule: ModelRule) -> None:
     assert ad.ladder_decision([*good[:3], bad[3]], rule).adopted == "linear"
     result = ad.ladder_decision([*good[:2], *bad[2:]], rule)
     assert result.adopted == "rules" and result.reasons
+
+
+def test_ladder_needs_pooled_gain(rule: ModelRule, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enough raised folds do not suffice: the gain over all folds must be above 0 (D-92)."""
+    assert ad.ladder_decision(_ladder("ab", "abc"), rule).pooled["linear"] > 0  # type: ignore[operator]
+    monkeypatch.setattr(ad, "expectancy_difference_lower_bound", lambda *a, **k: 0.0)
+    result = ad.ladder_decision(_ladder("ab", "abc"), rule)
+    assert result.adopted == "rules" and _raised(result, "linear") == 4
+    assert "pooled gain at 0.99: 0.0000 R, needs above 0" in result.reasons[0]
+
+
+def test_ladder_without_pooled_bound_stays_rules(
+    rule: ModelRule, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_: Any, **__: Any) -> float:
+        raise Insufficient("no")
+
+    monkeypatch.setattr(ad, "expectancy_difference_lower_bound", refuse)
+    result = ad.ladder_decision(_ladder("ab", "abc"), rule)
+    assert result.adopted == "rules" and result.pooled["linear"] is None
+
+
+def test_pooled_gain_uses_every_fold_and_its_own_stream(
+    rule: ModelRule, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[int, int, float, Any]] = []
+
+    def spy(kept: Any, base: Any, confidence: float, *, n_boot: int, seed: Any) -> float:
+        calls.append((len(kept), len(base), confidence, seed))
+        return 1.0
+
+    monkeypatch.setattr(ad, "expectancy_difference_lower_bound", spy)
+    ad.ladder_decision(_ladder("ab", "a"), rule)
+    assert calls == [(320, 480, 0.99, [0, 5]), (160, 320, 0.99, [0, 5])]
 
 
 @pytest.mark.parametrize("folds", [3, 5])

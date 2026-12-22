@@ -321,12 +321,12 @@ def _trials(ledger: Ledger) -> list[ResearchTrial]:
     return list(reversed(ledger.recorded_since(ResearchTrial, datetime(1970, 1, 1, tzinfo=UTC))))
 
 
-def test_report_schema_2_contains_raw_trades(
+def test_report_schema_3_contains_raw_trades(
     ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cfg, calls = _fake_backtests(monkeypatch, tmp_path)
     report = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
-    assert report["schema"] == 2
+    assert report["schema"] == 3
     raw = report["trades_r"]
     assert set(raw) == {"base", "stressed", "holdout_stressed"}
     # trades without R are left out of the R lists and counted
@@ -351,15 +351,28 @@ def test_report_schema_2_contains_raw_trades(
     assert lines[0] == "date,r" and lines[1].startswith("2024-01-01,")
     assert report["one_slot"] == {
         "max_drawdown": report["stressed"]["max_drawdown"],
+        "typical_year_drawdown": 0.0,
         "trades": report["stressed"]["trades"],
     }
+    # all 20 trades close in the first five months: most 12-month windows hold none
+    assert report["one_slot"]["typical_year_drawdown"] == 0.0 < report["one_slot"]["max_drawdown"]
     assert report["gate_v2"]["verdict"] in {"PASS", "FAIL", "INSUFFICIENT"}
-    assert report["gate_v2"]["verdict"] == "INSUFFICIENT"  # 19 trades < 300
+    assert report["gate_v2"]["verdict"] == "INSUFFICIENT"  # 19 trades < 600
     assert {c["check"] for c in report["gate_v2"]["checks"]} >= {"dsr", "perturbations"}
     # old fields stay for the markdown report
     assert {"base", "stressed", "windows", "sensitivity", "gate"} <= set(report)
     on_disk = json.loads(Path(report["paths"][0]).read_text())
-    assert on_disk["schema"] == 2 and on_disk["trades_r"] == raw
+    assert on_disk["schema"] == 3 and on_disk["trades_r"] == raw
+
+
+def test_typical_year_drawdown_sorts_the_trades_by_close() -> None:
+    trades = _sample_trades(FIRST, 20)  # five months: one window, the plain drawdown
+    end = FIRST + timedelta(days=200)
+    expected = v._max_drawdown([t.profit_abs for t in trades], 100.0)
+    assert expected > 0
+    for given in (trades, trades[::-1]):
+        assert v._typical_year_drawdown(given, 100.0, FIRST, end) == pytest.approx(expected)
+    assert v._typical_year_drawdown([], 100.0, FIRST, end) == 0.0
 
 
 def test_holdout_stressed_is_null_without_holdout(
@@ -496,7 +509,7 @@ def test_every_backtest_registers_a_trial(
     }
     assert (selecting.data_from, selecting.data_to) == (
         FIRST,
-        NOW.replace(hour=0, minute=0) - timedelta(days=182),
+        NOW.replace(hour=0, minute=0) - timedelta(days=364),
     )
     others = [t for t in trials if not t.selecting]
     assert all(t.daily_r_path is None and t.daily_r_sha256 is None for t in others)
@@ -657,6 +670,43 @@ def test_a_spent_spec_is_refused_before_any_backtest_runs(
     assert sorted(a.granted for a in _accesses(ledger)) == [False, True]  # refusal recorded
 
 
+def test_a_strategy_that_used_the_window_is_refused_before_any_backtest_runs(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Another version of the strategy was developed on data inside the window (D-42)."""
+    from trading_system.evidence.holdout import HoldoutRefused
+
+    cfg, calls = _fake_backtests(monkeypatch, tmp_path)
+    ledger.record(
+        ResearchTrial(
+            recorded_at=NOW - timedelta(days=1),
+            spec_hash="e" * 64,
+            strategy_key="trend-pullback",
+            version="0.9.0",
+            config_hash="a" * 64,
+            family="trend-pullback",
+            data_from=FIRST,
+            data_to=NOW - timedelta(days=200),
+            engine="freqtrade",
+            selecting=True,
+            metrics={},
+        )
+    )
+    with pytest.raises(HoldoutRefused, match="already used data inside the holdout window"):
+        _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
+    assert calls == []
+    assert [a.granted for a in _accesses(ledger)] == [False]
+
+
+def test_an_in_sample_run_does_not_block_its_own_holdout_look(
+    ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _ = _fake_backtests(monkeypatch, tmp_path)
+    _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
+    _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
+    assert [a.granted for a in _accesses(ledger)] == [True]
+
+
 def test_in_sample_checks_summary_leaves_out_the_holdout_checks(
     ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -668,11 +718,10 @@ def test_in_sample_checks_summary_leaves_out_the_holdout_checks(
         "holdout_trades",
         "holdout_present",
         "holdout_expectancy",
-        "holdout_lower_bound",
     }
     assert set(summary["passed"]) | set(summary["failed"]) == names - holdout_checks
     assert not set(summary["passed"]) & set(summary["failed"])
-    assert "in_sample_trades" in summary["failed"]  # 19 trades < 300
+    assert "in_sample_trades" in summary["failed"]  # 19 trades < 600
     assert summary["all_passed"] is False
     assert "In-sample checks" in Path(report["paths"][1]).read_text()
 
@@ -730,8 +779,8 @@ def test_windows_use_the_gate_window_months_and_match_promotion(
         update={"robustness": gate_cfg.robustness.model_copy(update={"window_months": 6})}
     )
     report = _validate(cfg, ledger, six, tmp_path, holdout=False)
-    # 2024-01-01 .. 2026-06-13 in 6-month windows
-    assert len(report["windows"]) == 5
+    # 2024-01-01 .. 2025-12-13 in 6-month windows; the unfinished fourth joins the third
+    assert len(report["windows"]) == 3
     item = load_registry(ROOT / "config" / "strategies")["trend-pullback"]
     inputs = gate_inputs_from(
         report, ledger, six, Decimal("0.05"), params=item.params, allowlist=None
@@ -762,7 +811,7 @@ def test_report_is_written_even_when_the_gate_evaluation_fails(
         _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
     (json_path,) = (tmp_path / "out").glob("trend-pullback-*.json")
     on_disk = json.loads(json_path.read_text())
-    assert on_disk["schema"] == 2 and on_disk["trades_r"]["base"]
+    assert on_disk["schema"] == 3 and on_disk["trades_r"]["base"]
     assert on_disk["gate_v2"] == {"verdict": "ERROR", "error": "ValueError: boom", "checks": []}
     assert "ERROR" in json_path.with_suffix(".md").read_text()
     # the trials it registered point at the report that is on disk
