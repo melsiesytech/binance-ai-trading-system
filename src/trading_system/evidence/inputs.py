@@ -26,8 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from trading_system.domain.enums import StrategyStatus
-from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
 from trading_system.domain.research import ParityCheck
 from trading_system.evidence.gate import GateConfig, GateInputs, OneSlotResult
 from trading_system.evidence.parity import ParityResult
@@ -37,7 +36,7 @@ from trading_system.persistence.ledger import Ledger
 
 SCHEMA = 2
 LEGACY_REPORT = "report predates the Phase 8 gate (schema 1)"
-PHASE_11 = "system comparison with validated strategies: Phase 11"
+PHASE_11 = "system comparison with PAPER strategies is not built (D-44)"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -188,17 +187,17 @@ def _frame(series: dict[str, pd.Series]) -> pd.DataFrame:
     return pd.concat(series, axis=1, sort=True).fillna(0.0)
 
 
-def has_validated(ledger: Ledger) -> bool:
-    """Whether the newest row of any strategy is VALIDATED."""
+def has_live(ledger: Ledger) -> bool:
+    """Whether the newest row of any strategy is PAPER (or legacy VALIDATED)."""
     latest: dict[str, StrategyDefinition] = {}
     for row in ledger.recorded_since(StrategyDefinition, _EPOCH):  # newest first
         latest.setdefault(row.strategy_key, row)
-    return any(row.status is StrategyStatus.VALIDATED for row in latest.values())
+    return any(row.status in LIVE_STATUSES for row in latest.values())
 
 
-def require_no_validated(ledger: Ledger) -> None:
-    """The baseline comparison with the current VALIDATED set is not built yet: refuse."""
-    if has_validated(ledger):
+def require_no_live(ledger: Ledger) -> None:
+    """The baseline comparison with the current PAPER set is not built yet: refuse."""
+    if has_live(ledger):
         raise NotImplementedError(PHASE_11)
 
 
@@ -259,8 +258,8 @@ def gate_inputs_from(
     """GateInputs from the report's raw data and the ledger's selecting trials. ``params``
     are the strategy's parameter values: the report's perturbations must be exactly theirs.
 
-    While any strategy is VALIDATED this raises ``NotImplementedError`` (the system
-    comparison is Phase 11). Only ``validate`` passes ``system_comparison_pending=True``, to
+    While any strategy is PAPER or VALIDATED this raises ``NotImplementedError`` (the system
+    comparison is not built, D-44). Only ``validate`` passes ``system_comparison_pending=True``, to
     report the other checks anyway; the inputs then have no baseline and the caller must
     not report PASS. Promotion never passes it."""
     if report.get("schema") != SCHEMA:
@@ -268,7 +267,7 @@ def gate_inputs_from(
     if not Decimal(0) < risk_max_drawdown <= Decimal(1):
         raise ValueError(f"risk max_drawdown must be in (0, 1], got {risk_max_drawdown}")
     if not system_comparison_pending:
-        require_no_validated(ledger)
+        require_no_live(ledger)
     candidate = report_spec_hash(report)
     key = str(report["strategy"])
     families = {key, family_of(key)}  # earlier trials are filed under the key itself

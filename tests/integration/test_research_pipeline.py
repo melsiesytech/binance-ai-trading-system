@@ -503,7 +503,7 @@ def test_fallback_exit_never_holds_forever() -> None:
     assert pl.fallback_exit(None, pl.FALLBACK_MAX_HOURS) == "time_stop_fallback"
 
 
-def test_dry_run_selects_a_strategy_the_owner_validated(ledger: Ledger) -> None:
+def test_dry_run_selects_a_strategy_the_owner_promoted(ledger: Ledger) -> None:
     from trading_system.domain.enums import StrategyStatus
     from trading_system.domain.intelligence import StrategyDefinition, transition
 
@@ -514,10 +514,11 @@ def test_dry_run_selects_a_strategy_the_owner_validated(ledger: Ledger) -> None:
     assert (strict[pl.COL_SELECTED] == "").all()  # all DRAFT
     row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
     assert row is not None
-    row = ledger.record(transition(row, StrategyStatus.BACKTESTED, t + timedelta(seconds=1)))
-    ledger.record(transition(row, StrategyStatus.VALIDATED, t + timedelta(seconds=2)))
+    row = ledger.record(transition(row, StrategyStatus.SCREENED, t + timedelta(milliseconds=500)))
+    row = ledger.record(transition(row, StrategyStatus.CONFIRMED, t + timedelta(seconds=1)))
+    ledger.record(transition(row, StrategyStatus.PAPER, t + timedelta(seconds=2)))
     promoted = src.current_registry(t + timedelta(seconds=3))
-    assert promoted["trend-pullback"].definition.status is StrategyStatus.VALIDATED
+    assert promoted["trend-pullback"].definition.status is StrategyStatus.PAPER
     assert promoted["vol-breakout"].definition.status is StrategyStatus.DRAFT
     frame = pl.analyse(uptrend(60000.0), promoted, REGIME, research=False, evidence=Evidence())
     assert set(frame[pl.COL_SELECTED]) == {"", "trend-pullback"}
@@ -613,6 +614,8 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     from trading_system.evidence.trials import spec_hash
     from trading_system.strategies import promotion as pr
 
+    from test_promotion_flow import STAMP, record_reference  # isort: skip
+
     file_evidence = Evidence.model_validate(
         {
             "entries": [
@@ -632,7 +635,9 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     assert src.current_evidence(t).entries == ()  # the file is ignored outside research
     row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
     assert row is not None
-    row = ledger.record(transition(row, StrategyStatus.BACKTESTED, t + timedelta(seconds=1)))
+    row = ledger.record(transition(row, StrategyStatus.SCREENED, t + timedelta(milliseconds=500)))
+    row = ledger.record(transition(row, StrategyStatus.CONFIRMED, t + timedelta(seconds=1)))
+    record_reference(ledger)
     cv = ledger.get(ConfigVersion, row.config_version_id)
     assert cv is not None
     report = tmp_path / "r.json"
@@ -727,7 +732,16 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
             "calibration_sha256": shipped.calibration_key(*risk),
         }
     )
-    pr.promote(ledger, "trend-pullback", report, "test", cfg, *risk, t + timedelta(seconds=2))
+    pr.promote(
+        ledger,
+        "trend-pullback",
+        report,
+        "test",
+        cfg,
+        *risk,
+        t + timedelta(seconds=2),
+        stamp=STAMP,
+    )
     ev = src.current_evidence(t + timedelta(seconds=3))
     assert [e.strategy_key for e in ev.entries] == ["trend-pullback"]
     assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 30  # type: ignore[union-attr]

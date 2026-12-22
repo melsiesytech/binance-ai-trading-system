@@ -547,7 +547,7 @@ def test_reruns_on_the_same_day_keep_every_daily_r_file(
         assert hashlib.sha256(Path(t.daily_r_path).read_bytes()).hexdigest() == t.daily_r_sha256
 
 
-def _record_validated(ledger: Ledger) -> None:
+def _record_paper(ledger: Ledger) -> None:
     from trading_system.domain.enums import StrategyStatus
 
     item = load_registry(ROOT / "config" / "strategies")["range-reversion"]
@@ -557,7 +557,7 @@ def _record_validated(ledger: Ledger) -> None:
             update={
                 "recorded_at": NOW,
                 "config_version_id": cv.id,
-                "status": StrategyStatus.VALIDATED,
+                "status": StrategyStatus.PAPER,
             }
         )
     )
@@ -567,32 +567,32 @@ def _accesses(ledger: Ledger) -> list[HoldoutAccess]:
     return ledger.recorded_since(HoldoutAccess, datetime(1970, 1, 1, tzinfo=UTC))
 
 
-def test_validate_holdout_refuses_while_a_strategy_is_validated(
+def test_validate_holdout_refuses_while_a_strategy_is_paper(
     ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cfg, calls = _fake_backtests(monkeypatch, tmp_path)
-    _record_validated(ledger)
-    with pytest.raises(NotImplementedError, match="Phase 11"):
+    _record_paper(ledger)
+    with pytest.raises(NotImplementedError, match="D-44"):
         _validate(cfg, ledger, gate_cfg, tmp_path, holdout=True)
     # refused before anything ran and before the holdout look was requested
     assert calls == [] and _trials(ledger) == [] and _accesses(ledger) == []
 
 
-def test_validate_without_holdout_runs_while_a_strategy_is_validated(
+def test_validate_without_holdout_runs_while_a_strategy_is_paper(
     ledger: Ledger, gate_cfg: GateConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cfg, calls = _fake_backtests(monkeypatch, tmp_path)
-    _record_validated(ledger)
+    _record_paper(ledger)
     report = _validate(cfg, ledger, gate_cfg, tmp_path, holdout=False)
     assert len(calls) == 1 + 1 + 32 and _accesses(ledger) == []
     gate_v2 = report["gate_v2"]
     assert gate_v2["verdict"] == "INSUFFICIENT"
-    assert "Phase 11" in gate_v2["reason"]
+    assert "D-44" in gate_v2["reason"]
     baseline = next(c for c in gate_v2["checks"] if c["check"] == "one_slot_vs_baseline")
-    assert baseline["passed"] is False and "Phase 11" in baseline["measured"]
+    assert baseline["passed"] is False and "D-44" in baseline["measured"]
     on_disk = json.loads(Path(report["paths"][0]).read_text())
     assert on_disk["gate_v2"] == gate_v2
-    assert "Phase 11" in Path(report["paths"][1]).read_text()
+    assert "D-44" in Path(report["paths"][1]).read_text()
 
 
 def test_a_failed_in_sample_pool_spends_no_holdout_look(

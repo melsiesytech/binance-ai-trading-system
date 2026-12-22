@@ -76,10 +76,7 @@ class StrategyDefinition(Record):
 _S = StrategyStatus
 ALLOWED_TRANSITIONS: frozenset[tuple[StrategyStatus, StrategyStatus]] = frozenset(
     {
-        (_S.DRAFT, _S.BACKTESTED),
-        (_S.BACKTESTED, _S.VALIDATED),
         (_S.VALIDATED, _S.SUSPENDED),
-        (_S.SUSPENDED, _S.VALIDATED),
         (_S.DRAFT, _S.RETIRED),
         (_S.BACKTESTED, _S.RETIRED),
         (_S.VALIDATED, _S.RETIRED),

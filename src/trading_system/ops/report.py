@@ -12,10 +12,10 @@ from decimal import Decimal
 from typing import Any
 
 from trading_system.domain.decisions import RiskDecision
-from trading_system.domain.enums import PositionStatus, RiskOutcome, StrategyStatus
+from trading_system.domain.enums import PositionStatus, RiskOutcome
 from trading_system.domain.execution import Position
 from trading_system.domain.fundamentals import FundamentalAssessment
-from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.intelligence.evaluation.ledger_view import outcome_of
 from trading_system.ops.alerts import CheckState
@@ -126,7 +126,7 @@ def daily_report(
         row = ledger.latest(StrategyDefinition, strategy_key=key)
         if row is None:
             continue
-        since = promoted_at(ledger, row) if row.status is StrategyStatus.VALIDATED else None
+        since = promoted_at(ledger, row) if row.status in LIVE_STATUSES else None
         strategies[key] = {
             "status": row.status.value,
             "version": row.version,
@@ -158,7 +158,7 @@ def _money(v: Decimal | None) -> str:
 def _clock(r: DailyReport) -> list[str]:
     running = {k: v for k, v in r.strategies.items() if v["dry_run_day"] is not None}
     if not running:
-        return ["No VALIDATED strategy — dry-run clock not started (no entries are possible)."]
+        return ["No PAPER strategy — dry-run clock not started (no entries are possible)."]
     weeks = DRY_RUN_WEEKS * 7
     return [
         f"{k} {v['version']}: dry-run day {v['dry_run_day']} of {weeks}"

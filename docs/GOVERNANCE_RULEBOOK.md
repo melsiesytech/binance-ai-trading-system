@@ -72,7 +72,8 @@ Automatic when the evidence gate passes, recomputed from raw trades. All must ho
 - 0.2 — the power scenario plants a true edge of 0.2 R — 6.4: the gate must also accept a real edge (`gate.calibration.power_edge_r`)
 - 400 — every calibration scenario has 400 in-sample trades — 6.4: the power claim holds for this sample size (`gate.calibration.power_trades`)
 - 80 — the planted edge passes at least 80 times — 6.4: a gate that refuses everything proves nothing (`gate.calibration.min_power_passes`)
-- Every promotion also needs: signed governance rules, a signed gate calibrated for the current risk values, and the kill switch off.
+- Every automatic promotion also needs: signed governance rules, a signed gate calibrated for the current risk values, and the kill switch off.
+- The owner's explicit `strategy promote` needs the signed gate, calibrated for the current risk values, and a reference (the one-slot reference), but not the governance signature. It is refused while the kill switch is on.
 - The system comparison of spec 6.4 item 7 is not built (D-44): while any strategy is PAPER or VALIDATED, no further one is promoted.
 - A retired spec is never promoted again; a changed spec is a new hash and a new trial.
 
@@ -132,7 +133,7 @@ These reduce risk, so they need no signature.
 - The parity suspension `suspend.parity` uses the current gate.yaml parity values. They are protected only by the gate's own approval: an unapproved gate freezes promotion, but suspension keeps using the edited values.
 - Without usable rules, a PAPER strategy is suspended (fail closed).
 - Kill switch: `python -m trading_system risk emergency-stop on --reason ...` stops all new entries within one candle.
-- Forced demotion: the owner can suspend or retire a strategy at any time (`strategy suspend`, `strategy retire`).
+- Forced demotion: the owner can suspend (`strategy suspend`, PAPER -> SUSPENDED) or retire (`strategy retire`) a strategy at any time.
 
 ## Evidence
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_promotion_flow import APPROVED, RISK, T0, S, seed, write_report
+from test_promotion_flow import APPROVED, RISK, STAMP, T0, S, seed, write_report
 
 from trading_system.domain.intelligence import StrategyDefinition
 from trading_system.intelligence.evaluation.trades import TradeOutcome
@@ -36,8 +36,7 @@ def ledger(ledger_url: str) -> Iterator[Ledger]:
 def promoted(ledger: Ledger, tmp_path: Path) -> StrategyDefinition:
     seed(ledger)
     report = write_report(tmp_path)
-    pr.mark_backtested(ledger, KEY, report, "r", T0 + S)
-    return pr.promote(ledger, KEY, report, "ok", APPROVED, *RISK, T0 + 2 * S)
+    return pr.promote(ledger, KEY, report, "ok", APPROVED, *RISK, T0 + 2 * S, stamp=STAMP)
 
 
 def losses(row: StrategyDefinition, n: int, start: int = 1, key: str = KEY) -> list[TradeOutcome]:
@@ -80,7 +79,7 @@ def test_pause_clear_and_repause(
     assert run_job(ledger, monkeypatch, losses(row, 11), 12).alerts == []
     # status untouched
     current = ledger.latest(StrategyDefinition, strategy_key=KEY)
-    assert current is not None and current.status.value == "VALIDATED"
+    assert current is not None and current.status.value == "PAPER"
     with pytest.raises(pr.PromotionRefused, match="reason"):
         drift.clear_pause(ledger, KEY, " ", T0 + timedelta(hours=13))
     drift.clear_pause(ledger, KEY, "reviewed the trades", T0 + timedelta(hours=13))

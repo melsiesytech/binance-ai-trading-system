@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 from test_ledger import T0, build_chain
+from test_promotion_flow import APPROVED, promote, write_report
+from test_promotion_flow import T0 as PROMOTION_T0
+from test_promotion_flow import seed as seed_confirmed
 
 from trading_system.domain.decisions import RiskCheckResult, RiskDecision
 from trading_system.domain.enums import PositionStatus, RiskOutcome
@@ -17,6 +21,7 @@ from trading_system.ops.alerts import CheckState
 from trading_system.ops.report import daily_report, render_markdown, telegram_summary
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
+from trading_system.strategies import promotion as pr
 
 CAIRO = ZoneInfo("Africa/Cairo")
 DAY = date(2026, 1, 1)  # Cairo day: 2025-12-31 22:00Z .. 2026-01-01 22:00Z
@@ -115,4 +120,23 @@ def test_empty_day_still_reports(ledger: Ledger) -> None:
     assert r.equity_start is None and r.decisions == {}
     md = render_markdown(r)
     assert "No decisions" in md and "paper trading only" in md.lower()
-    assert "dry-run clock not started" in md
+    assert "No PAPER strategy" in md and "dry-run clock not started" in md
+
+
+def test_dry_run_clock_starts_at_paper(ledger: Ledger, tmp_path: Path) -> None:
+    seed_confirmed(ledger)
+    report = write_report(tmp_path)
+    at = PROMOTION_T0 + timedelta(days=1)
+    promote(ledger, report, "ok", APPROVED, at)
+
+    def clock(now: datetime) -> tuple[object, str]:
+        r = daily_report(
+            ledger, DAY, CAIRO, strategy_keys=["trend-pullback"], health={}, pauses={}, now=now
+        )
+        return r.strategies["trend-pullback"]["dry_run_day"], render_markdown(r)
+
+    day, md = clock(at + timedelta(days=2))
+    assert day == 3 and "dry-run day 3 of 56" in md
+    pr.suspend(ledger, "trend-pullback", "x", at + timedelta(days=3))
+    day, md = clock(at + timedelta(days=4))
+    assert day is None and "No PAPER strategy" in md

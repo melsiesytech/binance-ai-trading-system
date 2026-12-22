@@ -411,8 +411,11 @@ _SECTIONS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
             "gate.calibration.",
         ),
         (
-            "Every promotion also needs: signed governance rules, a signed gate calibrated for "
-            "the current risk values, and the kill switch off.",
+            "Every automatic promotion also needs: signed governance rules, a signed gate "
+            "calibrated for the current risk values, and the kill switch off.",
+            "The owner's explicit `strategy promote` needs the signed gate, calibrated for the "
+            "current risk values, and a reference (the one-slot reference), but not the "
+            "governance signature. It is refused while the kill switch is on.",
             "The system comparison of spec 6.4 item 7 is not built (D-44): while any strategy "
             "is PAPER or VALIDATED, no further one is promoted.",
             "A retired spec is never promoted again; a changed spec is a new hash and a new trial.",
@@ -463,8 +466,8 @@ _UNSIGNED = (
     "- Without usable rules, a PAPER strategy is suspended (fail closed).",
     "- Kill switch: `python -m trading_system risk emergency-stop on --reason ...` stops all "
     "new entries within one candle.",
-    "- Forced demotion: the owner can suspend or retire a strategy at any time "
-    "(`strategy suspend`, `strategy retire`).",
+    "- Forced demotion: the owner can suspend (`strategy suspend`, PAPER -> SUSPENDED) or "
+    "retire (`strategy retire`) a strategy at any time.",
 )
 
 _SIGNING = (

@@ -23,7 +23,7 @@ from trading_system.evidence.inputs import (
     candidate_daily_r,
     daily_csv,
     gate_inputs_from,
-    has_validated,
+    has_live,
     latest_parity,
     perturbations,
     read_daily,
@@ -225,22 +225,23 @@ def test_daily_csv_round_trips_exactly(tmp_path: Path) -> None:
     assert read_daily(str(file), hashlib.sha256(file.read_bytes()).hexdigest()) is None
 
 
-def test_validated_strategy_raises_phase_11(ledger: Ledger) -> None:
+@pytest.mark.parametrize("status", [StrategyStatus.PAPER, StrategyStatus.VALIDATED])
+def test_live_strategy_raises_phase_11(ledger: Ledger, status: StrategyStatus) -> None:
     item = load_registry(ROOT / "config/strategies")["range-reversion"]
     cv = ledger.record(item.config_version.model_copy(update={"recorded_at": T0}))
     row = item.definition.model_copy(
-        update={"recorded_at": T0, "config_version_id": cv.id, "status": StrategyStatus.VALIDATED}
+        update={"recorded_at": T0, "config_version_id": cv.id, "status": status}
     )
     ledger.record(row)
-    with pytest.raises(NotImplementedError, match="Phase 11"):
+    with pytest.raises(NotImplementedError, match="D-44"):
         gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS)
-    assert has_validated(ledger)
+    assert has_live(ledger)
     # validate (never promotion) may build in-sample inputs while the comparison is pending
     pending = gate_inputs_from(
         _report(), ledger, CFG, RISK_DD, params=PARAMS, system_comparison_pending=True
     )
     assert pending.baseline is None
-    # a later non-VALIDATED row of that strategy lifts it
+    # a later non-live row of that strategy lifts it
     ledger.record(
         row.model_copy(
             update={
@@ -251,7 +252,7 @@ def test_validated_strategy_raises_phase_11(ledger: Ledger) -> None:
         )
     )
     assert gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS).baseline is None
-    assert not has_validated(ledger)
+    assert not has_live(ledger)
 
 
 @pytest.mark.parametrize("dd", [-0.01, float("nan")])

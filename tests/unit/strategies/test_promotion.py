@@ -13,13 +13,14 @@ from typing import Any
 import pytest
 
 from trading_system.domain.enums import StrategyStatus
+from trading_system.domain.governance import GovernanceEvidence, trades_digest
 from trading_system.domain.research import HoldoutAccess, ParityCheck
 from trading_system.evidence.gate import GateConfig, load_gate
 from trading_system.evidence.inputs import perturbations
 from trading_system.evidence.trials import spec_hash
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
-from trading_system.strategies.promotion import check_promotion
+from trading_system.strategies.promotion import UNSIGNED, check_promotion
 from trading_system.strategies.registry import load_registry
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -121,6 +122,7 @@ def ledger(tmp_path: Path) -> Iterator[Ledger]:
     led = Ledger(engine)
     grant(led, SPEC)
     parity(led, SPEC)
+    reference(led, SPEC)
     yield led
     engine.dispose()
 
@@ -164,7 +166,28 @@ def parity(ledger: Ledger, spec: str) -> None:
     )
 
 
-def current(status: StrategyStatus = StrategyStatus.BACKTESTED) -> Any:
+def reference(ledger: Ledger, spec: str) -> GovernanceEvidence:
+    """A one-slot reference on record for ``spec``."""
+    trades = [{"pair": "BTC/USDT", "closed": T0.isoformat(), "r": 1.0}]
+    return ledger.record(
+        GovernanceEvidence(
+            recorded_at=T0,
+            kind="one_slot_reference",
+            spec_hash=spec,
+            strategy_key=ITEM.definition.strategy_key,
+            version=ITEM.definition.version,
+            data_from=T0 - timedelta(days=300),
+            data_to=T0,
+            costs={},
+            pairs=["BTC/USDT"],
+            trades=trades,
+            trades_sha256=trades_digest(trades),
+            engine_version="test",
+        )
+    )
+
+
+def current(status: StrategyStatus = StrategyStatus.CONFIRMED) -> Any:
     return ITEM.definition.model_copy(update={"status": status, "recorded_at": T0})
 
 
@@ -236,13 +259,15 @@ def test_no_granted_holdout_access_refuses(tmp_path: Path) -> None:
         grant(bare, SPEC, granted=False)
         grant(bare, "a" * 64)
         parity(bare, SPEC)
+        reference(bare, SPEC)
         reasons = refusals(report(), bare)
     finally:
         engine.dispose()
     assert reasons == ["no granted holdout access for this spec in the ledger"]
 
 
-def test_validated_strategy_in_ledger_refuses(ledger: Ledger) -> None:
+@pytest.mark.parametrize("status", [StrategyStatus.PAPER, StrategyStatus.VALIDATED])
+def test_has_live_blocks_second_promotion(ledger: Ledger, status: StrategyStatus) -> None:
     item = load_registry(ROOT / "config/strategies")["range-reversion"]
     cv = ledger.record(item.config_version.model_copy(update={"recorded_at": T0}))
     ledger.record(
@@ -250,12 +275,12 @@ def test_validated_strategy_in_ledger_refuses(ledger: Ledger) -> None:
             update={
                 "recorded_at": T0,
                 "config_version_id": cv.id,
-                "status": StrategyStatus.VALIDATED,
+                "status": status,
             }
         )
     )
     reasons = refusals(report(), ledger)
-    assert reasons == ["system comparison with validated strategies: Phase 11"]
+    assert reasons == ["system comparison with PAPER strategies is not built (D-44)"]
 
 
 @pytest.mark.parametrize(
@@ -293,9 +318,29 @@ def test_each_refusal(ledger: Ledger, override: dict[str, Any], fragment: str) -
     assert any(fragment in r for r in reasons), reasons
 
 
-def test_wrong_status_refused(ledger: Ledger) -> None:
-    for status in (StrategyStatus.DRAFT, StrategyStatus.VALIDATED, StrategyStatus.RETIRED):
-        assert any("BACKTESTED" in r for r in refusals(report(), ledger, cur=current(status)))
+def test_only_confirmed_can_be_promoted(ledger: Ledger) -> None:
+    for status in StrategyStatus:
+        if status is StrategyStatus.CONFIRMED:
+            continue
+        reasons = refusals(report(), ledger, cur=current(status))
+        assert f"status is {status.value}; only CONFIRMED can be promoted" in reasons
+
+
+def test_promotion_needs_reference(tmp_path: Path) -> None:
+    engine = make_engine(_sqlite(tmp_path / "noref"))
+    try:
+        bare = Ledger(engine)
+        grant(bare, SPEC)
+        parity(bare, SPEC)
+        reference(bare, "a" * 64)  # another spec's reference does not count
+        reasons = refusals(report(), bare)
+    finally:
+        engine.dispose()
+    assert reasons == ["no one-slot reference for this spec (research governance reference)"]
+
+
+def test_promotion_still_refused_today(ledger: Ledger) -> None:
+    assert refusals(report(), ledger, SHIPPED) == [UNSIGNED]
 
 
 def test_ledger_config_hash_must_match(ledger: Ledger) -> None:

@@ -419,7 +419,7 @@ class PipelineProposalSource:
 
     def current_evidence(self, now: datetime) -> Evidence:
         """Research: the evidence file. Dry-run: only the holdout evidence stored with each
-        owner promotion of a currently VALIDATED strategy (never a file), minus any
+        owner promotion of a currently PAPER (legacy VALIDATED) strategy (never a file), minus any
         strategy paused by the drift monitor (it then scores ≤ 0: no entries)."""
         if self._research:
             return self._evidence
@@ -472,7 +472,7 @@ class PipelineProposalSource:
 
     def current_registry(self, now: datetime) -> dict[str, RegistryItem]:
         """The registry with each strategy's CURRENT ledger row: the status the owner set
-        (e.g. VALIDATED) lives only in the ledger, never in the strategy files. Raises if
+        (e.g. PAPER) lives only in the ledger, never in the strategy files. Raises if
         the ledger cannot be read; the caller then selects nothing (fail closed)."""
         rows = self._strategies(now)
         return {

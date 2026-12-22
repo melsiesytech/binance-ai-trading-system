@@ -1,7 +1,7 @@
 """Drift monitor (owner decision 2026-12-11: pause entries and alert).
 
-For each VALIDATED strategy version, the dry-run trades closed since its promotion are
-compared with the holdout evidence stored with that promotion. With at least
+For each PAPER (or legacy VALIDATED) strategy version, the dry-run trades closed since its
+promotion are compared with the holdout evidence stored with that promotion. With at least
 ``min_trades`` trades, the strategy is paused when the one-sided upper bound of its live
 mean R is below the holdout expectancy, or when its live drawdown in R exceeds the
 holdout's by ``drawdown_multiple``. A pause only stops new entries for that strategy (it
@@ -18,9 +18,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
-from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
 from trading_system.intelligence.evaluation.ledger_view import trade_outcomes
 from trading_system.ops.alerts import Alert
 from trading_system.ops.config import DriftConfig
@@ -150,7 +149,7 @@ def drift_job(
         outcomes = trade_outcomes(ledger)
         for key in keys():
             d = ledger.latest(StrategyDefinition, strategy_key=key)
-            if d is None or d.status is not StrategyStatus.VALIDATED:
+            if d is None or d.status not in LIVE_STATUSES:
                 continue
             event = pr._promotion_event(ledger, d)
             active, cleared_at = pause_state(ledger, d)
@@ -199,6 +198,6 @@ def drift_job(
                         '--reason "..." (or suspend it).',
                     )
                 )
-        return JobResult(True, "; ".join(notes) or "no VALIDATED strategy", alerts)
+        return JobResult(True, "; ".join(notes) or "no PAPER strategy", alerts)
 
     return run
