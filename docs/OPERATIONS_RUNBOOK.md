@@ -94,12 +94,12 @@ One backtest took 30 to 50 seconds on 240 days of 8 pairs in a sandbox benchmark
 
 **Errors the command can print instead (one JSON line, exit code 1):**
 - `ledger unavailable: ...`: the database is not reachable. Check `docker compose ps` (`db` healthy, `migrate` `Exited (0)`) and that you did not use `--no-deps`.
-- `holdout refused: spec ... already used the holdout ...; one access per spec`, or `... already has N granted accesses (max 10)`: only with `--holdout`. The refusal is recorded in the ledger and no backtest runs.
+- `holdout refused: spec ... already used the holdout ...; one access per spec`, `... already used data inside the holdout window`, `another version of ... already looked at this holdout window` (one look per strategy, D-97), or `... already has N granted accesses (max 10)`: only with `--holdout`. The refusal is recorded in the ledger and no backtest runs.
 - `system comparison with PAPER strategies is not built (D-44)`: only with `--holdout`, while a strategy is `PAPER` or legacy `VALIDATED`. Nothing runs and no holdout look is spent (fail closed). Without `--holdout` the command runs and reports `INSUFFICIENT` instead.
 - `data ends before the holdout window ends` or `not enough history before the holdout`: download more or newer data (§2).
 
 - These are research backtests: the strategies are still DRAFT, so they may trade only here, never in dry-run. A good result is not evidence of future profit, and nothing is promoted automatically.
-- Do **not** add `--holdout` until the gate is signed (workflow step 5; recommendation, because a look cannot be repeated). The most recent 12 months are kept back. The three baseline strategies already used part of that window, so the guard refuses their look for about six months (`already used data inside the holdout window`; D-42). The holdout guard (D-32) allows one look per strategy spec and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. A granted look is requested only after the in-sample backtests have all finished, so a crash before then spends nothing. A look spends the holdout for that spec for good, so we decide together when to use it.
+- Do **not** add `--holdout` until the gate is signed (workflow step 5; recommendation, because a look cannot be repeated). The most recent 12 months are kept back. The three baseline strategies already used part of that window, so the guard refuses their look for about six months (`already used data inside the holdout window`; D-42). The holdout guard (D-32) allows one look per strategy, whatever its version (D-97), and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. A granted look is requested only after the in-sample backtests have all finished, so a crash before then spends nothing. A look spends the holdout for that spec for good, and for its later versions until the window has rolled past it, so we decide together when to use it.
 - Every backtest `validate` runs is recorded as a research trial in the ledger (table `research_trials`); only the base in-sample run counts as a selecting trial. Every holdout request, granted or refused, is a row in `holdout_accesses`.
 
 ## 4. Start paper trading (dry-run)
@@ -178,7 +178,7 @@ docker compose exec ops python -m trading_system strategy retire trend-pullback 
    ```
    It refuses, with every reason, unless that line matches the current thresholds and risk values and the result passed. **Success looks like:** `{"approved_sha256": "<value>"}`, and the same value in `gate.yaml`. Signing authorises autonomous promotion under these thresholds.
 5. **Rebuild**, so that the `research` and `freqtrade` images see the signed file: `docker compose build` and `docker compose up -d`. Then tell Claude Code so that the change to `gate.yaml` is committed. Editing any value in `gate.yaml` afterwards, however small, voids both the calibration and the signature (the two hash lines are not part of what is hashed).
-6. **Holdout look, then promotion** (below): `validate --holdout` (§3 command with `--holdout` added; one look per spec), then promotion (§11, or `strategy promote` once `CONFIRMED`).
+6. **Holdout look, then promotion** (below): `validate --holdout` (§3 command with `--holdout` added; one look per strategy), then promotion (§11, or `strategy promote` once `CONFIRMED`).
 
 `evidence trials` prints the selecting trials in the registry as JSON; `--family NAME` (a family or a strategy key) narrows it:
 ```powershell

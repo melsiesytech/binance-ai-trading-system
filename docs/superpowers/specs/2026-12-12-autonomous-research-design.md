@@ -138,6 +138,7 @@ All values provisional until signed. A candidate passes only if all hold:
 **Thresholds are provisional (owner clarification 4).** None of the numbers above can be signed until Phase 8 shows, for that exact threshold set, that zero-edge strategies pass in ≤ 5 of 100 simulated runs and a planted 0.2 R edge over 400 trades passes in ≥ 80 of 100. If the power test fails, the thresholds (or the data requirements) change, not the test.
 
 - Owner decision 2026-12-22 (D-42), after the power test failed: ≥ 600 in-sample trades and the planted edge tested over 600 (items 1 and thresholds); a 12-month holdout whose expectancy must be > 0, without a lower bound (item 4); instead of the 30% pair share, an 80% lower bound > 0 without the best pair (item 5); the drawdown of a typical 12 months instead of the whole history's (item 7); a leftover shorter than a 3-month window joins the window before it (item 5); 1,000 calibration runs per scenario at the same rates. See D-42.
+- Owner decision 2026-12-22 (D-97): one holdout look per strategy, whatever its version, until the window has rolled past that data (item 4).
 
 ### 6.5 Governance and state machine (Phase 11)
 States: `DRAFT → SCREENED → CONFIRMED → PAPER → (LIVE: never without separate owner authorisation)`, plus `SUSPENDED` and `RETIRED`.

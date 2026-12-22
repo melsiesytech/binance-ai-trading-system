@@ -216,10 +216,25 @@ def test_spec_that_already_used_the_window_is_refused(ledger: Ledger) -> None:
     assert refusal_reason(ledger, _spec(1), later, 10, "s1") == ""
 
 
-def test_non_selecting_trials_do_not_count(ledger: Ledger) -> None:
+def test_an_earlier_versions_holdout_run_counts(ledger: Ledger) -> None:
+    """D-97: validate records its holdout runs as non-selecting trials."""
     window = current_window(DAY, NOW)
-    ledger.record(_used(_spec(1), window.end, selecting=False))
-    assert refusal_reason(ledger, _spec(1), window, 10, "s1") == ""
+    ledger.record(_used(_spec(1), window.end, data_from=window.start, selecting=False))
+    assert "already used data" in refusal_reason(ledger, _spec(2), window, 10, "s1")
+    assert refusal_reason(ledger, _spec(2), window, 10, "s2") == ""
+
+
+def test_one_look_per_strategy_even_if_the_run_crashed(ledger: Ledger) -> None:
+    """The grant alone counts: a crashed run leaves no trials (D-97)."""
+    window = current_window(DAY, NOW)
+    assert request_access(ledger, _spec(1), window, NOW, 10, "s1").granted
+    with pytest.raises(HoldoutRefused, match="another version of s1 already looked"):
+        request_access(ledger, _spec(2), window, NOW, 10, "s1")
+    assert request_access(ledger, _spec(3), window, NOW, 10, "s10").granted  # another strategy
+    # refused while the windows overlap, free again once the window has rolled past
+    for rolls, free in ((1, False), (3, False), (4, True)):
+        later = current_window(DAY, NOW + rolls * ROLL)
+        assert (refusal_reason(ledger, _spec(2), later, 10, "s1") == "") is free
 
 
 def test_research_and_validate_share_the_holdout_start(ledger: Ledger, gate: GateConfig) -> None:

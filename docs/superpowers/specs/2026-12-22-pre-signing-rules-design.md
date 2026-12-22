@@ -55,3 +55,5 @@ Function bodies, test fixtures, wording of the rulebook text.
 The first build missed the power target at seed 0 (79 of 100; seeds 1000 and 2000 gave 82 and 85). The owner chose: a leftover shorter than a 3-month stability window joins the window before it, and every calibration scenario runs 1,000 times with the same rates (at most 5%, at least 80%). Results are in D-42.
 
 The separate review of the whole change then found that the 12-month drawdown windows left out up to the last 29 days of the history; the last 365 days are now always one of the windows, and the calibration was run again.
+
+The review also raised holdout looks per strategy. The owner chose: one look per strategy, whatever its version, until the window has rolled past that data (D-97).
