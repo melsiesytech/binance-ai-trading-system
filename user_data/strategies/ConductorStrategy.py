@@ -7,6 +7,8 @@ A thin adapter: all decisions belong to the ``trading_system`` package.
   * custom_stake_amount returns the risk engine's approved notional for this pair and
     signal candle, else 0 (Freqtrade then skips the trade): the proposal goes through
     ``RiskGate.assess`` on every call,
+  * in dry-run an ACTIVE trade-filter model (read-only, from ``default_models_dir()``) may
+    veto the top candidate before the gate; it never adds, sizes or approves a trade,
   * confirm_trade_entry re-checks the final amount × rate against that approval,
   * custom_stoploss / custom_exit use the opening strategy's stop and exit rules from the
     trade and the analysed candles only, never the ledger or the gate,
@@ -47,6 +49,7 @@ from trading_system.integrations.freqtrade.views import FreqtradeWallet
 from trading_system.intelligence.fundamentals import FundamentalsView, file_loader, load_policy
 from trading_system.intelligence.regime.rules import load_regime_config
 from trading_system.intelligence.selection import load_evidence
+from trading_system.models.artefact import default_models_dir
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
 from trading_system.risk.service import RiskGate
@@ -214,6 +217,8 @@ class ConductorStrategy(IStrategy):
             evidence=self.evidence,
             min_quote_volume_24h=self.regime_config.min_quote_volume_24h,
             fundamentals=self.fundamentals,
+            # dry-run only: an ACTIVE model may veto a candidate; never in research runs
+            models_dir=None if self.research else default_models_dir(),
         )
         self.risk_bridge = RiskBridge(self.source, self.timeframe)
 

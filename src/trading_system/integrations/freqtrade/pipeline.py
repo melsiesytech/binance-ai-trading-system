@@ -1,12 +1,17 @@
 """The Phase 5 research pipeline behind ConductorStrategy (ARCHITECTURE.md, ADR-0001).
 
     closed 1h candles → features → regime → strategy signals → selection (``analyse``)
-    → ranking across pairs → lineage records → ``RiskGate.assess`` (``PipelineProposalSource``)
+    → ranking across pairs → ACTIVE model veto → lineage records → ``RiskGate.assess``
+    (``PipelineProposalSource``)
 
 This module does not import Freqtrade. ConductorStrategy hands it plain callables and
 values (analysed frames, wallet numbers, market metadata), so everything here runs in
 unit and integration tests. The risk gate is called on every ``decision_for``: there is
 no other path from a signal to a stake.
+
+Outside research mode an ACTIVE trade-filter model (Phase 12) may only remove the top
+candidate: it never adds one, and never changes a stop, a size or a score. With no ACTIVE
+model the rules decide; an ACTIVE model that cannot be applied means no new entry (D-95).
 
 Exit helpers (``stop_for``, ``exit_for``) use only the trade and the analysed row: never
 the ledger or the gate, so exits keep working when those fail.
@@ -21,6 +26,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
+from pathlib import Path
 from typing import Any, Protocol
 
 import pandas as pd
@@ -34,6 +40,7 @@ from trading_system.domain.enums import (
     PositionStatus,
     RegimeLabel,
 )
+from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Fill, Order, Position
 from trading_system.domain.fundamentals import FundamentalAssessment
 from trading_system.domain.intelligence import (
@@ -54,13 +61,17 @@ from trading_system.features.pipeline import (
     resample_4h,
 )
 from trading_system.features.state import build_state
+from trading_system.governance.states import identity
 from trading_system.intelligence.fundamentals import FundamentalsView
 from trading_system.intelligence.regime.rules import RULESET, RegimeConfig, classify, evidence_for
-from trading_system.intelligence.selection import Candidate, Evidence, rank, select, top
+from trading_system.intelligence.selection import Candidate, Evidence, Ranked, rank, select, top
 from trading_system.intelligence.settings import (  # noqa: F401
     ResearchSettings,
     load_research_settings,
 )
+from trading_system.models.artefact import load_artefact, predict
+from trading_system.models.inputs import model_inputs
+from trading_system.models.registry import active_filter
 from trading_system.persistence.ledger import Ledger
 from trading_system.portfolio.correlation import pair_correlations
 from trading_system.portfolio.snapshot import ClosedTrade, MarkedPosition, build_snapshot
@@ -74,6 +85,8 @@ COL_SELECTED = "ts_selected"
 COL_STOP = "ts_stop"
 COL_TARGET = "ts_target"
 _SIGNAL_COLUMNS = ("entry", "stop", "target")
+FILTER_EVENT = "model.filter"
+_FILTER_MEMORY = timedelta(days=2)  # how long a candle's recorded filter result is kept
 
 
 def sig_col(key: str, column: str) -> str:
@@ -334,6 +347,7 @@ class PipelineProposalSource:
         evidence: Evidence | None = None,
         min_quote_volume_24h: float = 5_000_000.0,
         fundamentals: FundamentalsView,
+        models_dir: Path | None = None,
     ) -> None:
         self._ledger = ledger
         self._gate = gate
@@ -352,6 +366,9 @@ class PipelineProposalSource:
             raise ValueError("fundamentals and gate disagree on research mode")
         self._definitions: dict[str, StrategyDefinition] | None = None
         self._model: ModelVersion | None = None
+        self._models_dir = models_dir
+        # (strategy, pair, candle_open) → kept, for candles whose model.filter is recorded
+        self._filtered: dict[tuple[str, str, datetime], bool] = {}
 
     # -- the bridge's entry point ------------------------------------------------------
 
@@ -360,7 +377,7 @@ class PipelineProposalSource:
         row = _row_at(frame, candle_open)
         if frame is None or row is None or not row[COL_SELECTED]:
             return None
-        best = self._top(candle_open)
+        best = self._top(candle_open, now)
         if best is None or best.candidate.pair != pair:
             return None  # one open trade at a time: only the best candidate is proposed
         key = str(row[COL_SELECTED])
@@ -396,12 +413,17 @@ class PipelineProposalSource:
             return last
         return self._ledger.record(assessment)
 
-    def _top(self, candle_open: datetime) -> Any:
+    def _top(self, candle_open: datetime, now: datetime | None = None) -> Ranked | None:
+        """The one candidate of this candle that may become a proposal, or None (NO_TRADE).
+        The model filter applies to the rules' winner only: a veto gives NO_TRADE, never the
+        runner-up, and a tie stays NO_TRADE (a veto never turns NO_TRADE into a trade)."""
         candidates = []
+        rows: dict[str, pd.Series] = {}
         for p in self._pairs:
             r = _row_at(self._frames(p), candle_open)
             if r is None or not r[COL_SELECTED]:
                 continue
+            rows[p] = r
             candidates.append(
                 Candidate(
                     pair=p,
@@ -415,8 +437,76 @@ class PipelineProposalSource:
                     min_quote_volume_24h=self._min_quote_volume,
                 )
             )
-        now = candle_open + self._candle
-        return top(rank(candidates, self.current_evidence(now), self._research), self._research)
+        closed = candle_open + self._candle
+        ranked = rank(candidates, self.current_evidence(closed), self._research)
+        best = top(ranked, self._research)
+        if best is None:
+            return None
+        c = best.candidate
+        if not self._filter(c.pair, rows[c.pair], c.strategy_key, candle_open, now or closed):
+            return None
+        return best
+
+    def _filter(
+        self, pair: str, row: pd.Series, key: str, candle_open: datetime, now: datetime
+    ) -> bool:
+        """Whether the strategy's ACTIVE trade filter keeps this candidate. True in research
+        mode, without a models directory, or when the strategy has no ACTIVE filter (the
+        rules decide). The artefact is read and its hash checked on every call. Anything
+        that goes wrong with an ACTIVE model (or with finding out whether there is one),
+        a missing input, or a prediction ≤ 0 drops the candidate (D-95). Each application
+        is recorded once per strategy, pair and candle (``FILTER_EVENT``); if that record
+        cannot be written, the candidate is dropped. A recorded veto stands for the candle."""
+        if self._research or self._models_dir is None:
+            return True
+        mark = (key, pair, candle_open)
+        if self._filtered.get(mark) is False:
+            return False
+        payload: dict[str, Any] = {
+            "pair": pair,
+            "candle_open": candle_open.isoformat(),
+            "strategy": key,
+            "spec_hash": None,
+            "model": None,
+            "version": None,
+            "artefact_sha256": None,
+            "prediction": None,
+            "kept": False,
+            "fallback": None,
+        }
+        try:
+            spec = identity(self._ledger, self._strategies(now)[key])
+            payload["spec_hash"] = spec
+            active = active_filter(self._ledger, spec)
+            if active is None:
+                return True
+            version, art = active
+            payload.update(
+                model=version.name, version=version.version, artefact_sha256=art.artefact_sha256
+            )
+            doc = load_artefact(self._models_dir, art)
+            inputs = model_inputs(row, art.features)
+            if inputs is None:
+                payload["fallback"] = "inputs: a model input is missing or not finite"
+            else:
+                prediction = float(predict(doc, inputs))
+                payload.update(prediction=prediction, kept=prediction > 0)
+        except Exception as exc:  # fail closed: a model that cannot be applied means no entry
+            payload.update(
+                prediction=None, kept=False, fallback=f"{type(exc).__name__}: {exc}"[:500]
+            )
+        kept = bool(payload["kept"])
+        if mark in self._filtered:
+            return kept  # recorded for this candle already (R3)
+        try:
+            self._ledger.record(SystemEvent(recorded_at=now, kind=FILTER_EVENT, payload=payload))
+        except Exception:  # fail closed: an unrecorded application allows no entry
+            return False
+        self._filtered = {
+            m: v for m, v in self._filtered.items() if m[2] >= candle_open - _FILTER_MEMORY
+        }
+        self._filtered[mark] = kept
+        return kept
 
     def current_evidence(self, now: datetime) -> Evidence:
         """Research: the evidence file. Dry-run: only the regime cells stored with the
