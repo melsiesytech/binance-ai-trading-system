@@ -4,7 +4,7 @@ summary."""
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +12,7 @@ import pytest
 
 from trading_system.evidence.trials import spec_hash
 from trading_system.ops import governance as gov
-from trading_system.ops.alerts import Alert
+from trading_system.ops.alerts import Alert, Alerter, CheckState
 
 SPEC = spec_hash("trend-pullback", "1.0.0", "a" * 64, "b" * 64)
 NOW = datetime(2026, 12, 22, 12, tzinfo=UTC)
@@ -80,3 +80,39 @@ def test_job_reports_failed_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     job = gov.governance_job(object(), lambda: [], gov.GovernancePaths(tmp_path, tmp_path))  # type: ignore[arg-type]
     out = job(NOW)
     assert not out.ok and out.summary == "promotion open; nothing to do"
+
+
+class _Sink:
+    def __init__(self) -> None:
+        self.sent: list[Alert] = []
+
+    def send(self, alert: Alert) -> bool:
+        self.sent.append(alert)
+        return True
+
+
+def test_persisting_conditions_go_through_the_alerter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = CheckState("critical", "rules unusable")
+    result = gov.GovernanceRun(
+        transitions=[],
+        frozen=["x"],
+        notes=[],
+        alerts=[],
+        conditions={"governance.rules": bad, "governance.check.k": CheckState("ok", "ok")},
+    )
+    monkeypatch.setattr(gov, "run_once", lambda *a: result)
+    paths = gov.GovernancePaths(tmp_path, tmp_path)
+    sink = _Sink()
+    alerter = Alerter(sink, timedelta(hours=6))
+    job = gov.governance_job(object(), lambda: ["k"], paths, observe=alerter.observe)  # type: ignore[arg-type]
+    for hours in range(5):  # hourly runs: one alert, no repeat inside the window
+        assert list(job(NOW + timedelta(hours=hours)).alerts) == []
+    assert [(a.level, a.key) for a in sink.sent] == [("critical", "governance.rules")]
+    # without an Alerter (the CLI), a condition that is not ok is an alert of the run
+    plain = gov.governance_job(object(), lambda: ["k"], paths)  # type: ignore[arg-type]
+    assert [(a.level, a.key) for a in plain(NOW).alerts] == [("critical", "governance.rules")]
+    assert gov.condition_alerts(result) == [
+        Alert("critical", "governance.rules", "governance.rules: rules unusable")
+    ]

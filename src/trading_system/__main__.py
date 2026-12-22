@@ -230,7 +230,13 @@ def _strategy(args: argparse.Namespace) -> int:
             print(json.dumps(out))
             return 0
         if args.strategy_command == "promote":
+            from trading_system.integrations.freqtrade.guard import load_allowlist
+
             gate_cfg, risk_cfg = _gate_and_risk(_config_dir())
+            try:
+                allowlist = load_allowlist(_config_dir() / "freqtrade" / "pairs.json")
+            except (OSError, ValueError) as exc:
+                raise pr.PromotionRefused([f"pair allowlist unusable: {exc}"]) from exc
             row = pr.promote(
                 ledger,
                 args.key,
@@ -241,6 +247,7 @@ def _strategy(args: argparse.Namespace) -> int:
                 risk_cfg.risk_per_trade,
                 now,
                 stamp=_rule_stamp(ledger, _config_dir()),
+                allowlist=allowlist,
             )
         elif args.strategy_command == "suspend":
             stamp = _rule_stamp(ledger, _config_dir())
@@ -364,8 +371,8 @@ def _governance_run_once() -> int:
     always; promotion only when every signature holds). Prints what it did; exit 1 when the
     ledger cannot be read or a wanted change was not written."""
     from trading_system.integrations.freqtrade.launch import _config_dir
-    from trading_system.ops.governance import GovernancePaths, run_once
-    from trading_system.ops.service import _keys
+    from trading_system.ops.governance import GovernancePaths, condition_alerts, run_once
+    from trading_system.ops.service import REPORTS_ROOT, _keys
 
     config_dir = _config_dir()
     opened = _ledger_from_settings()
@@ -376,7 +383,7 @@ def _governance_run_once() -> int:
         result = run_once(
             ledger,
             _keys(config_dir),
-            GovernancePaths(config_dir, Path("reports")),
+            GovernancePaths(config_dir, REPORTS_ROOT),
             datetime.now(UTC),
         )
     except Exception as exc:  # type name only: never the URL
@@ -400,7 +407,10 @@ def _governance_run_once() -> int:
                 ],
                 "frozen": result.frozen,
                 "notes": result.notes,
-                "alerts": [{"level": a.level, "key": a.key, "text": a.text} for a in result.alerts],
+                "alerts": [
+                    {"level": a.level, "key": a.key, "text": a.text}
+                    for a in [*result.alerts, *condition_alerts(result)]
+                ],
             }
         )
     )

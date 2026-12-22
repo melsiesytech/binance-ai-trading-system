@@ -36,7 +36,7 @@ from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
 from trading_system.governance import signing
 from trading_system.governance.replay import ReplayResult
-from trading_system.governance.states import apply_transition
+from trading_system.governance.states import TransitionRefused, apply_transition
 from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.intelligence.evaluation.trades import TradeOutcome
 from trading_system.ops import governance as gov
@@ -502,13 +502,30 @@ def test_parity_before_entry_ignored(
     assert current(ledger).status is StrategyStatus.PAPER
 
 
-def test_narrowed_parity_after_entry_ignored(
+def test_narrowed_parity_failure_after_entry_suspends(
     ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paper(ledger)
-    parity(ledger, PAPER_AT + H, share=0.5, pairs=["BTC/USDT", "ETH/USDT"])
+    check = parity(ledger, PAPER_AT + H, share=0.5, pairs=["BTC/USDT", "ETH/USDT"])
     feed(monkeypatch, [])
-    assert run(ledger, paths, PAPER_AT + 2 * H).transitions == []
+    out = run(ledger, paths, PAPER_AT + 2 * H)
+    assert [t.rule for t in out.transitions] == ["suspend.parity"]
+    assert out.transitions[0].evidence["parity_check_id"] == str(check.id)
+    assert out.transitions[0].evidence["full_parity_check_id"] is None
+
+
+def test_narrowed_pass_newer_than_failing_full_check_still_suspends(
+    ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paper(ledger)
+    full = parity(ledger, PAPER_AT + H, share=0.5)
+    narrowed = parity(ledger, PAPER_AT + 2 * H, pairs=["BTC/USDT", "ETH/USDT"])  # passes
+    feed(monkeypatch, [])
+    out = run(ledger, paths, PAPER_AT + 3 * H)
+    assert [t.rule for t in out.transitions] == ["suspend.parity"]
+    evidence = out.transitions[0].evidence
+    assert evidence["parity_check_id"] == str(narrowed.id)
+    assert evidence["full_parity_check_id"] == str(full.id)
 
 
 def _loosen(config_dir: Path) -> None:
@@ -542,7 +559,7 @@ def test_unusable_rules_still_suspend(
     out = run(ledger, paths, T0 + 2 * H)
     assert [t.rule for t in out.transitions] == ["suspend.expectancy"]
     assert out.frozen[0].startswith("governance rules unusable: ")
-    assert any(a.key == "governance.rules" and a.level == "critical" for a in out.alerts)
+    assert out.conditions["governance.rules"].level == "critical"
 
 
 def test_unusable_rules_without_snapshot_suspend_paper(
@@ -554,7 +571,7 @@ def test_unusable_rules_without_snapshot_suspend_paper(
     out = run(ledger, paths, T0 + H)
     assert [t.rule for t in out.transitions] == ["suspend.rules_unusable"]
     assert current(ledger).status is StrategyStatus.SUSPENDED
-    assert any(a.key == "governance.rules" and a.level == "critical" for a in out.alerts)
+    assert out.conditions["governance.rules"].level == "critical"
     # no usable retirement values: it stays SUSPENDED (no trades), never retired or reinstated
     since = suspended_at(ledger)
     ledger.record(evidence_row("forward_test", since, n=60))
@@ -651,6 +668,163 @@ def test_reinstates_on_forward_evidence_when_open(
     assert current(ledger).status is StrategyStatus.PAPER
     # the original promotion's evidence carries on
     assert [e.strategy_key for e in pr.evidence_for(ledger, [current(ledger)]).entries] == [KEY]
+
+
+def test_no_reinstatement_without_usable_reference(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    open_all(config_dir, ledger)
+    paper(ledger, with_reference=False)
+    feed(monkeypatch, [])
+    out = run(ledger, paths, T0 + H)
+    assert [t.rule for t in out.transitions] == ["suspend.no_reference"]
+    since = suspended_at(ledger)
+    ledger.record(evidence_row("forward_test", since, n=60))  # would pass on its own
+    out = run(ledger, paths, since + timedelta(days=31))
+    assert out.transitions == [] and current(ledger).status is StrategyStatus.SUSPENDED
+    assert any("no usable one-slot reference" in n for n in out.notes)
+    reference(ledger)
+    out = run(ledger, paths, since + timedelta(days=32))
+    assert [t.rule for t in out.transitions] == ["reinstate.forward"]
+
+
+def _reinstatable(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> datetime:
+    """Promotion open, the strategy suspended by the rules, and a passing forward test."""
+    open_all(config_dir, ledger)
+    paper(ledger)
+    suspend_by_rules(ledger, paths, monkeypatch, T0 + 20 * H)
+    since = suspended_at(ledger)
+    ledger.record(evidence_row("forward_test", since, n=60))
+    return since
+
+
+def test_failed_retirement_check_blocks_reinstatement(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    since = _reinstatable(ledger, paths, config_dir, monkeypatch)
+
+    def broken(*_a: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(gov, "retirement_check", broken)
+    out = run(ledger, paths, since + timedelta(days=31))
+    assert out.frozen == [] and out.transitions == [] and out.failed
+    assert current(ledger).status is StrategyStatus.SUSPENDED
+    condition = out.conditions[f"governance.check.{KEY}"]
+    assert condition.level == "critical" and "retirement check failed" in condition.detail
+    monkeypatch.undo()  # the check works again: the same evidence reinstates, condition ok
+    out = run(ledger, paths, since + timedelta(days=32))
+    assert [t.rule for t in out.transitions] == ["reinstate.forward"]
+    assert out.conditions[f"governance.check.{KEY}"].level == "ok"
+
+
+def test_refused_retirement_write_blocks_reinstatement(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    since = _reinstatable(ledger, paths, config_dir, monkeypatch)
+    real = gov.apply_transition
+
+    def refuse_retired(ledger: Ledger, d: StrategyDefinition, to: Any, **kw: Any) -> Any:
+        if to is StrategyStatus.RETIRED:
+            raise TransitionRefused("refused for the test")
+        return real(ledger, d, to, **kw)
+
+    monkeypatch.setattr(gov, "apply_transition", refuse_retired)
+    out = run(ledger, paths, since + timedelta(days=90))  # retirement fires; write refused
+    assert out.transitions == [] and out.failed
+    assert current(ledger).status is StrategyStatus.SUSPENDED  # not reinstated
+    assert out.conditions[f"governance.check.{KEY}"].level == "critical"
+    assert all(a.level != "info" for a in out.alerts)
+
+
+def test_refused_suspension_when_already_suspended_meanwhile_is_quiet(
+    ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = paper(ledger)
+    real = gov.apply_transition
+
+    def owner_first(ledger: Ledger, d: StrategyDefinition, to: Any, **kw: Any) -> Any:
+        if to is StrategyStatus.SUSPENDED:
+            pr.suspend(ledger, KEY, "owner says stop", kw["now"] - timedelta(microseconds=1))
+            raise TransitionRefused("status changed meanwhile")
+        return real(ledger, d, to, **kw)
+
+    monkeypatch.setattr(gov, "apply_transition", owner_first)
+    feed(monkeypatch, outcomes(row, 20, T0 + H))
+    out = run(ledger, paths, T0 + 2 * H)
+    assert out.transitions == [] and not out.failed and out.alerts == []
+    assert out.conditions[f"governance.check.{KEY}"].level == "ok"
+    assert any("already SUSPENDED (changed meanwhile)" in n for n in out.notes)
+    assert current(ledger).status is StrategyStatus.SUSPENDED
+
+
+def _rising(n: int, start: datetime) -> Any:
+    """Hourly candles rising 0.5 % an hour from ``start``: a long trade made at any candle wins."""
+    from research import screenkit as sk
+
+    p = [100.0 * 1.005**k for k in range(n + 1)]
+    rows = [(p[k], p[k + 1] * 1.001, p[k] * 0.999, p[k + 1]) for k in range(n)]
+    return sk.base(rows, symbol="BTC/USDT", start=start), p
+
+
+def test_real_forward_test_after_real_suspension_reinstates(
+    ledger: Ledger, paths: gov.GovernancePaths, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The research producer and the ops job agree on the suspension time exactly: the job's
+    own suspension (at a time with microseconds), read back by ``suspension_time`` and stored
+    by the real ``forward_test`` as ``data_from``, is matched by the job's reinstatement."""
+    from research import screenkit as sk
+
+    from trading_system.intelligence.settings import ResearchSettings
+    from trading_system.research import governance as research_gov
+    from trading_system.research.screener.costs import research_costs
+
+    open_all(config_dir, ledger)
+    paper(ledger)
+    at = T0 + 20 * H + timedelta(microseconds=123457)
+    suspend_by_rules(ledger, paths, monkeypatch, at)
+    row, since = research_gov.suspension_time(ledger, KEY)
+    assert since == at and row.status is StrategyStatus.SUSPENDED
+
+    start = at.replace(minute=0, second=0, microsecond=0) - 12 * H
+    n = 24 * 35
+    base, p = _rising(n, start)
+    entries = {k: (p[k] * 0.98, None) for k in range(13, n - 10, 20)}
+    strategy = sk.strategy(
+        entries,
+        path="vector",
+        exits=[{"block": "time_stop", "args": {"hours": "$max_hours"}}],
+        max_hours=4,
+    )
+    end = start + n * H
+    settings = ResearchSettings(half_spread=0.0002, est_slippage=0.0005)
+    forward = research_gov.forward_test(
+        ledger,
+        {"BTC/USDT": base},
+        KEY,
+        row.version,
+        SPEC,
+        strategy,
+        sk.params(strategy.doc),
+        suspended_at=since,
+        end=end,
+        costs=research_costs(settings).stressed(2.0, 3.0),
+        half_spread=settings.half_spread,
+        fundamentals=None,
+        now=end + H,
+        multipliers={},
+    )
+    stored = ledger.latest(GovernanceEvidence, kind="forward_test", spec_hash=SPEC)
+    assert stored is not None and stored.id == forward.id
+    assert stored.data_from == since and len(stored.trades) >= 30
+    feed(monkeypatch, [])
+    out = run(ledger, paths, end + 2 * H)
+    assert [t.rule for t in out.transitions] == ["reinstate.forward"]
+    assert out.transitions[0].evidence["forward_test_id"] == str(forward.id)
+    assert out.transitions[0].evidence["suspended_at"] == since.isoformat()
+    assert current(ledger).status is StrategyStatus.PAPER
 
 
 def test_too_few_forward_trades_no_reinstatement(
@@ -760,7 +934,8 @@ def test_job_never_records_orders_or_decisions(
 
 
 def _other_suspended(ledger: Ledger) -> tuple[StrategyDefinition, str]:
-    """range-reversion, SUSPENDED by the rules, with a passing forward test."""
+    """range-reversion, SUSPENDED by the rules, with a one-slot reference and a passing
+    forward test."""
     item = load_registry(ROOT / "config/strategies")[OTHER]
     cv = ledger.record(item.config_version.model_copy(update={"recorded_at": T0}))
     row = ledger.record(
@@ -786,6 +961,17 @@ def _other_suspended(ledger: Ledger) -> tuple[StrategyDefinition, str]:
             event_kind="strategy.test",
             now=T0 + i * timedelta(milliseconds=1),
         )
+    ledger.record(
+        evidence_row(
+            "one_slot_reference",
+            T0 - timedelta(days=200),
+            n=90,
+            spec=spec,
+            key=OTHER,
+            version=row.version,
+            recorded_at=T0,
+        )
+    )
     ledger.record(
         evidence_row(
             "forward_test", row.recorded_at, n=60, spec=spec, key=OTHER, version=row.version
@@ -889,6 +1075,7 @@ def test_owner_promotion_refused_when_paper_appears_before_write(
             *_risk(config_dir),
             T0 + timedelta(days=2),
             stamp=STAMP,
+            allowlist=ALLOW,
         )
     assert current(ledger).status is StrategyStatus.CONFIRMED
 

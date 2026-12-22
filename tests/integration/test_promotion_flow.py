@@ -33,6 +33,7 @@ from trading_system.evidence.gate import load_gate
 from trading_system.evidence.inputs import perturbations
 from trading_system.evidence.trials import spec_hash
 from trading_system.governance.states import RuleStamp
+from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
 from trading_system.risk import controls
@@ -43,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ITEM = load_registry(ROOT / "config/strategies")["trend-pullback"]
 CFG = load_gate(ROOT / "config/intelligence/gate.yaml")
 RISK = (Decimal("0.05"), Decimal("0.0025"))  # config/risk/provisional.yaml
+ALLOW = load_allowlist(ROOT / "config/freqtrade/pairs.json")
 APPROVED = CFG.model_copy(
     update={
         "approved_sha256": CFG.thresholds_sha256(),
@@ -75,10 +77,18 @@ def ledger(ledger_url: str) -> Iterator[Ledger]:
     engine.dispose()
 
 
-def record_parity(ledger: Ledger, *, spec: str = SPEC, share: float = 1.0) -> ParityCheck:
+def record_parity(
+    ledger: Ledger,
+    *,
+    spec: str = SPEC,
+    share: float = 1.0,
+    pairs: list[str] | None = None,
+    at: datetime = T0,
+) -> ParityCheck:
+    """A parity check over the full pair allowlist unless ``pairs`` narrows it."""
     return ledger.record(
         ParityCheck(
-            recorded_at=T0,
+            recorded_at=at,
             spec_hash=spec,
             strategy_key="trend-pullback",
             version=ITEM.definition.version,
@@ -93,6 +103,7 @@ def record_parity(ledger: Ledger, *, spec: str = SPEC, share: float = 1.0) -> Pa
                 "expectancy_screener_r": 0.2,
                 "expectancy_freqtrade_r": 0.2,
                 "expectancy_diff_r": 0.0,
+                "pairs": list(ALLOW if pairs is None else pairs),
             },
             report_path="/nowhere/parity.json",
             report_sha256="e" * 64,
@@ -201,7 +212,9 @@ def write_report(tmp_path: Path, **over: Any) -> Path:
 
 
 def promote(ledger: Ledger, report: Path, reason: str, cfg: Any, at: datetime) -> Any:
-    return pr.promote(ledger, "trend-pullback", report, reason, cfg, *RISK, at, stamp=STAMP)
+    return pr.promote(
+        ledger, "trend-pullback", report, reason, cfg, *RISK, at, stamp=STAMP, allowlist=ALLOW
+    )
 
 
 def test_full_flow(ledger: Ledger, tmp_path: Path) -> None:
@@ -264,6 +277,16 @@ def test_promote_writes_transition_record(ledger: Ledger, tmp_path: Path) -> Non
     event = ledger.latest_event([pr.PROMOTED])
     assert event is not None and event.payload["transition_id"] == str(change.id)
     assert event.payload["reference_id"] == str(reference.id)
+
+
+def test_promotion_record_names_the_full_allowlist_parity(ledger: Ledger, tmp_path: Path) -> None:
+    seed(ledger)
+    full = ledger.latest(ParityCheck, spec_hash=SPEC)
+    narrowed = record_parity(ledger, pairs=ALLOW[:1], at=T0 + US)  # newer, over one pair
+    assert full is not None and ledger.latest(ParityCheck, spec_hash=SPEC) == narrowed
+    promote(ledger, write_report(tmp_path), "holdout passed", APPROVED, T0 + S)
+    change = ledger.latest(StrategyTransition, strategy_key="trend-pullback")
+    assert change is not None and change.evidence["parity_id"] == str(full.id)
 
 
 def test_paper_strategy_is_eligible_and_ranked(ledger: Ledger, tmp_path: Path) -> None:

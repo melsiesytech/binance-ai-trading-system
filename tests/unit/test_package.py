@@ -151,7 +151,9 @@ GOVERNANCE_AND_OPS = {
 def test_governance_and_ops_never_import_research() -> None:
     """Every module under governance/ and ops/, listed by name so a new one is looked at."""
     found = {
-        str(p.relative_to(SRC)) for d in ("governance", "ops") for p in (SRC / d).rglob("*.py")
+        p.relative_to(SRC).as_posix()
+        for d in ("governance", "ops")
+        for p in (SRC / d).rglob("*.py")
     }
     assert found == GOVERNANCE_AND_OPS
     offenders = [

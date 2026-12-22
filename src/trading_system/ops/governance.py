@@ -9,6 +9,11 @@ signed or not (spec 6.5):
 2. a SUSPENDED strategy is retired when a retirement rule fires (never without usable rules:
    it then stays SUSPENDED, which opens no trades).
 
+Parity after entry is judged on the newest check over any pair set and on the newest check
+over the full allowlist; either failing suspends. A risk-reducing step that fails or is
+refused blocks every forward step of that strategy in the same run, and is reported as a
+persisting condition (``GovernanceRun.conditions``) that the ops ``Alerter`` de-duplicates.
+
 Only then, and only when ``freeze_reasons`` is empty (governance rules signed, gate signed and
 calibrated, kill switch off), may one forward step run per strategy: DRAFT/BACKTESTED ->
 SCREENED, SCREENED -> CONFIRMED, CONFIRMED -> PAPER (through ``check_promotion``), or
@@ -39,7 +44,7 @@ from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
 from trading_system.domain.research import ParityCheck, ResearchTrial
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import GateConfig, ParityGate, load_gate
-from trading_system.evidence.inputs import SCHEMA, report_spec_hash
+from trading_system.evidence.inputs import SCHEMA, latest_full_parity, report_spec_hash
 from trading_system.governance import rules as gr
 from trading_system.governance.decisions import (
     Check,
@@ -61,7 +66,7 @@ from trading_system.governance.states import (
 from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.intelligence.evaluation.ledger_view import trade_outcomes
 from trading_system.intelligence.evaluation.trades import TradeOutcome
-from trading_system.ops.alerts import Alert
+from trading_system.ops.alerts import Alert, CheckState
 from trading_system.ops.scheduler import JobResult
 from trading_system.persistence.ledger import Ledger
 from trading_system.risk import controls
@@ -80,6 +85,8 @@ _US = timedelta(microseconds=1)
 _REASON_MAX = 300
 SUSPENDED_KIND = "strategy.suspended"
 RETIRED_KIND = "strategy.retired"
+RULES_CONDITION = "governance.rules"
+_DONE = frozenset({StrategyStatus.SUSPENDED, StrategyStatus.RETIRED})
 REINSTATED_KIND = "strategy.reinstated"
 _FORWARD_KIND = {
     StrategyStatus.SCREENED: "strategy.screened",
@@ -105,14 +112,28 @@ class GovernancePaths:
 @dataclass(frozen=True)
 class GovernanceRun:
     """What one run did: the transitions it wrote, why promotion is frozen (empty: open),
-    one note per strategy and step, and the owner's alerts. ``failed``: a write the job
-    wanted to make (a suspension or retirement) did not happen."""
+    one note per strategy and step, and the owner's one-off alerts (a suspension, retirement,
+    promotion or reinstatement). ``failed``: a write the job wanted to make (a suspension or
+    retirement) did not happen. ``conditions``: states that persist from run to run (the rules
+    unusable, a risk-reducing step that could not be done), keyed ``governance.rules`` and
+    ``governance.check.<key>``; the ops service passes them to ``Alerter.observe`` so a
+    persisting condition is alerted once per repeat window, not every run."""
 
     transitions: list[StrategyTransition]
     frozen: list[str]
     notes: list[str]
     alerts: list[Alert]
     failed: bool = False
+    conditions: dict[str, CheckState] = field(default_factory=dict)
+
+
+def condition_alerts(run: GovernanceRun) -> list[Alert]:
+    """The run's conditions that are not ok, as alerts (for callers without an ``Alerter``)."""
+    return [
+        Alert(state.level, key, f"{key}: {state.detail}")
+        for key, state in run.conditions.items()
+        if state.level != "ok"
+    ]
 
 
 def find_promotion_report(validation_dir: Path, spec: str) -> Path | None:
@@ -169,7 +190,10 @@ class _Run:
     transitions: list[StrategyTransition] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     alerts: list[Alert] = field(default_factory=list)
+    conditions: dict[str, CheckState] = field(default_factory=dict)
     failed: bool = False
+    blocked: set[str] = field(default_factory=set)
+    """Keys whose risk-reducing step failed or was refused in this run: no forward step."""
     _outcomes: list[TradeOutcome] | None = None
     _allowlist: list[str] | None = None
 
@@ -189,17 +213,23 @@ class _Run:
     def full_parity(self, spec: str, after: datetime | None = None) -> ParityCheck | None:
         """The newest ParityCheck of ``spec`` (recorded after ``after``) over exactly the full
         allowlist; a check over a narrowed pair set does not count."""
-        allow = sorted(self.allowlist())
-        rows = self.ledger.recorded_since(ParityCheck, after or _EPOCH, spec_hash=spec)
-        for row in rows:  # newest first
-            if after is not None and row.recorded_at <= after:
-                continue
-            pairs = row.metrics.get("pairs")
-            if not isinstance(pairs, list) or not all(isinstance(p, str) for p in pairs):
-                continue
-            if sorted(pairs) == allow:
-                return row
-        return None
+        return latest_full_parity(self.ledger, spec, self.allowlist(), after)
+
+    def parity_after(self, spec: str, after: datetime) -> ParityCheck | None:
+        """The newest ParityCheck of ``spec`` recorded after ``after``, over any pair set."""
+        rows = self.ledger.recorded_since(ParityCheck, after, spec_hash=spec)
+        return next((r for r in rows if r.recorded_at > after), None)  # newest first
+
+    # -- persisting conditions -----------------------------------------------------------------
+
+    def trouble(self, key: str, detail: str) -> None:
+        """A risk-reducing step of ``key`` could not be done: critical until it can."""
+        name = f"governance.check.{key}"
+        before = self.conditions.get(name)
+        text = detail if before is None else f"{before.detail}; {detail}"
+        self.conditions[name] = CheckState("critical", text[: _REASON_MAX * 2])
+        self.blocked.add(key)
+        self.failed = True
 
     # -- writing -----------------------------------------------------------------------------
 
@@ -237,22 +267,31 @@ class _Run:
     def reduce(
         self, d: StrategyDefinition, to: StrategyStatus, check: Check, evidence: dict[str, Any]
     ) -> StrategyDefinition | None:
-        """A risk-reducing change, with a critical alert; a failed write is alerted too."""
+        """A risk-reducing change, with a critical alert. A write that fails or is refused
+        blocks every forward step of the strategy in this run. It is a persisting condition,
+        unless the strategy is already SUSPENDED or RETIRED by a newer row (the other change
+        won the race)."""
+        key = d.strategy_key
         kind = SUSPENDED_KIND if to is StrategyStatus.SUSPENDED else RETIRED_KIND
         try:
             row = self.change(d, to, check, evidence, kind)
         except Exception as exc:  # the ledger refused the write: tell the owner, try next run
             row = None
-            self.notes.append(f"{d.strategy_key}: {to.value} not written: {_error(exc)}")
+            self.notes.append(f"{key}: {to.value} not written: {_error(exc)}")
         if row is None:
-            self.failed = True
-            self.alerts.append(
-                Alert(
-                    "critical",
-                    f"governance.{d.strategy_key}",
-                    f"{d.strategy_key} {d.version} should be {to.value} ({check.rule}) but the "
-                    "change was not written; the job retries every run.",
-                )
+            self.blocked.add(key)
+            try:
+                newest = self.ledger.latest(StrategyDefinition, strategy_key=key)
+            except Exception as exc:
+                newest = None
+                self.notes.append(f"{key}: re-reading the status failed: {_error(exc)}")
+            if newest is not None and newest.id != d.id and newest.status in _DONE:
+                self.notes.append(f"{key}: already {newest.status.value} (changed meanwhile)")
+                return None
+            self.trouble(
+                key,
+                f"{key} {d.version} should be {to.value} ({check.rule}) but the change was "
+                "not written; the job retries every run.",
             )
             return None
         self.alerts.append(
@@ -297,13 +336,26 @@ class _Run:
         dry_run_r = [o.r_multiple for o in mine]
         ref = self.reference(spec)
         reference_r = None if ref is None else [t.r for t in ref.trade_rs()]
-        parity = self.full_parity(spec, after=entry)
-        if parity is not None and self.gate is None:
+        # Both the newest check after entry (any pair set) and the newest full-allowlist one are
+        # judged: either failing suspends, so a narrowed pass cannot hide a full failure.
+        parity = self.parity_after(spec, entry)
+        full = self.full_parity(spec, after=entry)
+        candidates = [parity] if parity is not None else []
+        if full is not None and (parity is None or full.id != parity.id):
+            candidates.append(full)
+        if candidates and self.gate is None:
             raise ValueError("gate.yaml unusable: the parity check after entry cannot be judged")
         gate_parity = _NO_PARITY if self.gate is None else self.gate.parity
-        checks = suspension_checks(
-            dry_run_r, reference_r, parity, [r.suspension for r in self.sets], gate_parity
-        )
+        suspension = [r.suspension for r in self.sets]
+        first = candidates[0] if candidates else None
+        checks = suspension_checks(dry_run_r, reference_r, first, suspension, gate_parity)
+        for extra in candidates[1:]:
+            seen = {(c.rule, c.reason) for c in checks}
+            checks += [
+                c
+                for c in suspension_checks(dry_run_r, reference_r, extra, suspension, gate_parity)
+                if c.rule in ("suspend.parity", "suspend.data") and (c.rule, c.reason) not in seen
+            ]
         checks.sort(key=lambda c: _ORDER.get(c.rule, len(_ORDER)))
         n = len(dry_run_r)
         mean = _finite(sum(dry_run_r) / n) if n else None
@@ -314,7 +366,8 @@ class _Run:
             "p5_r": None,
             "reference_id": None if ref is None else str(ref.id),
             "reference_trades": 0 if reference_r is None else len(reference_r),
-            "parity_check_id": None if parity is None else str(parity.id),
+            "parity_check_id": None if first is None else str(first.id),
+            "full_parity_check_id": None if full is None else str(full.id),
             "checks": [{"rule": c.rule, "reason": c.reason, "metrics": c.metrics} for c in checks],
         }
         if checks:
@@ -383,14 +436,7 @@ class _Run:
             check = retirement_check(len(into), since, self.now, [r.retirement for r in self.sets])
         except Exception as exc:
             self.notes.append(f"{d.strategy_key}: retirement check failed: {_error(exc)}")
-            self.alerts.append(
-                Alert(
-                    "critical",
-                    f"governance.{d.strategy_key}",
-                    f"retirement check failed: {_error(exc)}",
-                )
-            )
-            self.failed = True
+            self.trouble(d.strategy_key, f"retirement check failed: {_error(exc)}")
             return d
         if not check.fire:
             self.notes.append(f"{d.strategy_key}: SUSPENDED ({check.reason})")
@@ -452,7 +498,7 @@ class _Run:
                 self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {'; '.join(reasons)}")
                 return
             evidence, payload = promotion_record(
-                self.ledger, d, spec, report, digest, path.name, gate
+                self.ledger, d, spec, report, digest, path.name, gate, allowlist=self.allowlist()
             )
         except PromotionRefused as exc:
             self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {exc}")
@@ -477,6 +523,11 @@ class _Run:
         owner_forced = suspension.trigger == "owner"
         if owner_forced:
             self.notes.append(f"{d.strategy_key}: stays SUSPENDED (suspended by the owner)")
+            return
+        ref = self.reference(spec)
+        reference_r = [] if ref is None else [t.r for t in ref.trade_rs()]
+        if not reference_r or not all(math.isfinite(r) for r in reference_r):
+            self.notes.append(f"{d.strategy_key}: stays SUSPENDED (no usable one-slot reference)")
             return
         since = suspension.recorded_at
         forward = next(
@@ -529,16 +580,17 @@ class _Run:
             spec = identity(self.ledger, d)
         except TransitionRefused as exc:
             self.notes.append(f"{key}: {exc}")
-            self.alerts.append(Alert("critical", f"governance.{key}", f"{key}: {exc}"))
-            self.failed = True
+            self.trouble(key, f"{key}: {exc}")
             return
         start = d
         if d.status in LIVE_STATUSES:
             d = self.suspend_live(d, spec)
         if d.status is StrategyStatus.SUSPENDED:
             d = self.retire_suspended(d, spec)
-        if d is not start or self.frozen:
-            return  # at most one change per strategy and run; nothing forward while frozen
+        if d is not start or self.frozen or key in self.blocked:
+            # at most one change per strategy and run; nothing forward while frozen or after a
+            # risk-reducing step failed or was refused
+            return
         try:
             self.forward(d, spec)
         except Exception as exc:  # anything doubtful: no promotion
@@ -575,38 +627,46 @@ def run_once(
     )
     run = _Run(ledger, paths, now, state, sets, gate, risk, frozen, gr.stamp(state, gate))
     if not sets:
-        run.alerts.append(
-            Alert(
-                "critical",
-                "governance.rules",
-                "Governance rules unusable "
-                f"({state.error or gr.UNUSABLE_SNAPSHOT}): promotion is frozen and every PAPER "
-                "strategy is suspended until the rules are fixed and signed.",
-            )
+        run.conditions[RULES_CONDITION] = CheckState(
+            "critical",
+            f"Governance rules unusable ({state.error or gr.UNUSABLE_SNAPSHOT}): promotion is "
+            "frozen and every PAPER strategy is suspended until the rules are fixed and signed.",
         )
     elif state.current is None:
-        run.alerts.append(
-            Alert(
-                "critical",
-                "governance.rules",
-                f"governance.yaml unusable ({state.error}): promotion is frozen; suspension "
-                "and retirement run with the last signed rules.",
-            )
+        run.conditions[RULES_CONDITION] = CheckState(
+            "critical",
+            f"governance.yaml unusable ({state.error}): promotion is frozen; suspension and "
+            "retirement run with the last signed rules.",
         )
+    else:
+        run.conditions[RULES_CONDITION] = CheckState("ok", "ok")
     for key in keys:
         run.strategy(key)
-    return GovernanceRun(run.transitions, frozen, run.notes, run.alerts, run.failed)
+        run.conditions.setdefault(f"governance.check.{key}", CheckState("ok", "ok"))
+    return GovernanceRun(run.transitions, frozen, run.notes, run.alerts, run.failed, run.conditions)
 
 
 def governance_job(
-    ledger: Ledger, keys: Callable[[], Sequence[str]], paths: GovernancePaths
+    ledger: Ledger,
+    keys: Callable[[], Sequence[str]],
+    paths: GovernancePaths,
+    observe: Callable[[str, CheckState, datetime], None] | None = None,
 ) -> Callable[[datetime], JobResult]:
+    """``observe`` (the ops ``Alerter.observe``) receives the run's persisting conditions, so
+    each is alerted once per repeat window; without it they become alerts of this run."""
+
     def job(now: datetime) -> JobResult:
         result = run_once(ledger, keys(), paths, now)
         head = (
             f"promotion frozen: {'; '.join(result.frozen)}" if result.frozen else "promotion open"
         )
         summary = "; ".join([head, *(result.notes or ([] if result.frozen else ["nothing to do"]))])
-        return JobResult(not result.failed, summary, result.alerts)
+        alerts = list(result.alerts)
+        if observe is None:
+            alerts += condition_alerts(result)
+        else:
+            for key, state in result.conditions.items():
+                observe(key, state, now)
+        return JobResult(not result.failed, summary, alerts)
 
     return job

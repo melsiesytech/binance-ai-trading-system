@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -28,7 +29,7 @@ from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.governance import GovernanceEvidence
 from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
-from trading_system.domain.research import HoldoutAccess, ParityCheck
+from trading_system.domain.research import HoldoutAccess
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import GateConfig, Verdict, evaluate_gate
 from trading_system.evidence.inputs import (
@@ -36,6 +37,7 @@ from trading_system.evidence.inputs import (
     SCHEMA,
     ReportRefused,
     gate_inputs_from,
+    latest_full_parity,
     report_spec_hash,
     require_inside,
     trades_r,
@@ -267,14 +269,17 @@ def promotion_record(
     digest: str,
     report_name: str,
     cfg: GateConfig,
+    *,
+    allowlist: Sequence[str],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The transition evidence and the ``strategy.promoted`` event payload of a promotion that
-    ``check_promotion`` allowed."""
+    ``check_promotion`` allowed. ``parity_id`` names the newest parity check over exactly the
+    full pair ``allowlist`` (as ``confirm.parity`` uses it), never a narrowed one."""
     reference = _reference(ledger, spec)
     if reference is None:  # checked by check_promotion; the ledger is append-only
         raise PromotionRefused([NO_REFERENCE])
     payload = promotion_payload(report, digest, report_name, row.strategy_key, cfg, reference.id)
-    parity = ledger.latest(ParityCheck, spec_hash=spec)
+    parity = latest_full_parity(ledger, spec, allowlist)
     trials = selecting_trials(ledger)
     evidence = {
         "report": report_name,
@@ -299,8 +304,10 @@ def promote(
     now: datetime,
     *,
     stamp: RuleStamp,
+    allowlist: Sequence[str],
 ) -> StrategyDefinition:
     """CONFIRMED -> PAPER, only through ``check_promotion`` and with the kill switch off.
+    ``allowlist`` is the full pair allowlist (``config/freqtrade/pairs.json``).
     The write itself re-checks that no strategy is live and the kill switch is off
     (``governance.states.apply_transition``)."""
     why = _require_reason(reason)
@@ -315,7 +322,14 @@ def promote(
     if refused:
         raise PromotionRefused(refused)
     evidence, payload = promotion_record(
-        ledger, row, _spec_of(row, config_hash), report, digest, report_path.name, cfg
+        ledger,
+        row,
+        _spec_of(row, config_hash),
+        report,
+        digest,
+        report_path.name,
+        cfg,
+        allowlist=allowlist,
     )
     return _change(
         ledger,

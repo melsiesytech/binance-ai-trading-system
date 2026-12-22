@@ -27,6 +27,8 @@ from trading_system.ops.scheduler import Job, JobResult, Scheduler
 from trading_system.persistence.ledger import Ledger
 
 FREQTRADE_DB = "db/tradesv3.dryrun.sqlite"
+REPORTS_ROOT = Path("reports")
+"""The default reports folder (relative to the working directory), as ``validate`` uses it."""
 
 
 @dataclass(frozen=True)
@@ -36,7 +38,7 @@ class Layout:
     backups: Path
     reports: Path
     marketdata: Path
-    reports_root: Path = Path("reports")
+    reports_root: Path = REPORTS_ROOT
     """Where ``validate`` writes (``reports_root / "validation"``); ``reports`` is the daily
     report folder."""
 
@@ -122,6 +124,7 @@ def build(
                 ledger,
                 lambda: _keys(layout.config_dir),
                 GovernancePaths(layout.config_dir, layout.reports_root),
+                observe=alerter.observe,
             ),
         ),
     ]

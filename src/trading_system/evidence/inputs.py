@@ -246,6 +246,24 @@ def latest_parity(ledger: Ledger, spec_hash: str) -> ParityResult | None:
     return None if check is None else parity_result(check)
 
 
+def latest_full_parity(
+    ledger: Ledger, spec_hash: str, allowlist: Sequence[str], after: datetime | None = None
+) -> ParityCheck | None:
+    """The newest ``ParityCheck`` of ``spec_hash`` (recorded strictly after ``after``, when
+    given) whose ``metrics.pairs`` is exactly the full ``allowlist``; a check over a narrowed
+    pair set does not count."""
+    allow = sorted(allowlist)
+    for row in ledger.recorded_since(ParityCheck, after or _EPOCH, spec_hash=spec_hash):
+        if after is not None and row.recorded_at <= after:
+            continue  # newest first
+        pairs = row.metrics.get("pairs")
+        if not isinstance(pairs, list) or not all(isinstance(p, str) for p in pairs):
+            continue
+        if sorted(pairs) == allow:
+            return row
+    return None
+
+
 def gate_inputs_from(
     report: Mapping[str, Any],
     ledger: Ledger,

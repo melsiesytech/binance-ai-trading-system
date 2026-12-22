@@ -99,6 +99,35 @@ def test_schedules_need_governance_not_drift(tmp_path: Path) -> None:
         load_ops_config(extra)
 
 
+def test_persisting_governance_condition_alerted_once_per_repeat_window(
+    layout: Layout, tmp_path: Path
+) -> None:
+    """Unusable governance rules stay critical every hourly run; the Alerter sends it once
+    until its repeat window (6 h here) has passed."""
+    (layout.config_dir / "intelligence/governance.yaml").unlink()
+    url = f"sqlite:///{tmp_path / 'ledger.db'}"
+    run_migrations(url)
+    engine = make_engine(url)
+    sink = Sink()
+    sched = build(
+        load_ops_config(ROOT / "config/ops/ops.yaml"),
+        engine,
+        Ledger(engine),
+        layout,
+        load_safety_settings({}),
+        Alerter(sink, timedelta(hours=6)),
+        fetch=lambda: json.loads(FIX.read_text()),
+        ping=lambda url: False,
+    )
+    for hours in range(4):
+        sched.tick(NOW + timedelta(hours=hours))
+    rules = [a for a in sink.sent if a.key == "governance.rules"]
+    assert len(rules) == 1 and rules[0].level == "critical"
+    sched.tick(NOW + timedelta(hours=6))
+    rules = [a for a in sink.sent if a.key == "governance.rules"]
+    assert len(rules) == 2 and rules[1].text.startswith("Still failing: governance.rules")
+
+
 def test_failed_refresh_alerts_and_keeps_running(layout: Layout, tmp_path: Path) -> None:
     url = f"sqlite:///{tmp_path / 'ledger.db'}"
     run_migrations(url)
