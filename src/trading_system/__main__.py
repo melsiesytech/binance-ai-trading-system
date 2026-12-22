@@ -475,6 +475,28 @@ def _governance_run_once() -> int:
     return 1 if result.failed else 0
 
 
+def _governance_library() -> int:
+    """``governance library``: the strategy library as a JSON list. Read only."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops.governance import GovernancePaths, library_rows
+    from trading_system.ops.service import REPORTS_ROOT, _keys
+
+    config_dir = _config_dir()
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        rows = library_rows(ledger, _keys(config_dir), GovernancePaths(config_dir, REPORTS_ROOT))
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"library unavailable: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps([row.to_json() for row in rows]))
+    return 0
+
+
 def _governance(args: argparse.Namespace) -> int:
     """``governance status``: the rule set's hash and signature, and why promotion is frozen.
     Read only. Unusable governance rules are a freeze reason; an unusable gate or risk file
@@ -772,18 +794,22 @@ def _ops(args: argparse.Namespace) -> int:
         )
         return 0 if all(v.level == "ok" for v in states.values()) else 1
     # report
+    from trading_system.ops.governance import GovernancePaths, governance_view
     from trading_system.ops.report import daily_report, render_markdown
-    from trading_system.ops.service import _keys
+    from trading_system.ops.service import REPORTS_ROOT, _keys
 
     day = date.fromisoformat(args.date)
     try:
+        keys = _keys(config_dir)
+        library, header = governance_view(ledger, keys, GovernancePaths(config_dir, REPORTS_ROOT))
         r = daily_report(
             ledger,
             day,
             cfg.timezone,
-            strategy_keys=_keys(config_dir),
+            strategy_keys=keys,
             health={},
-            pauses={},  # the drift pause is gone (Phase 11); Task 12 removes the parameter
+            library=library,
+            governance=header,
             now=now,
         )
     finally:
@@ -2368,6 +2394,7 @@ def main(argv: list[str] | None = None) -> int:
     gbook.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
     gbook.add_argument("--out", type=Path, default=Path("docs/GOVERNANCE_RULEBOOK.md"))
     gbook.add_argument("--check", action="store_true", help="exit 1 if --out is not current")
+    gov_sub.add_parser("library", help="the strategy library as JSON (changes nothing)")
     gov_sub.add_parser(
         "run-once",
         help="one pass of the ops governance job: suspend and retire always, promote only "
@@ -2585,6 +2612,8 @@ def main(argv: list[str] | None = None) -> int:
             return _governance_rulebook(args)
         if args.governance_command == "sign":
             return _governance_sign(args)
+        if args.governance_command == "library":
+            return _governance_library()
         if args.governance_command == "run-once":
             return _governance_run_once()
         if args.governance_command in ("kill-switch", "demote", "release"):

@@ -20,7 +20,7 @@ from trading_system.intelligence.fundamentals.view import CACHE_NAME
 from trading_system.ops.alerts import Alert, Alerter
 from trading_system.ops.backup import backup_job
 from trading_system.ops.config import OpsConfig
-from trading_system.ops.governance import GovernancePaths, governance_job
+from trading_system.ops.governance import GovernancePaths, governance_job, governance_view
 from trading_system.ops.monitor import HealthMonitor, OpsPaths, default_ping
 from trading_system.ops.report import daily_report, render_markdown, telegram_summary
 from trading_system.ops.scheduler import Job, JobResult, Scheduler
@@ -71,6 +71,8 @@ def build(
     monitor = HealthMonitor(cfg, engine, ledger, layout.paths, safety, ping=ping)
     last_health: dict[str, Any] = {}
 
+    governance_paths = GovernancePaths(layout.config_dir, layout.reports_root)
+
     def health(now: datetime) -> JobResult:
         states = monitor.check(now)
         last_health.clear()
@@ -93,13 +95,16 @@ def build(
 
     def report(now: datetime) -> JobResult:
         day = (now.astimezone(cfg.timezone) - timedelta(days=1)).date()
+        keys = _keys(layout.config_dir)
+        library, header = governance_view(ledger, keys, governance_paths)
         r = daily_report(
             ledger,
             day,
             cfg.timezone,
-            strategy_keys=_keys(layout.config_dir),
+            strategy_keys=keys,
             health=last_health or monitor.check(now),
-            pauses={},  # the drift pause is gone (Phase 11); Task 12 removes the parameter
+            library=library,
+            governance=header,
             now=now,
         )
         layout.reports.mkdir(parents=True, exist_ok=True)
@@ -123,7 +128,7 @@ def build(
             governance_job(
                 ledger,
                 lambda: _keys(layout.config_dir),
-                GovernancePaths(layout.config_dir, layout.reports_root),
+                governance_paths,
                 observe=alerter.observe,
             ),
         ),

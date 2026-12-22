@@ -58,6 +58,7 @@ from trading_system.governance.decisions import (
     screen_check,
     suspension_checks,
 )
+from trading_system.governance.library import LibraryRow, governance_header, library_view
 from trading_system.governance.states import (
     RuleStamp,
     TransitionRefused,
@@ -604,14 +605,21 @@ def _load[T](loader: Callable[[Path], T], path: Path, label: str) -> tuple[T | N
         return None, f"{label} unusable: {_error(exc)}"
 
 
-def run_once(
-    ledger: Ledger, keys: Sequence[str], paths: GovernancePaths, now: datetime
-) -> GovernanceRun:
-    """One governance pass over ``keys``. An unreadable ledger raises (nothing can be judged
-    or written); unusable gate or risk files only freeze promotion."""
+@dataclass(frozen=True)
+class Freeze:
+    """The rule state and why promotion is frozen now (empty: open)."""
+
+    state: gr.RuleState
+    gate: GateConfig | None
+    risk: RiskConfig | None
+    frozen: list[str]
+    kill_switch: bool
+
+
+def current_freeze(ledger: Ledger, paths: GovernancePaths) -> Freeze:
+    """Read only. An unreadable ledger raises; unusable gate or risk files freeze."""
     intelligence = paths.config_dir / "intelligence"
     state = gr.rule_state(intelligence / "governance.yaml", ledger)
-    sets = risk_rule_sets(state)
     gate, gate_error = _load(load_gate, intelligence / "gate.yaml", "gate.yaml")
     risk, risk_error = _load(
         load_risk_config, paths.config_dir / "risk" / "provisional.yaml", "risk config"
@@ -625,6 +633,42 @@ def run_once(
         risk.risk_per_trade if risk is not None else Decimal(0),
         kill_switch,
     )
+    return Freeze(state, gate, risk, frozen, kill_switch)
+
+
+def governance_view(
+    ledger: Ledger, keys: Sequence[str], paths: GovernancePaths
+) -> tuple[list[LibraryRow], dict[str, Any]]:
+    """The strategy library and governance header for the daily report. The header raises
+    on an unreadable ledger; the library is fail-soft."""
+    freeze = current_freeze(ledger, paths)
+    header = governance_header(freeze.state, freeze.frozen, freeze.kill_switch)
+    return library_rows(ledger, keys, paths), header
+
+
+def library_rows(ledger: Ledger, keys: Sequence[str], paths: GovernancePaths) -> list[LibraryRow]:
+    try:
+        allowlist = load_allowlist(paths.config_dir / "freqtrade" / "pairs.json")
+    except (OSError, ValueError):
+        allowlist = None
+    gate, _ = _load(load_gate, paths.config_dir / "intelligence" / "gate.yaml", "gate.yaml")
+    return library_view(
+        ledger,
+        keys,
+        paths.reports_dir / "validation",
+        allowlist=allowlist,
+        parity_gate=None if gate is None else gate.parity,
+    )
+
+
+def run_once(
+    ledger: Ledger, keys: Sequence[str], paths: GovernancePaths, now: datetime
+) -> GovernanceRun:
+    """One governance pass over ``keys``. An unreadable ledger raises (nothing can be judged
+    or written); unusable gate or risk files only freeze promotion."""
+    freeze = current_freeze(ledger, paths)
+    state, gate, risk, frozen = freeze.state, freeze.gate, freeze.risk, freeze.frozen
+    sets = risk_rule_sets(state)
     run = _Run(ledger, paths, now, state, sets, gate, risk, frozen, gr.stamp(state, gate))
     if not sets:
         run.conditions[RULES_CONDITION] = CheckState(

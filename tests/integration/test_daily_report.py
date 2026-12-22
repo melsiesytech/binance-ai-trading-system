@@ -15,16 +15,21 @@ from test_promotion_flow import APPROVED, promote, write_report
 from test_promotion_flow import T0 as PROMOTION_T0
 from test_promotion_flow import seed as seed_confirmed
 
+from trading_system.config.safety import SafetySettings
 from trading_system.domain.decisions import RiskCheckResult, RiskDecision
 from trading_system.domain.enums import PositionStatus, RiskOutcome
-from trading_system.ops.alerts import CheckState
+from trading_system.ops.alerts import Alerter, CheckState, LogSink
+from trading_system.ops.config import load_ops_config
 from trading_system.ops.report import daily_report, render_markdown, telegram_summary
+from trading_system.ops.service import Layout, build
 from trading_system.persistence.db import make_engine
 from trading_system.persistence.ledger import Ledger
 from trading_system.strategies import promotion as pr
 
+ROOT = Path(__file__).resolve().parents[2]
 CAIRO = ZoneInfo("Africa/Cairo")
 DAY = date(2026, 1, 1)  # Cairo day: 2025-12-31 22:00Z .. 2026-01-01 22:00Z
+OPEN_HEADER = {"signed": True, "frozen": [], "kill_switch": False, "rules_sha256": "a" * 64}
 
 
 @pytest.fixture
@@ -98,7 +103,8 @@ def test_numbers_for_one_cairo_day(ledger: Ledger) -> None:
         CAIRO,
         strategy_keys=["trend-pullback"],
         health={"health.backups": CheckState("warning", "no ledger backup")},
-        pauses={},
+        library=[],
+        governance=OPEN_HEADER,
         now=T0 + timedelta(hours=12),
     )
     assert r.equity_start == Decimal("100") and r.equity_end == Decimal("101")
@@ -116,7 +122,9 @@ def test_numbers_for_one_cairo_day(ledger: Ledger) -> None:
 
 
 def test_empty_day_still_reports(ledger: Ledger) -> None:
-    r = daily_report(ledger, DAY, CAIRO, strategy_keys=[], health={}, pauses={}, now=T0)
+    r = daily_report(
+        ledger, DAY, CAIRO, strategy_keys=[], health={}, library=[], governance=OPEN_HEADER, now=T0
+    )
     assert r.equity_start is None and r.decisions == {}
     md = render_markdown(r)
     assert "No decisions" in md and "paper trading only" in md.lower()
@@ -131,7 +139,14 @@ def test_dry_run_clock_starts_at_paper(ledger: Ledger, tmp_path: Path) -> None:
 
     def clock(now: datetime) -> tuple[object, str]:
         r = daily_report(
-            ledger, DAY, CAIRO, strategy_keys=["trend-pullback"], health={}, pauses={}, now=now
+            ledger,
+            DAY,
+            CAIRO,
+            strategy_keys=["trend-pullback"],
+            health={},
+            library=[],
+            governance=OPEN_HEADER,
+            now=now,
         )
         return r.strategies["trend-pullback"]["dry_run_day"], render_markdown(r)
 
@@ -140,3 +155,34 @@ def test_dry_run_clock_starts_at_paper(ledger: Ledger, tmp_path: Path) -> None:
     pr.suspend(ledger, "trend-pullback", "x", at + timedelta(days=3))
     day, md = clock(at + timedelta(days=4))
     assert day is None and "No PAPER strategy" in md
+
+
+def test_report_job_wires_the_library(ledger: Ledger, ledger_url: str, tmp_path: Path) -> None:
+    seed_confirmed(ledger)
+    cfg = load_ops_config(ROOT / "config/ops/ops.yaml")
+    engine = make_engine(ledger_url)
+    layout = Layout(
+        ROOT / "config",
+        tmp_path / "user_data",
+        tmp_path / "backups",
+        tmp_path / "daily",
+        tmp_path / "marketdata",
+        reports_root=tmp_path,
+    )
+    safety = SafetySettings()
+    scheduler = build(
+        cfg,
+        engine,
+        ledger,
+        layout,
+        safety,
+        Alerter(LogSink(), cfg.alert_repeat),
+        ping=lambda url: True,
+    )
+    job = next(j for j in scheduler._jobs if j.name == "daily_report")
+    result = job.run(datetime(2026, 1, 2, 6, tzinfo=CAIRO))
+    engine.dispose()
+    assert result.ok and "Governance: frozen" in result.alerts[0].text
+    [md] = (tmp_path / "daily").glob("*.md")
+    text = md.read_text()
+    assert "## Governance" in text and "| trend-pullback |" in text
