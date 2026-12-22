@@ -25,6 +25,11 @@ multipliers, and a one-slot reference of the current engine over the current all
 write into PAPER re-checks, inside its transaction, that no other strategy is live, the kill
 switch is off and, for a reinstatement, that the owner does not hold the suspension.
 
+After the strategies, ``governance.models.run_models`` takes the model steps (spec 6.6) with
+the same freeze reasons: a model is retired always, signed or not (critical alert for an ACTIVE
+one); it moves forward (RESEARCH -> CANDIDATE -> VALIDATED -> ACTIVE, one step per run) only
+when promotion is open. Its transitions are ``GovernanceRun.model_transitions``.
+
 The job never creates, sizes or approves a trade, never writes ``config/``, and every
 statistic is recomputed here from raw per-trade R. Fail closed: anything doubtful means no
 promotion, and a live strategy that cannot be evaluated is suspended."""
@@ -46,6 +51,7 @@ from trading_system.config.risk import RiskConfig, load_risk_config
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import GovernanceEvidence, StrategyTransition
 from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
+from trading_system.domain.models import ModelTransition
 from trading_system.domain.research import ParityCheck, ResearchTrial
 from trading_system.domain.versions import ConfigVersion
 from trading_system.evidence.gate import GateConfig, ParityGate, load_gate
@@ -64,6 +70,7 @@ from trading_system.governance.decisions import (
     suspension_checks,
 )
 from trading_system.governance.library import LibraryRow, governance_header, library_view
+from trading_system.governance.models import run_models
 from trading_system.governance.provenance import forward_mismatch, reference_mismatch
 from trading_system.governance.states import (
     RuleStamp,
@@ -74,6 +81,7 @@ from trading_system.governance.states import (
 from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.intelligence.evaluation.ledger_view import trade_outcomes
 from trading_system.intelligence.evaluation.trades import TradeOutcome
+from trading_system.models.artefact import default_models_dir
 from trading_system.ops.alerts import Alert, CheckState
 from trading_system.ops.scheduler import JobResult
 from trading_system.persistence.ledger import Ledger
@@ -113,10 +121,12 @@ _NO_PARITY = ParityGate(
 
 @dataclass(frozen=True)
 class GovernancePaths:
-    """``reports_dir / "validation"`` holds the ``validate`` reports."""
+    """``reports_dir / "validation"`` holds the ``validate`` reports; ``models_dir`` the model
+    artefacts (read only)."""
 
     config_dir: Path
     reports_dir: Path
+    models_dir: Path = field(default_factory=default_models_dir)
 
 
 @dataclass(frozen=True)
@@ -135,6 +145,7 @@ class GovernanceRun:
     alerts: list[Alert]
     failed: bool = False
     conditions: dict[str, CheckState] = field(default_factory=dict)
+    model_transitions: list[ModelTransition] = field(default_factory=list)
 
 
 def condition_alerts(run: GovernanceRun) -> list[Alert]:
@@ -771,7 +782,20 @@ def run_once(
     for key in names:
         run.strategy(key)
         run.conditions.setdefault(f"governance.check.{key}", CheckState("ok", "ok"))
-    return GovernanceRun(run.transitions, frozen, run.notes, run.alerts, run.failed, run.conditions)
+    models: list[ModelTransition] = []
+    try:  # after the strategies: a model follows its strategy's status of this run
+        rule = None if state.current is None else state.current.models
+        moved = run_models(ledger, paths.models_dir, rule, run.stamp, frozen, now)
+        models = moved.transitions
+        run.notes += moved.notes
+        run.alerts += moved.alerts
+        run.failed |= moved.failed
+    except Exception as exc:  # the strategy steps above stand; tell the owner
+        run.failed = True
+        run.notes.append(f"model steps failed: {_error(exc)}")
+    return GovernanceRun(
+        run.transitions, frozen, run.notes, run.alerts, run.failed, run.conditions, models
+    )
 
 
 def governance_job(
@@ -789,7 +813,12 @@ def governance_job(
         head = (
             f"promotion frozen: {'; '.join(result.frozen)}" if result.frozen else "promotion open"
         )
-        summary = "; ".join([head, *(result.notes or ([] if result.frozen else ["nothing to do"]))])
+        moved = [
+            f"model {t.name} {t.version} {t.from_status.value} -> {t.to_status.value} ({t.rule})"
+            for t in result.model_transitions
+        ]
+        done = [*moved, *result.notes]
+        summary = "; ".join([head, *(done or ([] if result.frozen else ["nothing to do"]))])
         alerts = list(result.alerts)
         if observe is None:
             alerts += condition_alerts(result)

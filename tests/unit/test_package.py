@@ -131,6 +131,7 @@ GOVERNANCE_AND_OPS = {
     "governance/adoption.py",
     "governance/decisions.py",
     "governance/library.py",
+    "governance/models.py",
     "governance/owner.py",
     "governance/provenance.py",
     "governance/replay.py",

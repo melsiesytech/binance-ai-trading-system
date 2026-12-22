@@ -508,3 +508,66 @@ def test_demote_cli_shows_a_force_on_an_already_suspended_strategy(
     assert (code, out["status"], out["held"]) == (0, "SUSPENDED", "governance.forced")
     code, out, _ = _run(capsys, "strategy", "suspend", "trend-pullback", "--reason", "x")
     assert (code, out["held"]) == (0, "governance.forced")
+
+
+def test_governance_models_cli(
+    config_dir: Path, url: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`governance models` lists every model and changes nothing; `model-retire` is the
+    owner's: it retires any model that is not RETIRED yet, signed or not."""
+    from models.modelkit import anchor, ladder
+
+    engine = make_engine(url)
+    ledger = Ledger(engine)
+    anchor(ledger)
+    built = ladder(ledger, tmp_path / "models")
+    engine.dispose()
+    code = main(["governance", "models"])
+    rows = json.loads(capsys.readouterr().out)
+    assert code == 0 and [r["name"] for r in rows] == [
+        "linear-filter-trend-pullback",
+        "gbt-filter-trend-pullback",
+    ]
+    first = rows[0]
+    assert set(first) == {
+        "name",
+        "version",
+        "rung",
+        "strategy",
+        "spec8",
+        "status",
+        "adopted",
+        "raised_folds",
+    }
+    assert first["version"] == "1.0.0" and first["rung"] == "linear"
+    assert first["strategy"] == "trend-pullback" and first["spec8"] == built.adoption.spec_hash[:8]
+    assert (first["status"], first["adopted"], first["raised_folds"]) == ("RESEARCH", True, 4)
+    assert (rows[1]["adopted"], rows[1]["raised_folds"]) == (False, 0)
+
+    args = ("governance", "model-retire", "--name", "linear-filter-trend-pullback")
+    code, out, _ = _run(capsys, *args, "--version", "1.0.0", "--reason", "not wanted")
+    assert (code, out) == (0, {"retired": "linear-filter-trend-pullback@1.0.0"})
+    code, out, _ = _run(capsys, *args, "--version", "1.0.0", "--reason", "again")
+    assert code == 1 and out["refused"]
+    code, out, _ = _run(capsys, *args, "--version", "2.0.0", "--reason", "x")
+    assert code == 1 and "unknown model" in out["refused"][0]
+    code = main(["governance", "models"])
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["status"] for r in rows] == ["RETIRED", "RESEARCH"]
+    engine = make_engine(url)
+    events = Ledger(engine).recorded_since(SystemEvent, datetime(1970, 1, 1, tzinfo=UTC))
+    engine.dispose()
+    assert [e.kind for e in events if e.kind.startswith("model.")] == ["model.retired"]
+
+
+def test_governance_models_cli_unreadable_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'empty.db'}")  # no schema
+    monkeypatch.chdir(tmp_path)
+    assert main(["governance", "models"]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)
+    code, out, _ = _run(
+        capsys, "governance", "model-retire", "--name", "x", "--version", "1.0.0", "--reason", "x"
+    )
+    assert code == 1 and "error" in out

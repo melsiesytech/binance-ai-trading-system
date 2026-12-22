@@ -511,6 +511,18 @@ def _governance_run_once() -> int:
                     }
                     for t in result.transitions
                 ],
+                "model_transitions": [
+                    {
+                        "model": t.name,
+                        "version": t.version,
+                        "strategy": t.strategy_key,
+                        "from": t.from_status.value,
+                        "to": t.to_status.value,
+                        "rule": t.rule,
+                        "reason": t.reason,
+                    }
+                    for t in result.model_transitions
+                ],
                 "frozen": result.frozen,
                 "notes": result.notes,
                 "alerts": [
@@ -542,6 +554,56 @@ def _governance_library() -> int:
     finally:
         engine.dispose()
     print(json.dumps([row.to_json() for row in rows]))
+    return 0
+
+
+def _governance_models() -> int:
+    """``governance models``: every model with its status and, under the current
+    governance.yaml (signed or not), whether the adoption test adopts its rung. Read only."""
+    from trading_system.governance import rules as gr
+    from trading_system.governance.models import model_rows
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    config_dir = _config_dir()
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        rules = gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger).current
+        rows = model_rows(ledger, None if rules is None else rules.models)
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"models unavailable: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps(rows))
+    return 0
+
+
+def _governance_model_retire(args: argparse.Namespace) -> int:
+    """``governance model-retire``: the owner retires one model, signed or not. Replacing an
+    ACTIVE model is only done this way."""
+    from trading_system.governance import owner
+    from trading_system.governance.states import TransitionRefused
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        stamp = _rule_stamp(ledger, _config_dir())
+        owner.retire_model(ledger, args.name, args.version, args.reason, datetime.now(UTC), stamp)
+    except TransitionRefused as exc:
+        print(json.dumps({"refused": exc.reasons}))
+        return 1
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"not written: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps({"retired": f"{args.name}@{args.version}"}))
     return 0
 
 
@@ -2605,6 +2667,11 @@ def main(argv: list[str] | None = None) -> int:
     gbook.add_argument("--out", type=Path, default=Path("docs/GOVERNANCE_RULEBOOK.md"))
     gbook.add_argument("--check", action="store_true", help="exit 1 if --out is not current")
     gov_sub.add_parser("library", help="the strategy library as JSON (changes nothing)")
+    gov_sub.add_parser("models", help="the models and their status as JSON (changes nothing)")
+    gretire = gov_sub.add_parser("model-retire", help="owner only: retire one model")
+    gretire.add_argument("--name", required=True)
+    gretire.add_argument("--version", required=True)
+    gretire.add_argument("--reason", required=True)
     gov_sub.add_parser(
         "run-once",
         help="one pass of the ops governance job: suspend and retire always, promote only "
@@ -2848,6 +2915,10 @@ def main(argv: list[str] | None = None) -> int:
             return _governance_sign(args)
         if args.governance_command == "library":
             return _governance_library()
+        if args.governance_command == "models":
+            return _governance_models()
+        if args.governance_command == "model-retire":
+            return _governance_model_retire(args)
         if args.governance_command == "run-once":
             return _governance_run_once()
         if args.governance_command in ("kill-switch", "demote", "release"):
