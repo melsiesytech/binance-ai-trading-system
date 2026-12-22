@@ -56,12 +56,14 @@ RULES: tuple[RuleText, ...] = (
     _g(
         "screen.min_trades",
         "the screening trial has at least {value} trades",
-        "6.5: a spec is not worth a parity run on a handful of trades",
+        "recommendation (D-74), not in the spec: a spec is not worth a parity run on a handful "
+        "of trades",
     ),
     _g(
         "screen.min_expectancy_r",
         "the trial's expectancy is above {value} R",
-        "6.5: a spec that loses on average in screening goes no further",
+        "recommendation (D-74), not in the spec: a spec that loses on average in screening goes "
+        "no further",
     ),
     _e(
         "parity.min_trade_match",
@@ -77,7 +79,7 @@ RULES: tuple[RuleText, ...] = (
     _e(
         "parity.min_trades",
         "parity is measured on at least {value} Freqtrade trades",
-        "6.3: a match share over a few trades proves nothing",
+        "D-62, the plan's choice, not in the spec: a match share over a few trades proves nothing",
     ),
     _e(
         "sample.min_in_sample_trades",
@@ -452,8 +454,12 @@ _SECTIONS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
 _UNSIGNED = (
     "These reduce risk, so they need no signature.",
     "",
-    "- Suspension and retirement run with the current rules and the last signed rules, and "
-    "act if either fires: an unsigned edit cannot weaken them.",
+    "- Suspension and retirement run with the current governance.yaml and the last signed "
+    "rules, and act if either fires: an unsigned edit cannot weaken the suspension and "
+    "retirement values of governance.yaml.",
+    "- The parity suspension `suspend.parity` uses the current gate.yaml parity values. They "
+    "are protected only by the gate's own approval: an unapproved gate freezes promotion, but "
+    "suspension keeps using the edited values.",
     "- Without usable rules, a PAPER strategy is suspended (fail closed).",
     "- Kill switch: `python -m trading_system risk emergency-stop on --reason ...` stops all "
     "new entries within one candle.",
@@ -462,8 +468,11 @@ _UNSIGNED = (
 )
 
 _SIGNING = (
-    "- Autonomous promotion of strategies up to PAPER, under exactly the values in this "
-    "rulebook. Any change of a value or of the code version voids it.",
+    "- Autonomous promotion of strategies up to PAPER, under the governance values "
+    "(`rules_sha256`) and the gate thresholds as they stand at signing "
+    "(`gate_thresholds_sha256`, both shown in the header). A change of a governance value, "
+    "of the governance code version, or of the gate thresholds freezes promotion until the "
+    "owner signs again.",
     "- Never LIVE: live trading needs a separate owner authorisation.",
     "- Nothing about risk limits: no limit is set, changed or approved by this signature.",
 )

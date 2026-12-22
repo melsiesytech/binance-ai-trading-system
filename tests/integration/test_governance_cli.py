@@ -210,7 +210,10 @@ def test_rulebook_cli_writes_and_checks(
     printed = json.loads(capsys.readouterr().out)
     assert set(printed) == {"out", "rules_sha256", "evidence_complete", "evidence"}
     assert printed["out"] == str(out) and printed["evidence_complete"] is False
-    assert f"rules_sha256: {printed['rules_sha256']}" in out.read_text(encoding="utf-8")
+    text = out.read_text(encoding="utf-8")
+    assert f"rules_sha256: {printed['rules_sha256']}" in text
+    assert "gate thresholds as they stand at signing (`gate_thresholds_sha256`" in text
+    assert "`suspend.parity` uses the current gate.yaml parity values" in text
     assert main([*args, "--check"]) == 0
     capsys.readouterr()
     bad = tmp_path / "bad.json"
@@ -240,7 +243,25 @@ def test_rulebook_cli_unusable_config(
     (config_dir / name).unlink()
     out = tmp_path / "RULEBOOK.md"
     assert main(["governance", "rulebook", "--out", str(out)]) == 1
-    assert "error" in json.loads(capsys.readouterr().out)
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error.startswith("rulebook config unreadable: FileNotFoundError: ")
+    assert not out.exists()
+
+
+def test_rulebook_cli_build_error(
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def broken(rules: gr.GovernanceRules) -> ReplayResult:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(rb, "replay", broken)
+    out = tmp_path / "RULEBOOK.md"
+    assert main(["governance", "rulebook", "--out", str(out)]) == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error == "rulebook could not be built: RuntimeError: boom"
     assert not out.exists()
 
 

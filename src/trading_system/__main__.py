@@ -287,13 +287,24 @@ def _governance_replay(args: argparse.Namespace) -> int:
 def _governance_rulebook(args: argparse.Namespace) -> int:
     """``governance rulebook``: write the rulebook, or with ``--check`` exit 1 when the file
     differs from a fresh generation. Incomplete evidence is shown in it, not an error."""
+    from trading_system.config.risk import load_risk_config
+    from trading_system.evidence.gate import load_gate
     from trading_system.governance import rulebook as rb
+    from trading_system.governance.rules import load_rules
     from trading_system.integrations.freqtrade.launch import _config_dir
 
+    config_dir = _config_dir()
     try:
-        book = rb.build(_config_dir(), args.calibration)
+        load_rules(config_dir / "intelligence" / "governance.yaml")
+        load_gate(config_dir / "intelligence" / "gate.yaml")
+        load_risk_config(config_dir / "risk" / "provisional.yaml")
     except Exception as exc:  # these files hold no secrets
-        print(json.dumps({"error": f"rulebook inputs unusable: {type(exc).__name__}: {exc}"}))
+        print(json.dumps({"error": f"rulebook config unreadable: {type(exc).__name__}: {exc}"}))
+        return 1
+    try:
+        book = rb.build(config_dir, args.calibration)
+    except Exception as exc:  # no secrets: rule files and synthetic trades only
+        print(json.dumps({"error": f"rulebook could not be built: {type(exc).__name__}: {exc}"}))
         return 1
     out: dict[str, Any] = {
         "out": str(args.out),

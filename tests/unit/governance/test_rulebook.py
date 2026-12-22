@@ -137,6 +137,41 @@ def test_sections_follow_the_state_machine(rules: GovernanceRules, gate: GateCon
     ]
 
 
+def test_signing_scope_covers_rules_and_gate_thresholds(
+    rules: GovernanceRules, gate: GateConfig
+) -> None:
+    signing = _render(rules, gate, [], None).split("## What signing authorises")[1]
+    assert "governance values (`rules_sha256`)" in signing
+    assert "gate thresholds as they stand at signing (`gate_thresholds_sha256`" in signing
+    assert (
+        "A change of a governance value, of the governance code version, or of the gate "
+        "thresholds freezes promotion until the owner signs again." in signing
+    )
+    assert "Never LIVE" in signing and "Nothing about risk limits" in signing
+
+
+def test_unsigned_protection_is_limited_to_governance_values(
+    rules: GovernanceRules, gate: GateConfig
+) -> None:
+    text = _render(rules, gate, [], None)
+    unsigned = text.split("## What always works unsigned")[1].split("## Evidence")[0]
+    assert (
+        "an unsigned edit cannot weaken the suspension and retirement values of "
+        "governance.yaml." in unsigned
+    )
+    assert "`suspend.parity` uses the current gate.yaml parity values" in unsigned
+    assert "suspension keeps using the edited values" in unsigned
+
+
+def test_values_outside_the_spec_are_labelled() -> None:
+    rationale = {f"{r.source}.{r.path}": r.rationale for r in rb.RULES}
+    for label in ("governance.screen.min_trades", "governance.screen.min_expectancy_r"):
+        assert rationale[label].startswith("recommendation (D-74), not in the spec: ")
+    assert rationale["gate.parity.min_trades"].startswith(
+        "D-62, the plan's choice, not in the spec: "
+    )
+
+
 def test_missing_calibration_is_incomplete(
     rules: GovernanceRules, gate: GateConfig, result: ReplayResult, tmp_path: Path
 ) -> None:

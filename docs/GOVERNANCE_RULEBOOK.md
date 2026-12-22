@@ -19,8 +19,8 @@ evidence_complete: false
 
 Automatic once the rules are signed, on the spec's screening trial.
 
-- 30 — the screening trial has at least 30 trades — 6.5: a spec is not worth a parity run on a handful of trades (`governance.screen.min_trades`)
-- 0 — the trial's expectancy is above 0 R — 6.5: a spec that loses on average in screening goes no further (`governance.screen.min_expectancy_r`)
+- 30 — the screening trial has at least 30 trades — recommendation (D-74), not in the spec: a spec is not worth a parity run on a handful of trades (`governance.screen.min_trades`)
+- 0 — the trial's expectancy is above 0 R — recommendation (D-74), not in the spec: a spec that loses on average in screening goes no further (`governance.screen.min_expectancy_r`)
 
 ## SCREENED to CONFIRMED
 
@@ -28,7 +28,7 @@ Automatic on a parity check, recomputed from its counts.
 
 - 0.95 — at least this share of trades (0.95) match between screener and Freqtrade on entry and exit candle — 6.3: screener results count only if Freqtrade trades the same way (`gate.parity.min_trade_match`)
 - 0.05 — the two expectancies differ by less than 0.05 R — 6.3: matching candles with different results is not parity (`gate.parity.max_expectancy_diff_r`)
-- 30 — parity is measured on at least 30 Freqtrade trades — 6.3: a match share over a few trades proves nothing (`gate.parity.min_trades`)
+- 30 — parity is measured on at least 30 Freqtrade trades — D-62, the plan's choice, not in the spec: a match share over a few trades proves nothing (`gate.parity.min_trades`)
 
 ## CONFIRMED to PAPER
 
@@ -128,7 +128,8 @@ What the replay of synthetic trades must show before the rules can be signed.
 
 These reduce risk, so they need no signature.
 
-- Suspension and retirement run with the current rules and the last signed rules, and act if either fires: an unsigned edit cannot weaken them.
+- Suspension and retirement run with the current governance.yaml and the last signed rules, and act if either fires: an unsigned edit cannot weaken the suspension and retirement values of governance.yaml.
+- The parity suspension `suspend.parity` uses the current gate.yaml parity values. They are protected only by the gate's own approval: an unapproved gate freezes promotion, but suspension keeps using the edited values.
 - Without usable rules, a PAPER strategy is suspended (fail closed).
 - Kill switch: `python -m trading_system risk emergency-stop on --reason ...` stops all new entries within one candle.
 - Forced demotion: the owner can suspend or retire a strategy at any time (`strategy suspend`, `strategy retire`).
@@ -155,6 +156,6 @@ A calibration counts only for risk max_drawdown 0.05 and risk_per_trade 0.0025.
 
 ## What signing authorises
 
-- Autonomous promotion of strategies up to PAPER, under exactly the values in this rulebook. Any change of a value or of the code version voids it.
+- Autonomous promotion of strategies up to PAPER, under the governance values (`rules_sha256`) and the gate thresholds as they stand at signing (`gate_thresholds_sha256`, both shown in the header). A change of a governance value, of the governance code version, or of the gate thresholds freezes promotion until the owner signs again.
 - Never LIVE: live trading needs a separate owner authorisation.
 - Nothing about risk limits: no limit is set, changed or approved by this signature.
