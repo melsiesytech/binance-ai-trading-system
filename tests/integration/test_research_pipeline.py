@@ -3,6 +3,7 @@ ledger, plus the exit helpers and fill recording (Phase 5 Task 7)."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,7 +17,6 @@ import pytest
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.decisions import TradeProposal
 from trading_system.domain.enums import DataQualityStatus, OrderSide, PositionStatus, RiskOutcome
-from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Order, Position
 from trading_system.domain.fundamentals import FundamentalAssessment
 from trading_system.domain.portfolio import PortfolioSnapshot
@@ -503,7 +503,7 @@ def test_fallback_exit_never_holds_forever() -> None:
     assert pl.fallback_exit(None, pl.FALLBACK_MAX_HOURS) == "time_stop_fallback"
 
 
-def test_dry_run_selects_a_strategy_the_owner_validated(ledger: Ledger) -> None:
+def test_dry_run_selects_a_strategy_the_owner_promoted(ledger: Ledger) -> None:
     from trading_system.domain.enums import StrategyStatus
     from trading_system.domain.intelligence import StrategyDefinition, transition
 
@@ -514,13 +514,48 @@ def test_dry_run_selects_a_strategy_the_owner_validated(ledger: Ledger) -> None:
     assert (strict[pl.COL_SELECTED] == "").all()  # all DRAFT
     row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
     assert row is not None
-    row = ledger.record(transition(row, StrategyStatus.BACKTESTED, t + timedelta(seconds=1)))
-    ledger.record(transition(row, StrategyStatus.VALIDATED, t + timedelta(seconds=2)))
+    row = ledger.record(transition(row, StrategyStatus.SCREENED, t + timedelta(milliseconds=500)))
+    row = ledger.record(transition(row, StrategyStatus.CONFIRMED, t + timedelta(seconds=1)))
+    ledger.record(transition(row, StrategyStatus.PAPER, t + timedelta(seconds=2)))
     promoted = src.current_registry(t + timedelta(seconds=3))
-    assert promoted["trend-pullback"].definition.status is StrategyStatus.VALIDATED
+    assert promoted["trend-pullback"].definition.status is StrategyStatus.PAPER
     assert promoted["vol-breakout"].definition.status is StrategyStatus.DRAFT
     frame = pl.analyse(uptrend(60000.0), promoted, REGIME, research=False, evidence=Evidence())
     assert set(frame[pl.COL_SELECTED]) == {"", "trend-pullback"}
+
+
+def test_row_of_another_code_or_config_is_not_eligible(ledger: Ledger) -> None:
+    """Final review F9 (D-86 stopgap): if the ledger's newest row for a key is no longer the
+    code and config this process loaded (another writer recorded a changed strategy), it is
+    not eligible: not selected, no evidence, refused by the risk engine."""
+    from trading_system.domain.enums import StrategyStatus
+    from trading_system.domain.intelligence import StrategyDefinition, transition
+
+    src = source(ledger, research=False)
+    t = datetime(2026, 12, 11, tzinfo=UTC)
+    src.current_registry(t)
+    row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+    assert row is not None
+    row = ledger.record(transition(row, StrategyStatus.SCREENED, t + timedelta(milliseconds=500)))
+    row = ledger.record(transition(row, StrategyStatus.CONFIRMED, t + timedelta(seconds=1)))
+    paper = ledger.record(transition(row, StrategyStatus.PAPER, t + timedelta(seconds=2)))
+    assert src.current_registry(t + timedelta(seconds=3))["trend-pullback"].definition.eligible
+    other = paper.model_copy(  # the same status, another code version
+        update={
+            "id": uuid.uuid4(),
+            "code_hash": "9" * 64,
+            "recorded_at": t + timedelta(seconds=4),
+        }
+    )
+    ledger.record(other)
+    current = src.current_registry(t + timedelta(seconds=5))
+    assert current["trend-pullback"].definition.id == other.id
+    assert not current["trend-pullback"].definition.eligible
+    frame = pl.analyse(uptrend(60000.0), current, REGIME, research=False, evidence=Evidence())
+    assert (frame[pl.COL_SELECTED] == "").all()
+    assert src.current_evidence(t + timedelta(seconds=5)).entries == ()
+    stored = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+    assert stored is not None and stored.enabled  # the ledger row itself is unchanged
 
 
 def test_snapshots_every_candle_measure_the_daily_loss(ledger: Ledger) -> None:
@@ -611,7 +646,10 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     from trading_system.evidence.gate import load_gate
     from trading_system.evidence.inputs import perturbations
     from trading_system.evidence.trials import spec_hash
+    from trading_system.governance import owner
     from trading_system.strategies import promotion as pr
+
+    from test_promotion_flow import STAMP, record_reference  # isort: skip
 
     file_evidence = Evidence.model_validate(
         {
@@ -632,7 +670,9 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     assert src.current_evidence(t).entries == ()  # the file is ignored outside research
     row = ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
     assert row is not None
-    row = ledger.record(transition(row, StrategyStatus.BACKTESTED, t + timedelta(seconds=1)))
+    row = ledger.record(transition(row, StrategyStatus.SCREENED, t + timedelta(milliseconds=500)))
+    row = ledger.record(transition(row, StrategyStatus.CONFIRMED, t + timedelta(seconds=1)))
+    record_reference(ledger, pairs=["BTC/USDT"])
     cv = ledger.get(ConfigVersion, row.config_version_id)
     assert cv is not None
     report = tmp_path / "r.json"
@@ -664,6 +704,7 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
                 "expectancy_screener_r": 0.2,
                 "expectancy_freqtrade_r": 0.2,
                 "expectancy_diff_r": 0.0,
+                "pairs": ["BTC/USDT"],  # the full allowlist promotion is given below
             },
             report_path="/nowhere/parity.json",
             report_sha256="e" * 64,
@@ -727,24 +768,24 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
             "calibration_sha256": shipped.calibration_key(*risk),
         }
     )
-    pr.promote(ledger, "trend-pullback", report, "test", cfg, *risk, t + timedelta(seconds=2))
+    pr.promote(
+        ledger,
+        "trend-pullback",
+        report,
+        "test",
+        cfg,
+        *risk,
+        t + timedelta(seconds=2),
+        stamp=STAMP,
+        allowlist=["BTC/USDT"],
+    )
     ev = src.current_evidence(t + timedelta(seconds=3))
     assert [e.strategy_key for e in ev.entries] == ["trend-pullback"]
     assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 30  # type: ignore[union-attr]
     assert source(ledger, evidence=file_evidence).current_evidence(t) == file_evidence  # research
-    # A drift pause removes the strategy's evidence (no entries); an owner clear restores it.
-    from trading_system.ops import drift
-
-    ledger.record(
-        SystemEvent(
-            recorded_at=t + timedelta(seconds=4),
-            kind=drift.PAUSED,
-            payload={"strategy": "trend-pullback", "version": row.version, "reason": "test"},
-        )
-    )
+    # Status alone decides: a SUSPENDED strategy has no evidence (no entries).
+    owner.demote(ledger, "trend-pullback", "SUSPENDED", "test", t + timedelta(seconds=4), STAMP)
     assert src.current_evidence(t + timedelta(seconds=5)).entries == ()
-    drift.clear_pause(ledger, "trend-pullback", "reviewed", t + timedelta(seconds=6))
-    assert len(src.current_evidence(t + timedelta(seconds=7)).entries) == 1
 
 
 def test_float_noise_beyond_ledger_scale_is_rounded(ledger: Ledger) -> None:

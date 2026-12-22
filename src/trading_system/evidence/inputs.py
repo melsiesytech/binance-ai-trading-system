@@ -26,8 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from trading_system.domain.enums import StrategyStatus
-from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
 from trading_system.domain.research import ParityCheck
 from trading_system.evidence.gate import GateConfig, GateInputs, OneSlotResult
 from trading_system.evidence.parity import ParityResult
@@ -37,7 +36,7 @@ from trading_system.persistence.ledger import Ledger
 
 SCHEMA = 2
 LEGACY_REPORT = "report predates the Phase 8 gate (schema 1)"
-PHASE_11 = "system comparison with validated strategies: Phase 11"
+PHASE_11 = "system comparison with PAPER strategies is not built (D-44)"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -188,17 +187,17 @@ def _frame(series: dict[str, pd.Series]) -> pd.DataFrame:
     return pd.concat(series, axis=1, sort=True).fillna(0.0)
 
 
-def has_validated(ledger: Ledger) -> bool:
-    """Whether the newest row of any strategy is VALIDATED."""
+def has_live(ledger: Ledger) -> bool:
+    """Whether the newest row of any strategy is PAPER (or legacy VALIDATED)."""
     latest: dict[str, StrategyDefinition] = {}
     for row in ledger.recorded_since(StrategyDefinition, _EPOCH):  # newest first
         latest.setdefault(row.strategy_key, row)
-    return any(row.status is StrategyStatus.VALIDATED for row in latest.values())
+    return any(row.status in LIVE_STATUSES for row in latest.values())
 
 
-def require_no_validated(ledger: Ledger) -> None:
-    """The baseline comparison with the current VALIDATED set is not built yet: refuse."""
-    if has_validated(ledger):
+def require_no_live(ledger: Ledger) -> None:
+    """The baseline comparison with the current PAPER set is not built yet: refuse."""
+    if has_live(ledger):
         raise NotImplementedError(PHASE_11)
 
 
@@ -214,18 +213,13 @@ def _real(value: Any) -> float | None:
     return float(value)
 
 
-def latest_parity(ledger: Ledger, spec_hash: str) -> ParityResult | None:
-    """The newest ``ParityCheck`` with exactly this spec hash, rebuilt from its metrics (the
-    unmatched trade lists live in the report file, so they come back empty). Neither the
-    stored ``passed`` flag nor the stored match share is used: the share is recomputed as
-    ``matched / max(screener_trades, freqtrade_trades)`` (0 when both are 0) and the gate
-    recomputes the verdict. Counts that are not whole numbers ≥ 0, or more matches than the
-    smaller side has trades, raise ``ValueError``. None when there is no check, or the newest
-    one was refused before it measured anything (no counts in its metrics): the gate then
-    reports "not run" and fails."""
-    check = ledger.latest(ParityCheck, spec_hash=spec_hash)
-    if check is None:
-        return None
+def parity_result(check: ParityCheck) -> ParityResult | None:
+    """``check`` rebuilt from its metrics (the unmatched trade lists live in the report file,
+    so they come back empty). Neither the stored ``passed`` flag nor the stored match share is
+    used: the share is recomputed as ``matched / max(screener_trades, freqtrade_trades)`` (0
+    when both are 0). Counts that are not whole numbers ≥ 0, or more matches than the smaller
+    side has trades, raise ``ValueError``. None when the check was refused before it measured
+    anything (no counts in its metrics)."""
     m = check.metrics
     if any(name not in m for name in _PARITY_COUNTS):
         return None
@@ -244,6 +238,32 @@ def latest_parity(ledger: Ledger, spec_hash: str) -> ParityResult | None:
     return ParityResult(screener, freqtrade, matched, share, e_s, e_f, diff, [], [])
 
 
+def latest_parity(ledger: Ledger, spec_hash: str) -> ParityResult | None:
+    """The newest ``ParityCheck`` with exactly this spec hash, read with ``parity_result``; the
+    gate recomputes the verdict. None when there is no check, or the newest one was refused
+    before it measured anything: the gate then reports "not run" and fails."""
+    check = ledger.latest(ParityCheck, spec_hash=spec_hash)
+    return None if check is None else parity_result(check)
+
+
+def latest_full_parity(
+    ledger: Ledger, spec_hash: str, allowlist: Sequence[str], after: datetime | None = None
+) -> ParityCheck | None:
+    """The newest ``ParityCheck`` of ``spec_hash`` (recorded strictly after ``after``, when
+    given) whose ``metrics.pairs`` is exactly the full ``allowlist``; a check over a narrowed
+    pair set does not count."""
+    allow = sorted(allowlist)
+    for row in ledger.recorded_since(ParityCheck, after or _EPOCH, spec_hash=spec_hash):
+        if after is not None and row.recorded_at <= after:
+            continue  # newest first
+        pairs = row.metrics.get("pairs")
+        if not isinstance(pairs, list) or not all(isinstance(p, str) for p in pairs):
+            continue
+        if sorted(pairs) == allow:
+            return row
+    return None
+
+
 def gate_inputs_from(
     report: Mapping[str, Any],
     ledger: Ledger,
@@ -251,13 +271,17 @@ def gate_inputs_from(
     risk_max_drawdown: Decimal,
     *,
     params: Mapping[str, float],
+    allowlist: Sequence[str] | None,
     system_comparison_pending: bool = False,
 ) -> GateInputs:
     """GateInputs from the report's raw data and the ledger's selecting trials. ``params``
     are the strategy's parameter values: the report's perturbations must be exactly theirs.
+    ``allowlist`` is the full pair allowlist: the parity item judges the newest check over
+    exactly it (``latest_full_parity``), as promotion records it; a check over a narrowed pair
+    set never counts. None (allowlist unknown) leaves parity "not run", which fails the gate.
 
-    While any strategy is VALIDATED this raises ``NotImplementedError`` (the system
-    comparison is Phase 11). Only ``validate`` passes ``system_comparison_pending=True``, to
+    While any strategy is PAPER or VALIDATED this raises ``NotImplementedError`` (the system
+    comparison is not built, D-44). Only ``validate`` passes ``system_comparison_pending=True``, to
     report the other checks anyway; the inputs then have no baseline and the caller must
     not report PASS. Promotion never passes it."""
     if report.get("schema") != SCHEMA:
@@ -265,7 +289,7 @@ def gate_inputs_from(
     if not Decimal(0) < risk_max_drawdown <= Decimal(1):
         raise ValueError(f"risk max_drawdown must be in (0, 1], got {risk_max_drawdown}")
     if not system_comparison_pending:
-        require_no_validated(ledger)
+        require_no_live(ledger)
     candidate = report_spec_hash(report)
     key = str(report["strategy"])
     families = {key, family_of(key)}  # earlier trials are filed under the key itself
@@ -311,5 +335,12 @@ def gate_inputs_from(
         baseline=None,
         missing_r_share=float(report["missing_r_share"]),
         extra_independent_trials=extra,
-        parity=latest_parity(ledger, candidate),
+        parity=_full_parity(ledger, candidate, allowlist),
     )
+
+
+def _full_parity(
+    ledger: Ledger, spec_hash: str, allowlist: Sequence[str] | None
+) -> ParityResult | None:
+    check = None if allowlist is None else latest_full_parity(ledger, spec_hash, allowlist)
+    return None if check is None else parity_result(check)

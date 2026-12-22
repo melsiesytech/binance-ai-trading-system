@@ -95,14 +95,20 @@ def _strategy(**kw: Any) -> StrategyDefinition:
 
 S = StrategyStatus
 ALLOWED = [
-    (S.DRAFT, S.BACKTESTED),
-    (S.BACKTESTED, S.VALIDATED),
     (S.VALIDATED, S.SUSPENDED),
-    (S.SUSPENDED, S.VALIDATED),
     (S.DRAFT, S.RETIRED),
     (S.BACKTESTED, S.RETIRED),
     (S.VALIDATED, S.RETIRED),
     (S.SUSPENDED, S.RETIRED),
+    (S.DRAFT, S.SCREENED),
+    (S.BACKTESTED, S.SCREENED),
+    (S.SCREENED, S.CONFIRMED),
+    (S.CONFIRMED, S.PAPER),
+    (S.PAPER, S.SUSPENDED),
+    (S.SUSPENDED, S.PAPER),
+    (S.SCREENED, S.RETIRED),
+    (S.CONFIRMED, S.RETIRED),
+    (S.PAPER, S.RETIRED),
 ]
 
 
@@ -130,7 +136,7 @@ def test_forbidden_transitions(frm: StrategyStatus, to: StrategyStatus) -> None:
 
 def test_transition_time_must_not_go_backwards() -> None:
     with pytest.raises(InvalidTransition):
-        transition(_strategy(), S.BACKTESTED, T0 - timedelta(minutes=1))
+        transition(_strategy(), S.SCREENED, T0 - timedelta(minutes=1))
 
 
 def test_revise_resets_to_draft() -> None:
@@ -146,6 +152,8 @@ def test_revise_resets_to_draft() -> None:
 
 def test_eligibility() -> None:
     assert _strategy(status=S.VALIDATED).eligible
+    assert _strategy(status=S.PAPER).eligible
+    assert not _strategy(status=S.CONFIRMED).eligible
     assert not _strategy(status=S.VALIDATED, enabled=False).eligible
     assert not _strategy(status=S.DRAFT).eligible
 
@@ -265,6 +273,6 @@ def test_idempotency_key_is_timezone_independent() -> None:
 
 def test_successor_must_be_strictly_later() -> None:
     with pytest.raises(InvalidTransition):
-        transition(_strategy(), S.BACKTESTED, T0)
+        transition(_strategy(), S.SCREENED, T0)
     with pytest.raises(InvalidTransition):
         revise(_strategy(), T0, parameters={"fast": 21})

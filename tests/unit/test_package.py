@@ -126,6 +126,48 @@ def test_trading_path_never_imports_research() -> None:
     assert offenders == []
 
 
+GOVERNANCE_AND_OPS = {
+    "governance/__init__.py",
+    "governance/decisions.py",
+    "governance/library.py",
+    "governance/owner.py",
+    "governance/provenance.py",
+    "governance/replay.py",
+    "governance/rulebook.py",
+    "governance/rules.py",
+    "governance/signing.py",
+    "governance/states.py",
+    "ops/__init__.py",
+    "ops/alerts.py",
+    "ops/backup.py",
+    "ops/capture.py",
+    "ops/config.py",
+    "ops/disk.py",
+    "ops/governance.py",
+    "ops/monitor.py",
+    "ops/report.py",
+    "ops/scheduler.py",
+    "ops/service.py",
+}
+
+
+def test_governance_and_ops_never_import_research() -> None:
+    """Every module under governance/ and ops/, listed by name so a new one is looked at."""
+    found = {
+        p.relative_to(SRC).as_posix()
+        for d in ("governance", "ops")
+        for p in (SRC / d).rglob("*.py")
+    }
+    assert found == GOVERNANCE_AND_OPS
+    offenders = [
+        name
+        for name in sorted(GOVERNANCE_AND_OPS)
+        if _reaches_research((SRC / name).read_text(), _package_of(SRC / name))
+    ]
+    assert offenders == []
+    assert not (SRC / "ops" / "drift.py").exists()  # replaced by ops/governance.py
+
+
 def test_research_import_checker_flags_bypass_forms() -> None:
     pkg = "trading_system.ops"
     for source in (

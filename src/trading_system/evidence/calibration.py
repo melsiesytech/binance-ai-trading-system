@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -492,11 +492,13 @@ def write_reports(
     return json_path, md_path
 
 
-def set_hash_line(path: Path, field: str, value: str) -> None:
-    """Replace the value of one top-level hash line in gate.yaml, keeping everything else
-    (comments included) byte for byte."""
-    if field not in _HASH_FIELDS:
-        raise ValueError(f"{field!r} is not a hash field ({', '.join(_HASH_FIELDS)})")
+def set_hash_line(
+    path: Path, field: str, value: str, fields: Collection[str] = _HASH_FIELDS
+) -> None:
+    """Replace the value of one top-level hash line (``field``, one of ``fields``; gate.yaml's
+    by default), keeping everything else (comments included) byte for byte."""
+    if field not in fields:
+        raise ValueError(f"{field!r} is not a hash field ({', '.join(fields)})")
     if not _SHA256.match(value):
         raise ValueError(f"{field} must be a lowercase sha256 hex digest")
     pattern = re.compile(rf"^{field}:[^\n]*$", re.MULTILINE)
@@ -521,7 +523,7 @@ def record_calibration(path: Path, result: CalibrationResult) -> str:
     return result.calibration_sha256
 
 
-def _stored_result(raw: Any) -> CalibrationResult:
+def stored_result(raw: Any) -> CalibrationResult:
     """The calibration result as stored by ``write_reports``; counts must be plain ints."""
     if not isinstance(raw, dict):
         raise SignRefused("calibration result is not a JSON object")
@@ -550,6 +552,9 @@ def _stored_result(raw: Any) -> CalibrationResult:
     )
 
 
+_stored_result = stored_result  # the old, private name
+
+
 def sign_gate(
     path: Path, result_path: Path, risk_max_drawdown: Decimal, risk_per_trade: Decimal
 ) -> str:
@@ -565,7 +570,7 @@ def sign_gate(
         raw = json.loads(result_path.read_text())
     except (OSError, ValueError) as exc:
         raise SignRefused(f"cannot read calibration result: {type(exc).__name__}") from exc
-    result = _stored_result(raw)
+    result = stored_result(raw)
     reasons = []
     if not result.passed:
         reasons.append("the calibration result did not pass")

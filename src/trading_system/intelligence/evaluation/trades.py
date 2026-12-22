@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +24,7 @@ class TradeOutcome:
     regime: str
     version: str | None = None
     closed_at: datetime | None = None
+    definition_id: uuid.UUID | None = None  # the strategy row the trade's decision used
 
 
 def ranking_report(trades: Sequence[TradeOutcome]) -> dict[str, Any]:

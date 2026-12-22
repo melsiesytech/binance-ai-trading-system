@@ -53,7 +53,7 @@ Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry
 | 10 | Ledger | Append-only records linking candle → features → regime → evaluation → proposal → risk decision → order/fill → P&L. | `trading_system.persistence` |
 | 11 | Monitoring | FreqUI + structured logs initially; health endpoint; later a read-only ledger API. | `trading_system.monitoring` |
 | 12 | Evaluation | Backtest orchestration, walk-forward, metrics, promotion gates. | `trading_system.backtesting` |
-| 13 | Operations (Phase 7) | Separate `ops` container: scheduler, health checks, send-only Telegram alerts, delisting refresh, Freqtrade DB backup, daily report, drift pause. A `backup` sidecar dumps the ledger; a one-shot `migrate` service applies migrations and the app role. Reads the ledger and writes only `ops.*` and drift-pause events. | `trading_system.ops`, `docker-compose.yml` |
+| 13 | Operations (Phase 7) | Separate `ops` container: scheduler, health checks, send-only Telegram alerts, delisting refresh, Freqtrade DB backup, daily report, governance job (Phase 11; it replaced the drift pause). A `backup` sidecar dumps the ledger; a one-shot `migrate` service applies migrations and the app role. Reads the ledger; writes `ops.*` events and, through the governance job, strategy status changes. | `trading_system.ops`, `docker-compose.yml` |
 
 ### Research data platform (Phase 9)
 
@@ -120,3 +120,15 @@ Change from the original proposal: `execution/` is dropped (Freqtrade is the exe
 ## Reliability and auditability
 
 Idempotent proposal keys; fail closed on stale data, missing candles, inconsistent balances, risk-engine errors or timeouts; structured JSON logs; health checks; restart recovery from the two databases; global emergency stop (file/DB flag checked by the risk engine, plus Freqtrade `stopentry`).
+
+## Governance (Phase 11)
+
+| # | Component | Responsibility | Where |
+|---|---|---|---|
+| 20 | Governance | Rule set and signature, pure decision rules, the one transition writer, owner commands, replay, rulebook, strategy library. Imports nothing from `research`. | `trading_system.governance`, `config/intelligence/governance.yaml` |
+| 21 | Governance job | Hourly in `ops`: suspends and retires first (signed or not), then at most one promotion step per strategy while nothing freezes promotion. Never creates, sizes or approves a trade, and never writes `config/`. | `trading_system.ops.governance` |
+| 22 | Governance evidence | Daily in `research`: the one-slot reference, the post-suspension forward test and the quarterly parity of `PAPER` strategies. Writes no status. | `trading_system.research.governance`, `research.service` |
+
+**Data handover (verified fact, code).** The trading image has no research code, so the research image hands its two computed inputs over through the ledger: `governance_evidence` rows (migration 0008) hold raw per-trade R with a hash of the trades, never a statistic, and `ops` recomputes every statistic from them. Parity results go through `parity_checks`. Every governance status change is one transaction of three rows: the new strategy row, a `strategy_transitions` evidence row and a system event.
+
+**Config mounts (recommendation, D-84).** `ops` mounts `config/intelligence` read-only; the commands that write rule files or the rulebook run as one-off containers with it and `docs` mounted read-write. The `research` and `freqtrade` images hold the copy of `config/` they were built with.

@@ -4,16 +4,28 @@ week and always publishes the stored live week; the archive job alerts on every 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import uuid
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import pytest
 
 from research.helpers import ArchiveWorld, kline_zip, mark_ingested, put_hourly
+from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.events import SystemEvent
+from trading_system.domain.governance import (
+    REFERENCE_ENGINE,
+    GovernanceEvidence,
+    StrategyTransition,
+    trades_digest,
+)
+from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.research import ParityCheck
+from trading_system.evidence.holdout import anchor_end
+from trading_system.governance.states import RuleStamp, apply_transition, identity
 from trading_system.ops.alerts import Alert
 from trading_system.ops.config import Daily, Every, OpsConfig, load_ops_config
 from trading_system.ops.scheduler import Job, JobResult
@@ -21,7 +33,14 @@ from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
 from trading_system.research.config import ResearchDataConfig, load_research_data_config
 from trading_system.research.data.store import ResearchStore
-from trading_system.research.service import build_research_scheduler, research_jobs
+from trading_system.research.governance import EvidenceRefused, suspension_time
+from trading_system.research.screener.trials import ScreenRefused, in_sample_end
+from trading_system.research.service import (
+    build_research_scheduler,
+    governance_job,
+    research_jobs,
+    under_store_lock,
+)
 from trading_system.research.universe.select import (
     EVENT_KIND,
     EXCHANGE_INFO_URL,
@@ -30,6 +49,7 @@ from trading_system.research.universe.select import (
     save_selection,
     select_universe,
 )
+from trading_system.strategies.registry import load_registry
 
 ROOT = Path(__file__).resolve().parents[3]
 START = datetime(2022, 12, 26, tzinfo=UTC)  # listed > 365 days before both weeks
@@ -118,7 +138,9 @@ def _history(store: ResearchStore, end: datetime = WEEK) -> None:
 
 def test_schedules_section_loads() -> None:
     s = _cfg().schedules
-    assert set(s) == {"archive_update", "universe", "inbox"}
+    assert set(s) == {"archive_update", "universe", "inbox", "governance"}
+    assert isinstance(s["governance"], Daily) and s["governance"].at == "07:00"
+    assert s["governance"].tz.utcoffset(NOW) == timedelta(0)
     assert s["archive_update"] == Every(timedelta(minutes=360))
     assert isinstance(s["universe"], Daily) and s["universe"].at == "04:00"
     assert s["universe"].tz.utcoffset(NOW) == timedelta(0)
@@ -129,6 +151,13 @@ def test_schedules_must_name_every_job() -> None:
     raw = _cfg().model_dump(by_alias=True, mode="python")
     raw["schedules"] = {"universe": {"at": "04:00", "tz": "UTC"}}
     with pytest.raises(ValueError, match="schedules"):
+        ResearchDataConfig.model_validate(raw)
+
+
+def test_schedule_key_required() -> None:
+    raw = _cfg().model_dump(by_alias=True, mode="python")
+    del raw["schedules"]["governance"]
+    with pytest.raises(ValueError, match="governance"):
         ResearchDataConfig.model_validate(raw)
 
 
@@ -439,3 +468,331 @@ def test_universe_job_selects_after_24h_with_stragglers_in_the_report(env: Env) 
     r = json.loads((env.reports / "2024-01-08.json").read_text())
     assert r["archive_stragglers"] == ["LATEUSDT"]
     assert "LATE/USDT" in (env.reports / "2024-01-08.md").read_text()
+
+
+# --- governance job ----------------------------------------------------------------------
+
+GOV_NOW = datetime(2025, 9, 1, 7, tzinfo=UTC)
+ALLOWED = ["BTC/USDT", "ETH/USDT"]  # the pair allowlist the governance job is given
+TREND = "trend-pullback"
+BREAKOUT = "vol-breakout"
+PATH = (
+    StrategyStatus.SCREENED,
+    StrategyStatus.CONFIRMED,
+    StrategyStatus.PAPER,
+    StrategyStatus.SUSPENDED,
+)
+
+
+def _to_status(ledger: Ledger, key: str, status: StrategyStatus) -> StrategyDefinition:
+    """``key`` recorded from the registry and moved up to ``status``, an hour per step (by the
+    rules: an owner suspension would be held against reinstatement)."""
+    item = load_registry(ROOT / "config" / "strategies", START)[key]
+    ledger.record(item.config_version)
+    row = ledger.record(item.definition)
+    for hours, to in enumerate(PATH[: PATH.index(status) + 1], 1):
+        row = apply_transition(
+            ledger,
+            row,
+            to,
+            trigger="rules",
+            rule="test.rule",
+            reason="test",
+            evidence={},
+            stamp=RuleStamp(None, False, None),
+            event_kind="strategy.changed",
+            now=START + timedelta(hours=hours),
+        )[0]
+    return row
+
+
+class Evidence:
+    """Fake evidence producers that record what the real ones would."""
+
+    def __init__(self, ledger: Ledger) -> None:
+        anchor_end(ledger, GOV_NOW)
+        self.ledger = ledger
+        self.calls: list[tuple[str, str]] = []
+
+    def _record(
+        self, kind: Literal["one_slot_reference", "forward_test"], key: str, now: datetime
+    ) -> GovernanceEvidence:
+        self.calls.append((kind, key))
+        row = self.ledger.latest(StrategyDefinition, strategy_key=key)
+        assert row is not None
+        start = START
+        if kind == "forward_test":
+            start = suspension_time(self.ledger, key)[1]
+        return self.ledger.record(
+            GovernanceEvidence(
+                recorded_at=now,
+                kind=kind,
+                spec_hash=identity(self.ledger, row),
+                strategy_key=key,
+                version=row.version,
+                data_from=start,
+                data_to=now,
+                costs={},
+                pairs=list(ALLOWED),
+                trades=[],
+                trades_sha256=trades_digest([]),
+                engine_version=REFERENCE_ENGINE,
+            )
+        )
+
+    def reference(self, key: str, now: datetime) -> GovernanceEvidence:
+        return self._record("one_slot_reference", key, now)
+
+    def forward(self, key: str, now: datetime) -> GovernanceEvidence:
+        return self._record("forward_test", key, now)
+
+    def parity(self, key: str, now: datetime) -> ParityCheck:
+        self.calls.append(("parity", key))
+        row = self.ledger.latest(StrategyDefinition, strategy_key=key)
+        assert row is not None
+        return self.ledger.record(
+            ParityCheck(
+                recorded_at=now,
+                spec_hash=identity(self.ledger, row),
+                strategy_key=key,
+                version=row.version,
+                data_from=START,
+                data_to=in_sample_end(self.ledger, now),
+                passed=True,
+                metrics={"pairs": list(ALLOWED)},  # the CLI default: the full allowlist
+                report_path="r.json",
+                report_sha256="0" * 64,
+            )
+        )
+
+    def job(self, *keys: str, every_days: int = 7) -> Callable[[datetime], JobResult]:
+        return governance_job(
+            self.ledger,
+            lambda: list(keys),
+            self.reference,
+            self.forward,
+            self.parity,
+            every_days,
+            allowlist=lambda: ALLOWED,
+        )
+
+
+def test_job_records_missing_reference_for_confirmed_and_paper(ledger: Ledger) -> None:
+    _to_status(ledger, TREND, StrategyStatus.CONFIRMED)
+    _to_status(ledger, BREAKOUT, StrategyStatus.PAPER)
+    ev = Evidence(ledger)
+    job = ev.job(TREND, BREAKOUT, "never-recorded")
+    result = job(GOV_NOW)
+    assert result.ok and not result.alerts, result.summary
+    assert ev.calls == [
+        ("one_slot_reference", TREND),
+        ("one_slot_reference", BREAKOUT),
+        ("parity", BREAKOUT),
+    ]
+    assert job(GOV_NOW + timedelta(days=1)).ok
+    assert len(ev.calls) == 3  # all there: nothing computed again
+
+
+def test_job_ignores_draft(ledger: Ledger) -> None:
+    item = load_registry(ROOT / "config" / "strategies", START)[TREND]
+    ledger.record(item.config_version)
+    ledger.record(item.definition)  # DRAFT
+    ev = Evidence(ledger)
+    assert ev.job(TREND)(GOV_NOW).ok and ev.calls == []
+
+
+def test_job_records_full_parity_for_screened_once(ledger: Ledger) -> None:
+    """Final review F6: a SCREENED strategy without a full-allowlist parity check gets one,
+    so autonomous promotion does not stall at SCREENED; a narrowed check does not count."""
+    row = _to_status(ledger, TREND, StrategyStatus.SCREENED)
+    ev = Evidence(ledger)
+    ledger.record(  # a manual check over one pair only
+        ParityCheck(
+            recorded_at=GOV_NOW - timedelta(days=1),
+            spec_hash=identity(ledger, row),
+            strategy_key=TREND,
+            version=row.version,
+            data_from=START,
+            data_to=in_sample_end(ledger, GOV_NOW),
+            passed=True,
+            metrics={"pairs": ["BTC/USDT"]},
+            report_path="r.json",
+            report_sha256="0" * 64,
+        )
+    )
+    ev.calls.clear()
+    job = ev.job(TREND)
+    assert job(GOV_NOW).ok and ev.calls == [("parity", TREND)]
+    assert job(GOV_NOW + timedelta(days=200)).ok  # a full check exists: none again
+    assert ev.calls == [("parity", TREND)]
+    assert row.status is StrategyStatus.SCREENED
+
+
+def test_job_records_reference_for_suspended(ledger: Ledger) -> None:
+    """Final review F6: a SUSPENDED strategy without a reference gets one (reinstatement
+    needs it), besides its forward test."""
+    _to_status(ledger, TREND, StrategyStatus.SUSPENDED)
+    ev = Evidence(ledger)
+    job = ev.job(TREND)
+    assert job(GOV_NOW).ok
+    assert ev.calls == [("one_slot_reference", TREND), ("forward_test", TREND)]
+    ev.calls.clear()
+    assert job(GOV_NOW + timedelta(days=1)).ok and ev.calls == []
+
+
+def test_job_replaces_a_reference_of_another_provenance(ledger: Ledger) -> None:
+    """A reference of another engine or pair set is not usable for promotion or
+    reinstatement (final review F3): the job computes a current one."""
+    _to_status(ledger, TREND, StrategyStatus.CONFIRMED)
+    ev = Evidence(ledger)
+    stale = ev.reference(TREND, GOV_NOW - timedelta(days=1))
+    newer = GOV_NOW - timedelta(hours=12)
+    ledger.record(
+        stale.model_copy(update={"id": uuid.uuid4(), "engine_version": "old", "recorded_at": newer})
+    )
+    ev.calls.clear()
+    assert ev.job(TREND)(GOV_NOW).ok and ev.calls == [("one_slot_reference", TREND)]
+
+
+def test_job_reruns_parity_after_quarter_roll(ledger: Ledger) -> None:
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    ev = Evidence(ledger)
+    job = ev.job(TREND)
+    job(GOV_NOW)
+    later = GOV_NOW + timedelta(days=100)
+    assert in_sample_end(ledger, later) > in_sample_end(ledger, GOV_NOW)
+    job(later)
+    job(later + timedelta(days=1))
+    assert [c for c in ev.calls if c[0] == "parity"] == [("parity", TREND)] * 2
+
+
+def test_job_runs_forward_weekly_while_suspended(ledger: Ledger) -> None:
+    _to_status(ledger, TREND, StrategyStatus.SUSPENDED)
+    ev = Evidence(ledger)
+    job = ev.job(TREND)
+    ran = []
+    # a few seconds earlier in the day on day 7 than on day 0 still counts as a week
+    for day, seconds in ((0, 30), (3, 0), (7, 5)):
+        ev.calls.clear()
+        assert job(GOV_NOW + timedelta(days=day, seconds=seconds)).ok
+        ran.append(list(ev.calls))
+    first = [("one_slot_reference", TREND), ("forward_test", TREND)]
+    assert ran == [first, [], [("forward_test", TREND)]]
+
+
+def test_job_runs_forward_again_after_a_new_suspension(ledger: Ledger) -> None:
+    row = _to_status(ledger, TREND, StrategyStatus.SUSPENDED)
+    ev = Evidence(ledger)
+    job = ev.job(TREND)
+    job(GOV_NOW)
+    for hours, to in enumerate((StrategyStatus.PAPER, StrategyStatus.SUSPENDED), 1):
+        row = apply_transition(
+            ledger,
+            row,
+            to,
+            trigger="owner",
+            rule="test.rule",
+            reason="test",
+            evidence={},
+            stamp=RuleStamp(None, False, None),
+            event_kind="strategy.changed",
+            now=GOV_NOW + timedelta(hours=hours),
+        )[0]
+    ev.calls.clear()
+    job(GOV_NOW + timedelta(days=1))
+    assert ev.calls == [("forward_test", TREND)]
+
+
+def test_job_never_writes_status(ledger: Ledger) -> None:
+    # one live strategy at a time: BREAKOUT passes through PAPER before TREND enters it
+    _to_status(ledger, BREAKOUT, StrategyStatus.SUSPENDED)
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    ev = Evidence(ledger)
+
+    def rows() -> tuple[int, int]:
+        return (
+            len(ledger.recorded_since(StrategyDefinition, START)),
+            len(ledger.recorded_since(StrategyTransition, START)),
+        )
+
+    before = rows()
+    assert ev.job(TREND, BREAKOUT)(GOV_NOW).ok and ev.calls
+    assert rows() == before
+
+
+def test_refusals_are_notes(ledger: Ledger) -> None:
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    _to_status(ledger, BREAKOUT, StrategyStatus.CONFIRMED)
+
+    def refuse(key: str, now: datetime) -> GovernanceEvidence:
+        raise EvidenceRefused(f"{key} has 3 trades")
+
+    def no_window(key: str, now: datetime) -> ParityCheck:
+        raise ScreenRefused("no holdout anchor recorded yet")
+
+    anchor_end(ledger, GOV_NOW)
+    keys = lambda: [TREND, BREAKOUT]  # noqa: E731
+    result = governance_job(ledger, keys, refuse, refuse, no_window, 7, allowlist=lambda: ALLOWED)(
+        GOV_NOW
+    )
+    assert result.ok and not result.alerts
+    for text in (f"{TREND} has 3 trades", f"{BREAKOUT} has 3 trades", "no holdout anchor"):
+        assert text in result.summary
+
+
+def test_a_failure_warns_and_the_rest_still_runs(ledger: Ledger) -> None:
+    _to_status(ledger, TREND, StrategyStatus.PAPER)
+    _to_status(ledger, BREAKOUT, StrategyStatus.CONFIRMED)
+    ev = Evidence(ledger)
+
+    def broken(key: str, now: datetime) -> GovernanceEvidence:
+        if key == TREND:
+            raise OSError("disk gone")
+        return ev.reference(key, now)
+
+    keys = lambda: [TREND, BREAKOUT]  # noqa: E731
+    job = governance_job(ledger, keys, broken, ev.forward, ev.parity, 7, allowlist=lambda: ALLOWED)
+    result = job(GOV_NOW)
+    assert result.ok is False
+    [alert] = result.alerts
+    assert alert.level == "warning" and alert.key == "research.governance"
+    assert f"{TREND} reference: OSError: disk gone" in alert.text
+    assert ev.calls == [("parity", TREND), ("one_slot_reference", BREAKOUT)]
+
+
+def test_an_unreadable_registry_warns(ledger: Ledger) -> None:
+    ev = Evidence(ledger)
+
+    def keys() -> list[str]:
+        raise ValueError("bad strategy file")
+
+    job = governance_job(
+        ledger, keys, ev.reference, ev.forward, ev.parity, 7, allowlist=lambda: ALLOWED
+    )
+    result = job(GOV_NOW)
+    assert result.ok is False and [a.key for a in result.alerts] == ["research.governance"]
+
+
+def test_research_jobs_include_governance_last(env: Env) -> None:
+    jobs = research_jobs(
+        _cfg(),
+        env.ops_cfg,
+        env.store,
+        env.ledger,
+        env.fetch,
+        _announcements,
+        _stops,
+        env.reports,
+        inbox=lambda _now: JobResult(True, "inbox"),
+        governance=lambda _now: JobResult(True, "governance"),
+    )
+    assert [j.name for j in jobs] == ["archive_update", "universe", "inbox", "governance"]
+    assert jobs[-1].schedule == _cfg().schedules["governance"]
+
+
+def test_under_store_lock_is_busy_while_locked(env: Env) -> None:
+    job = under_store_lock(env.store, lambda _now: JobResult(True, "ran"))
+    with env.store.lock():
+        busy = job(GOV_NOW)
+    assert busy.ok is False and busy.retry_next_tick and not busy.alerts
+    assert job(GOV_NOW).summary == "ran"

@@ -418,18 +418,13 @@ class PipelineProposalSource:
         return top(rank(candidates, self.current_evidence(now), self._research), self._research)
 
     def current_evidence(self, now: datetime) -> Evidence:
-        """Research: the evidence file. Dry-run: only the holdout evidence stored with each
-        owner promotion of a currently VALIDATED strategy (never a file), minus any
-        strategy paused by the drift monitor (it then scores ≤ 0: no entries)."""
+        """Research: the evidence file. Dry-run: only the holdout evidence stored with the
+        promotion of each currently PAPER (legacy VALIDATED) strategy (never a file). Status
+        alone decides: a SUSPENDED strategy has none, scores ≤ 0 and is never selected; its
+        open trades keep their exits."""
         if self._research:
             return self._evidence
-        from trading_system.ops.drift import active_pauses
-
-        current = list(self._strategies(now).values())
-        paused = active_pauses(self._ledger, current)
-        return promotion_evidence(
-            self._ledger, [d for d in current if d.strategy_key not in paused]
-        )
+        return promotion_evidence(self._ledger, list(self._strategies(now).values()))
 
     # -- records --------------------------------------------------------------------------
 
@@ -463,16 +458,22 @@ class PipelineProposalSource:
         )
 
     def _strategies(self, now: datetime) -> dict[str, StrategyDefinition]:
+        """The newest ledger row of each registry strategy: it carries any status change made
+        since start-up. A newest row of another code or config than this process loaded
+        (another writer recorded a changed strategy; D-86) is returned with ``enabled`` off,
+        in memory only: it is not eligible, has no evidence and the risk engine refuses it."""
         definitions = self._definitions or self.sync_strategies(now)
-        # the newest row carries any status change the owner recorded since start-up
-        return {
-            k: self._ledger.latest(StrategyDefinition, strategy_key=k) or d
-            for k, d in definitions.items()
-        }
+        rows: dict[str, StrategyDefinition] = {}
+        for k, d in definitions.items():
+            row = self._ledger.latest(StrategyDefinition, strategy_key=k) or d
+            if row.id != d.id and not self._same(row, self._registry[k]):
+                row = row.model_copy(update={"enabled": False})
+            rows[k] = row
+        return rows
 
     def current_registry(self, now: datetime) -> dict[str, RegistryItem]:
         """The registry with each strategy's CURRENT ledger row: the status the owner set
-        (e.g. VALIDATED) lives only in the ledger, never in the strategy files. Raises if
+        (e.g. PAPER) lives only in the ledger, never in the strategy files. Raises if
         the ledger cannot be read; the caller then selects nothing (fail closed)."""
         rows = self._strategies(now)
         return {

@@ -23,7 +23,7 @@ from trading_system.evidence.inputs import (
     candidate_daily_r,
     daily_csv,
     gate_inputs_from,
-    has_validated,
+    has_live,
     latest_parity,
     perturbations,
     read_daily,
@@ -40,6 +40,7 @@ RISK_DD = Decimal("0.05")
 T0 = datetime(2026, 12, 12, tzinfo=UTC)
 H = "c" * 64
 PARAMS = {"a": 10.0, "b": 4.0}
+PAIRS = ["BTC/USDT"]  # the parity checks below are over exactly this allowlist
 SIZE = float(CFG.robustness.perturbation)
 
 
@@ -131,13 +132,20 @@ def _trial(
 
 def test_legacy_report_is_refused() -> None:
     with pytest.raises(ValueError, match=r"report predates the Phase 8 gate \(schema 1\)"):
-        gate_inputs_from({"strategy": "x"}, None, CFG, RISK_DD, params=PARAMS)  # type: ignore[arg-type]
+        gate_inputs_from(
+            {"strategy": "x"},
+            None,  # type: ignore[arg-type]
+            CFG,
+            RISK_DD,
+            params=PARAMS,
+            allowlist=PAIRS,
+        )
     assert LEGACY_REPORT == "report predates the Phase 8 gate (schema 1)"
 
 
 def test_inputs_come_from_the_raw_report(ledger: Ledger) -> None:
     report = _report()
-    inputs = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS)
+    inputs = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS)
     candidate = report_spec_hash(report)
     assert inputs.candidate == candidate == spec_hash("trend-pullback", "1.0.0", H, H)
     assert len(inputs.in_sample) == 40 and inputs.in_sample[0].r == 2.0
@@ -170,7 +178,7 @@ def test_selecting_trials_become_columns_or_extra_trials(ledger: Ledger, tmp_pat
     (tmp_path / "moved.csv").unlink()
     _trial(ledger, tmp_path, "not-selecting", series=_series(6), selecting=False)
     report = _report()
-    inputs = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS)
+    inputs = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS)
     candidate = report_spec_hash(report)
     every = inputs.all_selecting_daily
     assert set(every.columns) == {candidate, str(same_family.id), str(other_family.id)}
@@ -207,7 +215,9 @@ def test_the_runs_own_trial_is_the_candidate_column(ledger: Ledger, tmp_path: Pa
             daily_r_sha256=sha,
         )
     )
-    inputs = gate_inputs_from(_report(daily_r_sha256=sha), ledger, CFG, RISK_DD, params=PARAMS)
+    inputs = gate_inputs_from(
+        _report(daily_r_sha256=sha), ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS
+    )
     assert list(inputs.all_selecting_daily.columns) == [report_spec_hash(report)]
     assert inputs.extra_independent_trials == 0
 
@@ -225,22 +235,29 @@ def test_daily_csv_round_trips_exactly(tmp_path: Path) -> None:
     assert read_daily(str(file), hashlib.sha256(file.read_bytes()).hexdigest()) is None
 
 
-def test_validated_strategy_raises_phase_11(ledger: Ledger) -> None:
+@pytest.mark.parametrize("status", [StrategyStatus.PAPER, StrategyStatus.VALIDATED])
+def test_live_strategy_raises_phase_11(ledger: Ledger, status: StrategyStatus) -> None:
     item = load_registry(ROOT / "config/strategies")["range-reversion"]
     cv = ledger.record(item.config_version.model_copy(update={"recorded_at": T0}))
     row = item.definition.model_copy(
-        update={"recorded_at": T0, "config_version_id": cv.id, "status": StrategyStatus.VALIDATED}
+        update={"recorded_at": T0, "config_version_id": cv.id, "status": status}
     )
     ledger.record(row)
-    with pytest.raises(NotImplementedError, match="Phase 11"):
-        gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS)
-    assert has_validated(ledger)
+    with pytest.raises(NotImplementedError, match="D-44"):
+        gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS)
+    assert has_live(ledger)
     # validate (never promotion) may build in-sample inputs while the comparison is pending
     pending = gate_inputs_from(
-        _report(), ledger, CFG, RISK_DD, params=PARAMS, system_comparison_pending=True
+        _report(),
+        ledger,
+        CFG,
+        RISK_DD,
+        params=PARAMS,
+        allowlist=PAIRS,
+        system_comparison_pending=True,
     )
     assert pending.baseline is None
-    # a later non-VALIDATED row of that strategy lifts it
+    # a later non-live row of that strategy lifts it
     ledger.record(
         row.model_copy(
             update={
@@ -250,15 +267,23 @@ def test_validated_strategy_raises_phase_11(ledger: Ledger) -> None:
             }
         )
     )
-    assert gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS).baseline is None
-    assert not has_validated(ledger)
+    assert (
+        gate_inputs_from(_report(), ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS).baseline
+        is None
+    )
+    assert not has_live(ledger)
 
 
 @pytest.mark.parametrize("dd", [-0.01, float("nan")])
 def test_one_slot_drawdown_must_be_a_positive_fraction(ledger: Ledger, dd: float) -> None:
     with pytest.raises(ValueError, match="positive fraction"):
         gate_inputs_from(
-            _report(one_slot={"max_drawdown": dd, "trades": 1}), ledger, CFG, RISK_DD, params=PARAMS
+            _report(one_slot={"max_drawdown": dd, "trades": 1}),
+            ledger,
+            CFG,
+            RISK_DD,
+            params=PARAMS,
+            allowlist=PAIRS,
         )
 
 
@@ -266,21 +291,25 @@ def test_naive_close_time_is_rejected(ledger: Ledger) -> None:
     rows = [{"pair": "P/USDT", "closed": "2024-01-02T00:00:00", "r": 1.0}]
     raw = {"base": rows, "stressed": rows, "holdout_stressed": None}
     with pytest.raises(ValueError, match="timezone"):
-        gate_inputs_from(_report(trades_r=raw), ledger, CFG, RISK_DD, params=PARAMS)
+        gate_inputs_from(
+            _report(trades_r=raw), ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS
+        )
 
 
 def test_windows_follow_the_gate_window_months(ledger: Ledger) -> None:
     one_month = CFG.model_copy(
         update={"robustness": CFG.robustness.model_copy(update={"window_months": 1})}
     )
-    inputs = gate_inputs_from(_report(), ledger, one_month, RISK_DD, params=PARAMS)
+    inputs = gate_inputs_from(_report(), ledger, one_month, RISK_DD, params=PARAMS, allowlist=PAIRS)
     assert len(inputs.windows_r) == 5  # 2024-01 .. 2024-05
 
 
 def test_empty_window_is_none(ledger: Ledger) -> None:
     rows = [{"pair": "P/USDT", "closed": "2024-01-05T00:00:00+00:00", "r": 1.0}]
     raw = {"base": rows, "stressed": rows, "holdout_stressed": None}
-    inputs = gate_inputs_from(_report(trades_r=raw), ledger, CFG, RISK_DD, params=PARAMS)
+    inputs = gate_inputs_from(
+        _report(trades_r=raw), ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS
+    )
     assert inputs.windows_r == [1.0, None]
 
 
@@ -296,7 +325,7 @@ def test_in_sample_trades_outside_the_range_are_refused(
         {"pair": "P/USDT", "closed": closed, "r": 1.0},
     ]
     with pytest.raises(ReportRefused, match="outside the in-sample range"):
-        gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS)
+        gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS)
 
 
 @pytest.mark.parametrize(
@@ -317,21 +346,29 @@ def test_perturbations_must_be_exactly_the_expected_set(ledger: Ledger, rows: An
     elif rows == "other values":
         rows = [*expected[:-1], {"params": {"a": 1.0, "b": 1.0}, "bound": 0.2}]
     with pytest.raises(ReportRefused, match="perturbations"):
-        gate_inputs_from(_report(perturbations=rows), ledger, CFG, RISK_DD, params=PARAMS)
+        gate_inputs_from(
+            _report(perturbations=rows), ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS
+        )
     # the same report for other strategy parameters is refused too
     with pytest.raises(ReportRefused, match="perturbations"):
-        gate_inputs_from(_report(), ledger, CFG, RISK_DD, params={"a": 11.0, "b": 4.0})
+        gate_inputs_from(
+            _report(), ledger, CFG, RISK_DD, params={"a": 11.0, "b": 4.0}, allowlist=PAIRS
+        )
 
 
 def test_reordered_perturbations_are_accepted(ledger: Ledger) -> None:
     rows = [{"params": p, "bound": 0.2} for p in reversed(perturbations(PARAMS, SIZE))]
-    inputs = gate_inputs_from(_report(perturbations=rows), ledger, CFG, RISK_DD, params=PARAMS)
+    inputs = gate_inputs_from(
+        _report(perturbations=rows), ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS
+    )
     assert len(inputs.perturbation_bounds) == 2 * 2 + 1 * 4
 
 
 def test_a_strategy_without_parameters_is_refused(ledger: Ledger) -> None:
     with pytest.raises(ReportRefused, match="no parameters"):
-        gate_inputs_from(_report(perturbations=[]), ledger, CFG, RISK_DD, params={})
+        gate_inputs_from(
+            _report(perturbations=[]), ledger, CFG, RISK_DD, params={}, allowlist=PAIRS
+        )
 
 
 def _parity_check(ledger: Ledger, spec: str, *, at: datetime = T0, **metrics: Any) -> ParityCheck:
@@ -435,7 +472,24 @@ def test_latest_parity_of_a_refused_check_is_none(ledger: Ledger) -> None:
 
 def test_gate_inputs_carry_the_latest_parity(ledger: Ledger) -> None:
     report = _report()
-    assert gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS).parity is None
+    assert (
+        gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS).parity
+        is None
+    )
     _parity_check(ledger, report_spec_hash(report))
-    parity = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS).parity
+    parity = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS).parity
     assert parity is not None and parity.matched == 39
+
+
+def test_gate_inputs_judge_only_the_full_allowlist_parity(ledger: Ledger) -> None:
+    """Final review F4: the gate's parity item is the newest check over exactly the full
+    allowlist; a newer narrowed check is ignored, and an unknown allowlist judges none."""
+    report = _report()
+    spec = report_spec_hash(report)
+    _parity_check(ledger, spec, pairs=["BTC/USDT", "ETH/USDT"])  # the full allowlist
+    _parity_check(ledger, spec, at=T0 + timedelta(hours=1), matched=20)  # narrowed, newer
+    full = ["ETH/USDT", "BTC/USDT"]
+    parity = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS, allowlist=full).parity
+    assert parity is not None and parity.matched == 39
+    unknown = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS, allowlist=None)
+    assert unknown.parity is None

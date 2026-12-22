@@ -106,6 +106,7 @@ def test_validate_writes_a_complete_report(
         ledger,
         Decimal("0.05"),
         Decimal("0.0025"),
+        allowlist=research_config["exchange"]["pair_whitelist"],
     )
     assert not any("malformed" in r or "does not match" in r for r in reasons), reasons
     assert not any("holdout access" in r for r in reasons), reasons

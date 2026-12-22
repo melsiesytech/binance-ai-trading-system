@@ -33,6 +33,11 @@ from trading_system.domain.enums import (
 from trading_system.domain.events import SystemEvent
 from trading_system.domain.execution import Fill, Order, Position, advance
 from trading_system.domain.fundamentals import CATEGORIES, FundamentalAssessment, SourceRef
+from trading_system.domain.governance import (
+    GovernanceEvidence,
+    StrategyTransition,
+    trades_digest,
+)
 from trading_system.domain.intelligence import (
     FeatureSnapshot,
     RegimeClassification,
@@ -59,6 +64,9 @@ OPEN = datetime(2026, 1, 1, 11, tzinfo=UTC)  # candle open; closes at 12:00
 T0 = datetime(2026, 1, 1, 12, 0, 5, tzinfo=UTC)
 
 
+_TRADES = [{"pair": "BTC/USDT", "closed": "2026-01-01T11:30:00+00:00", "r": 0.1}]
+
+
 @dataclass
 class Chain:
     config: ConfigVersion
@@ -82,6 +90,8 @@ class Chain:
     holdout: HoldoutAccess
     parity: ParityCheck
     hypothesis: HypothesisRecord
+    transition: StrategyTransition
+    governance_evidence: GovernanceEvidence
 
     def records(self) -> list[Record]:
         return list(vars(self).values())
@@ -301,6 +311,37 @@ def build_chain() -> Chain:
             mechanism="why it works",
             market_state={"regimes": ["TREND_UP"], "conditions": []},
             sources=[{"title": "t", "citation": "c", "accessed": "2026-12-14"}],
+        ),
+        StrategyTransition(
+            recorded_at=T0,
+            strategy_key="trend-ema",
+            version="1.0.0",
+            spec_hash="a" * 64,
+            definition_id=strat.id,
+            previous_definition_id=strat.id,
+            from_status=StrategyStatus.CONFIRMED,
+            to_status=StrategyStatus.PAPER,
+            trigger="rules",
+            rule="promote.paper",
+            reason="all signatures hold",
+            rules_sha256="b" * 64,
+            rules_signed=True,
+            gate_thresholds_sha256=None,
+            evidence={"trial_ids": [], "trials": 3},
+        ),
+        GovernanceEvidence(
+            recorded_at=T0,
+            kind="forward_test",
+            spec_hash="a" * 64,
+            strategy_key="trend-ema",
+            version="1.0.0",
+            data_from=OPEN,
+            data_to=T0,
+            costs={"fee": "0.001"},
+            pairs=["BTC/USDT"],
+            trades=_TRADES,
+            trades_sha256=trades_digest(_TRADES),
+            engine_version="1.0.0",
         ),
     )
 

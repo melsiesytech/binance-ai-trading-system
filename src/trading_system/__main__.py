@@ -6,10 +6,11 @@ import argparse
 import importlib.util
 import json
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+import yaml
 from sqlalchemy import Engine
 
 from trading_system.config.safety import UnsafeConfigurationError
@@ -22,6 +23,7 @@ from trading_system.persistence.ledger import Ledger
 if TYPE_CHECKING:
     from trading_system.config.risk import RiskConfig
     from trading_system.evidence.gate import GateConfig, ParityGate
+    from trading_system.governance.states import RuleStamp
 
 
 def _health() -> int:
@@ -184,29 +186,91 @@ def _gate_and_risk(config_dir: Path) -> tuple[GateConfig, RiskConfig]:
     return gate_cfg, risk_cfg
 
 
+def _rule_stamp(ledger: Ledger, config_dir: Path) -> RuleStamp:
+    """The rule set and gate thresholds in force, recorded with an owner change. Unusable
+    files leave their hash empty: they never block a suspension or retirement."""
+    import yaml
+
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance import rules as gr
+
+    try:
+        gate = load_gate(config_dir / "intelligence" / "gate.yaml")
+    except (OSError, ValueError, yaml.YAMLError):
+        gate = None
+    return gr.stamp(gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger), gate)
+
+
+def _demote(
+    ledger: Ledger, key: str, to: Literal["SUSPENDED", "RETIRED"], reason: str, now: datetime
+) -> dict[str, str]:
+    """The owner's forced demotion, and the strategy's row afterwards. A suspension of an
+    already SUSPENDED strategy writes no new row, only the force: ``held`` then names the
+    ``governance.forced`` event recorded (the rules never reinstate it until ``release``)."""
+    from trading_system.domain.events import SystemEvent
+    from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.governance import owner
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    if to == "RETIRED":
+        print(
+            "RETIRED is permanent for this spec: it can never be promoted again.",
+            file=sys.stderr,
+        )
+    done = owner.demote(ledger, key, to, reason, now, _rule_stamp(ledger, _config_dir()))
+    row = ledger.latest(StrategyDefinition, strategy_key=key)
+    if row is None:  # unreachable: demote refuses an unknown strategy
+        raise RuntimeError(f"no ledger row for {key}")
+    out = {"strategy": row.strategy_key, "version": row.version, "status": row.status.value}
+    if isinstance(done, SystemEvent):
+        out["held"] = done.kind
+    return out
+
+
+def _governance_owner(args: argparse.Namespace) -> int:
+    """``governance kill-switch | demote | release``: the owner's commands. They work signed
+    or unsigned and change no limit."""
+    from trading_system.governance import owner
+    from trading_system.governance.states import TransitionRefused
+    from trading_system.risk import controls
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    now = datetime.now(UTC)
+    try:
+        if args.governance_command == "demote":
+            out = _demote(ledger, args.key, args.to, args.reason, now)
+        else:
+            if args.governance_command == "kill-switch":
+                event = owner.kill_switch(ledger, args.state == "on", args.reason, now)
+            else:
+                event = owner.release(ledger, args.key, args.reason, now)
+            out = {"event": event.kind, "at": event.recorded_at.isoformat()}
+    except TransitionRefused as exc:
+        print(json.dumps({"refused": exc.reasons}))
+        return 1
+    except controls.ControlError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"not written: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps(out))
+    return 0
+
+
 def _strategy(args: argparse.Namespace) -> int:
     """Owner-only strategy status changes; nothing here changes a strategy by itself."""
     from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.governance.states import TransitionRefused
     from trading_system.integrations.freqtrade.launch import _config_dir
     from trading_system.strategies import promotion as pr
     from trading_system.strategies.registry import load_registry
 
-    if args.strategy_command == "clear-pause":
-        from trading_system.ops import drift
-
-        opened = _ledger_from_settings()
-        if opened is None:
-            return 1
-        ledger, engine = opened
-        try:
-            drift.clear_pause(ledger, args.key, args.reason, datetime.now(UTC))
-        except pr.PromotionRefused as exc:
-            print(json.dumps({"refused": exc.reasons}))
-            return 1
-        finally:
-            engine.dispose()
-        print(json.dumps({"strategy": args.key, "pause_cleared": True}))
-        return 0
     opened = _ledger_from_settings()
     if opened is None:
         return 1
@@ -228,10 +292,14 @@ def _strategy(args: argparse.Namespace) -> int:
                 )
             print(json.dumps(out))
             return 0
-        if args.strategy_command == "mark-backtested":
-            row = pr.mark_backtested(ledger, args.key, args.report, args.reason, now)
-        elif args.strategy_command == "promote":
+        if args.strategy_command == "promote":
+            from trading_system.integrations.freqtrade.guard import load_allowlist
+
             gate_cfg, risk_cfg = _gate_and_risk(_config_dir())
+            try:
+                allowlist = load_allowlist(_config_dir() / "freqtrade" / "pairs.json")
+            except (OSError, ValueError) as exc:
+                raise pr.PromotionRefused([f"pair allowlist unusable: {exc}"]) from exc
             row = pr.promote(
                 ledger,
                 args.key,
@@ -241,12 +309,23 @@ def _strategy(args: argparse.Namespace) -> int:
                 risk_cfg.max_drawdown,
                 risk_cfg.risk_per_trade,
                 now,
+                stamp=_rule_stamp(ledger, _config_dir()),
+                allowlist=allowlist,
             )
-        elif args.strategy_command == "suspend":
-            row = pr.suspend(ledger, args.key, args.reason, now)
-        else:
-            row = pr.retire(ledger, args.key, args.reason, now)
-    except pr.PromotionRefused as exc:
+        else:  # suspend | retire: the same forced demotion as `governance demote`
+            to: Literal["SUSPENDED", "RETIRED"] = (
+                "SUSPENDED" if args.strategy_command == "suspend" else "RETIRED"
+            )
+            try:
+                demoted = _demote(ledger, args.key, to, args.reason, now)
+            except TransitionRefused:
+                raise
+            except Exception as exc:  # type name only: never the URL (as `governance demote`)
+                print(json.dumps({"error": f"not written: {type(exc).__name__}"}))
+                return 1
+            print(json.dumps(demoted))
+            return 0
+    except (pr.PromotionRefused, TransitionRefused) as exc:
         print(json.dumps({"refused": exc.reasons}))
         return 1
     finally:
@@ -254,6 +333,222 @@ def _strategy(args: argparse.Namespace) -> int:
     print(
         json.dumps(
             {"strategy": row.strategy_key, "version": row.version, "status": row.status.value}
+        )
+    )
+    return 0
+
+
+def _governance_replay(args: argparse.Namespace) -> int:
+    """``governance replay``: the suspension and retirement rules on synthetic trades. It
+    changes nothing; exit 1 when a target is missed or the rules are unusable."""
+    import yaml
+
+    from trading_system.governance.replay import replay, write_replay
+    from trading_system.governance.rules import load_rules
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    try:
+        rules = load_rules(_config_dir() / "intelligence" / "governance.yaml")
+    except (OSError, ValueError, yaml.YAMLError) as exc:  # this file holds no secrets
+        print(json.dumps({"error": f"governance rules unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+    result = replay(rules, runs=args.runs, seed=args.seed)
+    try:
+        write_replay(result, args.out)
+    except OSError as exc:
+        print(json.dumps({"error": f"cannot write the report: {type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps(result.to_json()))
+    return 0 if result.passed else 1
+
+
+def _governance_rulebook(args: argparse.Namespace) -> int:
+    """``governance rulebook``: write the rulebook, or with ``--check`` exit 1 when the file
+    differs from a fresh generation. Incomplete evidence is shown in it, not an error."""
+    from trading_system.config.risk import load_risk_config
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance import rulebook as rb
+    from trading_system.governance.rules import load_rules
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    config_dir = _config_dir()
+    try:
+        load_rules(config_dir / "intelligence" / "governance.yaml")
+        load_gate(config_dir / "intelligence" / "gate.yaml")
+        load_risk_config(config_dir / "risk" / "provisional.yaml")
+    except Exception as exc:  # these files hold no secrets
+        print(json.dumps({"error": f"rulebook config unreadable: {type(exc).__name__}: {exc}"}))
+        return 1
+    try:
+        book = rb.build(config_dir, args.calibration)
+    except Exception as exc:  # no secrets: rule files and synthetic trades only
+        print(json.dumps({"error": f"rulebook could not be built: {type(exc).__name__}: {exc}"}))
+        return 1
+    out: dict[str, Any] = {
+        "out": str(args.out),
+        "rules_sha256": book.rules_sha256,
+        "evidence_complete": book.complete,
+        "evidence": {item.name: item.status for item in book.evidence},
+    }
+    data = book.text.encode()
+    if args.check:
+        try:
+            out["current"] = args.out.read_bytes() == data
+        except OSError:
+            out["current"] = False
+        print(json.dumps(out))
+        return 0 if out["current"] else 1
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_bytes(data)
+    except OSError as exc:
+        print(json.dumps({"error": f"cannot write the rulebook: {type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps(out))
+    return 0
+
+
+def _governance_sign(args: argparse.Namespace) -> int:
+    """``governance sign``: the owner's signature. Refused (exit 1, nothing changed) unless the
+    rulebook is current and its evidence passes."""
+    print(
+        "WARNING (owner only): signing authorises autonomous promotion, suspension and "
+        "retirement of strategies under these rules. It never authorises live trading.",
+        file=sys.stderr,
+    )
+    from trading_system.governance import signing
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        signed = signing.sign_rules(
+            _config_dir(), args.rulebook, args.calibration, ledger, datetime.now(UTC)
+        )
+    except signing.SignRefused as exc:
+        print(json.dumps({"refused": exc.reasons}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps({"approved_sha256": signed}))
+    return 0
+
+
+def _governance_run_once() -> int:
+    """``governance run-once``: one pass of the ops governance job (suspension and retirement
+    always; promotion only when every signature holds). Prints what it did; exit 1 when the
+    ledger cannot be read or a wanted change was not written."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops.governance import GovernancePaths, condition_alerts, run_once
+    from trading_system.ops.service import REPORTS_ROOT, _keys
+
+    config_dir = _config_dir()
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        result = run_once(  # an unreadable registry still evaluates the live strategies
+            ledger,
+            lambda: _keys(config_dir),
+            GovernancePaths(config_dir, REPORTS_ROOT),
+            datetime.now(UTC),
+        )
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"governance run failed: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "transitions": [
+                    {
+                        "strategy": t.strategy_key,
+                        "version": t.version,
+                        "from": t.from_status.value,
+                        "to": t.to_status.value,
+                        "rule": t.rule,
+                        "reason": t.reason,
+                    }
+                    for t in result.transitions
+                ],
+                "frozen": result.frozen,
+                "notes": result.notes,
+                "alerts": [
+                    {"level": a.level, "key": a.key, "text": a.text}
+                    for a in [*result.alerts, *condition_alerts(result)]
+                ],
+            }
+        )
+    )
+    return 1 if result.failed else 0
+
+
+def _governance_library() -> int:
+    """``governance library``: the strategy library as a JSON list. Read only."""
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.ops.governance import GovernancePaths, library_rows
+    from trading_system.ops.service import REPORTS_ROOT, _keys
+
+    config_dir = _config_dir()
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        rows = library_rows(ledger, _keys(config_dir), GovernancePaths(config_dir, REPORTS_ROOT))
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"library unavailable: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps([row.to_json() for row in rows]))
+    return 0
+
+
+def _governance(args: argparse.Namespace) -> int:
+    """``governance status``: the rule set's hash and signature, and why promotion is frozen.
+    Read only. Unusable governance rules are a freeze reason; an unusable gate or risk file
+    or ledger is an error (exit 1)."""
+    from trading_system.config.risk import load_risk_config
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance import rules as gr
+    from trading_system.integrations.freqtrade.launch import _config_dir
+    from trading_system.risk import controls
+
+    config_dir = _config_dir()
+    try:
+        gate = load_gate(config_dir / "intelligence" / "gate.yaml")
+        risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
+    except Exception as exc:  # these files hold no secrets
+        print(json.dumps({"error": f"gate or risk config unusable: {type(exc).__name__}: {exc}"}))
+        return 1
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        state = gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger)
+        kill_switch = controls.emergency_stop_active(ledger)
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"error": f"ledger unreadable: {type(exc).__name__}"}))
+        return 1
+    finally:
+        engine.dispose()
+    frozen = gr.freeze_reasons(state, gate, risk.max_drawdown, risk.risk_per_trade, kill_switch)
+    print(
+        json.dumps(
+            {
+                "rules_sha256": gr.stamp(state, gate).rules_sha256,
+                "signed": state.signed,
+                "snapshot_unusable": state.snapshot_unusable,
+                "frozen": frozen,
+                "kill_switch": kill_switch,
+                "gate_signed": gate.owner_approved,
+            }
         )
     )
     return 0
@@ -457,9 +752,7 @@ def _ops(args: argparse.Namespace) -> int:
     size or approve a trade."""
     import os
     from datetime import date
-    from decimal import Decimal
 
-    from trading_system.config.risk import load_risk_config
     from trading_system.integrations.freqtrade.launch import _config_dir
     from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
     from trading_system.ops.config import load_ops_config
@@ -473,7 +766,6 @@ def _ops(args: argparse.Namespace) -> int:
         return 1
     config_dir = _config_dir()
     cfg = load_ops_config(config_dir / "ops" / "ops.yaml")
-    risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
     telegram = TelegramSink.from_env(os.environ)
     alerter = Alerter(telegram or LogSink(), cfg.alert_repeat)
     layout = Layout(
@@ -486,9 +778,7 @@ def _ops(args: argparse.Namespace) -> int:
     ledger = Ledger(engine)
     if args.ops_command == "run":  # pragma: no cover - the long-running service
         configure_logging(settings.log_level, stream=sys.stderr)
-        build(
-            cfg, engine, ledger, layout, settings.safety, alerter, Decimal(risk.risk_per_trade)
-        ).run_forever()
+        build(cfg, engine, ledger, layout, settings.safety, alerter).run_forever()
         return 0
     now = datetime.now(UTC)
     if args.ops_command == "status":
@@ -516,22 +806,22 @@ def _ops(args: argparse.Namespace) -> int:
         )
         return 0 if all(v.level == "ok" for v in states.values()) else 1
     # report
-    from trading_system.domain.intelligence import StrategyDefinition
-    from trading_system.ops.drift import active_pauses
+    from trading_system.ops.governance import GovernancePaths, governance_view
     from trading_system.ops.report import daily_report, render_markdown
-    from trading_system.ops.service import _keys
+    from trading_system.ops.service import REPORTS_ROOT, _keys
 
     day = date.fromisoformat(args.date)
-    keys = _keys(config_dir)
-    rows = [d for k in keys if (d := ledger.latest(StrategyDefinition, strategy_key=k))]
     try:
+        keys = _keys(config_dir)
+        library, header = governance_view(ledger, keys, GovernancePaths(config_dir, REPORTS_ROOT))
         r = daily_report(
             ledger,
             day,
             cfg.timezone,
             strategy_keys=keys,
             health={},
-            pauses=active_pauses(ledger, rows),
+            library=library,
+            governance=header,
             now=now,
         )
     finally:
@@ -957,8 +1247,6 @@ def _select_week(
 
 
 def _research_universe(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
-    from datetime import date
-
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.store import StoreBusy
     from trading_system.research.universe import select as uni
@@ -1015,6 +1303,16 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _non_negative_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = -1
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}")
+    return number
+
+
 def _monday_utc(value: str) -> datetime:
     """``--as-of``: an ISO time that is a Monday 00:00 UTC (weeks start then)."""
     hint = "expected a Monday 00:00 UTC with a timezone, e.g. 2024-01-08T00:00:00+00:00"
@@ -1058,11 +1356,13 @@ def _research(args: argparse.Namespace) -> int:
         return _research_run(config_dir)
     if args.research_command == "inbox" and args.inbox_command == "check":
         return _research_inbox_check(args, config_dir)
-    if args.research_command in ("screen", "parity", "inbox"):  # inbox check returned above
+    if args.research_command in ("screen", "parity", "inbox", "governance"):
+        # (``inbox check`` returned above)
         try:  # before anything is read: a later --now would reach the holdout window
             args.now = _past_now(args.now)
         except ValueError as exc:
-            print(json.dumps({"error": str(exc)}))
+            key = "refused" if args.research_command == "governance" else "error"
+            print(json.dumps({key: str(exc)}))
             return 1
     if args.root is None:  # the configured market-data root, as capture and ops health use
         args.root = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.root
@@ -1071,6 +1371,8 @@ def _research(args: argparse.Namespace) -> int:
         return _research_universe(args, store, config_dir)
     if args.research_command == "screen":
         return _research_screen(args, store, config_dir)
+    if args.research_command == "governance":
+        return _research_governance(args, store, config_dir)
     if args.research_command == "parity":
         return _research_parity(args, store, config_dir)
     if args.research_command == "inbox":
@@ -1344,27 +1646,53 @@ class _ParityTarget:
         self.confirmable = confirmable
 
 
+def _registry_target(config_dir: Path, key: str) -> _ParityTarget:
+    """The registry module of ``key``, hashed as ``validate`` reports it."""
+    from trading_system.evidence.trials import spec_hash
+    from trading_system.strategies.registry import load_registry
+
+    registry = load_registry(config_dir / "strategies")
+    if key not in registry:
+        raise ValueError(f"unknown strategy {key!r}")
+    item = registry[key]
+    version = item.definition.version
+    spec = spec_hash(key, version, item.config_version.config_hash, item.definition.code_hash)
+    return _ParityTarget(key, version, spec, item.spec, dict(item.params), None, confirmable=True)
+
+
+def _fundamentals_view(config_dir: Path, user_data_dir: Path) -> Any:
+    """The fundamentals flags of a research run (fixed sources; unreadable ones raise)."""
+    from trading_system.intelligence.fundamentals import FundamentalsView, file_loader, load_policy
+
+    return FundamentalsView(
+        file_loader(config_dir / "fundamentals", user_data_dir / "fundamentals"),
+        load_policy(config_dir / "fundamentals" / "policy.yaml"),
+        research=True,
+    )
+
+
+def _state_columns(strategy: Any) -> list[str]:
+    features = getattr(strategy, "features", None) or ()
+    return sorted(str(c) for c in features if str(c).startswith("st_"))
+
+
+def _frame_bases(frames: dict[str, Any], regime_cfg: Any, strategy: Any) -> dict[str, Any]:
+    """Screener bases of stored 1h frames, BTC as the reference when it is among them."""
+    from trading_system.research.screener.data import bases_from_frames
+
+    reference = "BTC/USDT" if "BTC/USDT" in frames else None
+    return bases_from_frames(frames, regime_cfg, _state_columns(strategy), reference=reference)
+
+
 def _parity_target(args: argparse.Namespace, config_dir: Path) -> _ParityTarget:
     """``--strategy``: the registry module, hashed as ``validate`` reports it. ``--spec``: the
     grammar spec at its default parameters, hashed as the screener registers that variant."""
-    from trading_system.evidence.trials import spec_hash
     from trading_system.research.screener.trials import variant_identity
     from trading_system.strategies.grammar.compile import compile_spec
     from trading_system.strategies.grammar.model import load_spec
-    from trading_system.strategies.registry import load_registry
 
     if args.strategy is not None:
-        registry = load_registry(config_dir / "strategies")
-        if args.strategy not in registry:
-            raise ValueError(f"unknown strategy {args.strategy!r}")
-        item = registry[args.strategy]
-        version = item.definition.version
-        spec = spec_hash(
-            args.strategy, version, item.config_version.config_hash, item.definition.code_hash
-        )
-        return _ParityTarget(
-            args.strategy, version, spec, item.spec, dict(item.params), None, confirmable=True
-        )
+        return _registry_target(config_dir, args.strategy)
     doc = load_spec(args.spec)
     params = {k: float(p.default) for k, p in doc.params.items()}
     grammar = json.loads(doc.model_dump_json())
@@ -1548,15 +1876,10 @@ def _parity_run(
         write_datadir,
     )
     from trading_system.integrations.freqtrade.validation import base_config
-    from trading_system.intelligence.fundamentals import FundamentalsView, file_loader, load_policy
     from trading_system.intelligence.regime.rules import load_regime_config
     from trading_system.intelligence.settings import load_research_settings
     from trading_system.research.screener.costs import PARITY_COSTS
-    from trading_system.research.screener.data import (
-        WARMUP_CANDLES,
-        bases_from_frames,
-        load_frames,
-    )
+    from trading_system.research.screener.data import WARMUP_CANDLES, load_frames
     from trading_system.research.screener.oneslot import one_slot
     from trading_system.research.screener.trials import SCREENER_VERSION
 
@@ -1569,15 +1892,8 @@ def _parity_run(
         raise ValueError(f"pairs {short} have no candles from {first:%Y-%m-%d %H:%M} (warm-up)")
     regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
     settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
-    fundamentals = FundamentalsView(
-        file_loader(config_dir / "fundamentals", args.user_data_dir / "fundamentals"),
-        load_policy(config_dir / "fundamentals" / "policy.yaml"),
-        research=True,
-    )
-    features = getattr(target.strategy, "features", None) or ()
-    state = sorted(str(c) for c in features if str(c).startswith("st_"))
-    reference = "BTC/USDT" if "BTC/USDT" in frames else None
-    bases = bases_from_frames(frames, regime_cfg, state, reference=reference)
+    fundamentals = _fundamentals_view(config_dir, args.user_data_dir)
+    bases = _frame_bases(frames, regime_cfg, target.strategy)
     sim = one_slot(
         bases,
         target.strategy,
@@ -1645,9 +1961,272 @@ def _parity_run(
     return 0 if passed else 1
 
 
+def _research_governance(args: argparse.Namespace, store: Any, config_dir: Path) -> int:
+    """``research governance reference | forward``: compute the trades the governance rules
+    are judged on and record them as ``GovernanceEvidence``. Public market data only; no
+    order, no key, no status change. Every refusal exits 1 before anything is recorded."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        run = _reference_run if args.research_governance_command == "reference" else _forward_run
+        record = run(args, store, config_dir, ledger)
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
+        from trading_system.research.governance import EvidenceRefused
+
+        reason = str(exc) if isinstance(exc, EvidenceRefused) else f"{type(exc).__name__}: {exc}"
+        print(json.dumps({"refused": reason}))
+        return 1
+    finally:
+        engine.dispose()
+    print(
+        json.dumps(
+            {
+                "kind": record.kind,
+                "spec_hash": record.spec_hash,
+                "trades": len(record.trades),
+                "evidence_id": str(record.id),
+            }
+        )
+    )
+    return 0
+
+
+def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger) -> Any:
+    """The one-slot reference on the allowlisted pairs, from ``--from`` to the in-sample end.
+    Every allowlisted pair must be stored and no stored one may be stale."""
+    from trading_system.integrations.freqtrade.guard import load_allowlist
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research import governance as gov
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.screener.costs import research_costs
+    from trading_system.research.screener.data import load_frames
+    from trading_system.research.screener.trials import in_sample_end
+
+    target = _registry_target(config_dir, args.strategy)
+    gov.check_screenable(target.strategy)
+    first = args.start
+    if first is None:
+        data = load_research_data_config(config_dir / "research" / "data.yaml")
+        history = data.universe.history_from
+        first = datetime(history.year, history.month, history.day, tzinfo=UTC)
+    end = in_sample_end(ledger, args.now)
+    gov.check_reference_range(ledger, first, end, args.now)  # before any data is read
+    pairs = load_allowlist(config_dir / "freqtrade" / "pairs.json")
+    stored = set(store.symbols("1h"))
+    if "BTCUSDT" not in stored:
+        gov.check_btc_coverage([], first, end)
+    missing = [p for p in pairs if p.replace("/", "") not in stored]
+    if missing:
+        raise gov.EvidenceRefused(f"allowlisted pairs not in the store: {', '.join(missing)}")
+    frames = load_frames(store, pairs, first, end)
+    btc = frames.get("BTC/USDT")
+    gov.check_btc_coverage([] if btc is None else btc["date"], first, end)
+    last_opens = {pair: frame["date"].iloc[-1] for pair, frame in frames.items()}
+    for pair in pairs:
+        if pair not in frames:  # no candle near the range: listed later, or stopped long ago
+            older = store.klines(
+                "1h", [pair.replace("/", "")], datetime(1970, 1, 1, tzinfo=UTC), end, end
+            )
+            if len(older):
+                last_opens[pair] = older["open_time"].max()
+    gov.check_data_end(last_opens, end)
+    regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+    settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
+    return gov.one_slot_reference(
+        ledger,
+        _frame_bases(frames, regime_cfg, target.strategy),
+        target.key,
+        target.version,
+        target.spec_hash,
+        target.strategy,
+        target.params,
+        start=first,
+        end=end,
+        costs=research_costs(settings),
+        half_spread=settings.half_spread,
+        min_quote_volume_24h=regime_cfg.min_quote_volume_24h,
+        fundamentals=_fundamentals_view(config_dir, args.user_data_dir),
+        now=args.now,
+    )
+
+
+def _current_members(store: Any, end: datetime) -> list[str]:
+    """The symbols selected in the newest stored universe week that starts before ``end``."""
+    from trading_system.research.universe.select import load_selection, stored_weeks
+
+    last = (end - timedelta(microseconds=1)).date()
+    weeks = stored_weeks(store, date(2017, 1, 1), last)
+    selection = load_selection(store, weeks[-1]) if weeks else None
+    return [] if selection is None else selection.selected
+
+
+def _forward_run(args: argparse.Namespace, store: Any, config_dir: Path, ledger: Ledger) -> Any:
+    """The forward test of a SUSPENDED strategy on the universe members' candles since its
+    suspension, up to the last whole hour, at the gate's stressed costs."""
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance.states import identity
+    from trading_system.intelligence.regime.rules import load_regime_config
+    from trading_system.intelligence.settings import load_research_settings
+    from trading_system.research import governance as gov
+    from trading_system.research.screener.costs import research_costs
+    from trading_system.research.screener.data import WARMUP_CANDLES, load_bases
+    from trading_system.research.universe.select import universe_members
+
+    target = _registry_target(config_dir, args.strategy)
+    gov.check_screenable(target.strategy)
+    row, suspended_at = gov.suspension_time(ledger, target.key)
+    if identity(ledger, row) != target.spec_hash:
+        raise gov.EvidenceRefused(
+            f"the registry module of {target.key} is no longer the suspended spec"
+        )
+    end = args.now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    if end <= suspended_at:
+        raise gov.EvidenceRefused(f"no data after the suspension ({suspended_at.isoformat()}) yet")
+    stress = load_gate(config_dir / "intelligence" / "gate.yaml").in_sample
+    fee = float(stress.stress_fee_multiplier)
+    slippage = float(stress.stress_slippage_multiplier)
+    regime_cfg = load_regime_config(config_dir / "intelligence" / "regime.yaml")
+    settings = load_research_settings(config_dir / "intelligence" / "research.yaml")
+    symbols = universe_members(store)
+    if not symbols:
+        raise ValueError("no universe members yet: run research universe first")
+    btc: Any = []
+    if "BTCUSDT" in store.symbols("1h"):
+        first = suspended_at - timedelta(hours=WARMUP_CANDLES)
+        btc = store.klines("1h", ["BTCUSDT"], first, end, args.now)["open_time"]
+    gov.check_btc_coverage(btc, suspended_at, end)
+    bases = load_bases(
+        store,
+        symbols,
+        suspended_at,
+        end,
+        args.now,
+        regime_cfg,
+        _state_columns(target.strategy),
+    )
+    # a former member may have stopped for good: only current members must be up to date
+    gov.check_data_end(
+        {
+            s: bases[s].frame["date"].iloc[-1] if s in bases else datetime(1970, 1, 1, tzinfo=UTC)
+            for s in _current_members(store, end)
+        },
+        end,
+    )
+    return gov.forward_test(
+        ledger,
+        bases,
+        target.key,
+        target.version,
+        target.spec_hash,
+        target.strategy,
+        target.params,
+        suspended_at=suspended_at,
+        end=end,
+        costs=research_costs(settings).stressed(fee, slippage),
+        half_spread=settings.half_spread,
+        fundamentals=_fundamentals_view(config_dir, args.user_data_dir),
+        now=args.now,
+        multipliers={"stress_fee_multiplier": fee, "stress_slippage_multiplier": slippage},
+    )
+
+
+FORWARD_EVERY_DAYS = 7
+"""Used when ``governance.yaml`` cannot be read: producing evidence promotes nothing."""
+
+
+def _governance_evidence_job(config_dir: Path, ledger: Ledger, store: Any) -> Any:
+    """The research service's daily evidence job: ``research governance reference | forward``
+    and ``research parity --strategy`` for the registry strategies that need them."""
+    from trading_system.domain.governance import GovernanceEvidence
+    from trading_system.domain.intelligence import StrategyDefinition
+    from trading_system.domain.research import ParityCheck
+    from trading_system.evidence.gate import load_gate
+    from trading_system.governance.rules import load_rules
+    from trading_system.governance.states import identity
+    from trading_system.integrations.freqtrade.guard import load_allowlist  # pure Python
+    from trading_system.research import governance as gov
+    from trading_system.research.config import load_research_data_config
+    from trading_system.research.screener.trials import in_sample_end
+    from trading_system.research.service import governance_job, under_store_lock
+    from trading_system.strategies.registry import load_registry
+
+    def options(key: str, now: datetime) -> argparse.Namespace:
+        """What the CLI commands would be given with every option at its default."""
+        return argparse.Namespace(
+            strategy=key,
+            spec=None,
+            start=None,
+            now=now,
+            pairs=None,
+            user_data_dir=Path("user_data"),
+            config=config_dir / "freqtrade" / "config.json",
+            out=Path("reports"),
+        )
+
+    def target_of_row(key: str) -> _ParityTarget:
+        """The registry module, refused unless it is still the spec of the ledger row: its
+        evidence would be recorded under another hash and computed again every day."""
+        target = _registry_target(config_dir, key)
+        row = ledger.latest(StrategyDefinition, strategy_key=key)
+        if row is None or identity(ledger, row) != target.spec_hash:
+            raise gov.EvidenceRefused(
+                f"the registry module of {key} is no longer the ledger's spec"
+            )
+        return target
+
+    def reference(key: str, now: datetime) -> GovernanceEvidence:
+        target_of_row(key)
+        record: GovernanceEvidence = _reference_run(options(key, now), store, config_dir, ledger)
+        return record
+
+    def forward(key: str, now: datetime) -> GovernanceEvidence:
+        record: GovernanceEvidence = _forward_run(options(key, now), store, config_dir, ledger)
+        return record
+
+    def parity(key: str, now: datetime) -> ParityCheck:
+        target = target_of_row(key)
+        data = load_research_data_config(config_dir / "research" / "data.yaml")
+        first = data.universe.history_from
+        start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+        span = (start, in_sample_end(ledger, now))
+        thresholds = load_gate(config_dir / "intelligence" / "gate.yaml").parity
+        _parity_run(
+            options(key, now), store, config_dir, ledger, target, span, now, thresholds
+        )  # its exit code only says whether the check passed; the record says it too
+        check = ledger.latest(ParityCheck, spec_hash=target.spec_hash)
+        if check is None or check.recorded_at != now:
+            raise RuntimeError(f"parity of {key} recorded no check")
+        return check
+
+    def run(now: datetime) -> Any:
+        try:  # read on every run, so an edit needs no restart
+            rules = load_rules(config_dir / "intelligence" / "governance.yaml")
+            every_days = rules.reinstatement.forward_every_days
+        except (OSError, ValueError, yaml.YAMLError):
+            every_days = FORWARD_EVERY_DAYS
+        job = governance_job(
+            ledger,
+            lambda: sorted(load_registry(config_dir / "strategies")),
+            reference,
+            forward,
+            parity,
+            every_days,
+            allowlist=lambda: load_allowlist(config_dir / "freqtrade" / "pairs.json"),
+        )
+        return job(now)
+
+    return under_store_lock(store, run)
+
+
 def _research_run(config_dir: Path) -> int:
-    """The research service: weekly universe and archive update jobs (Phase 9). Public market
-    data only; ledger as the app role; alerts to Telegram (send-only) or the log."""
+    """The research service: weekly universe and archive update jobs (Phase 9), the hypothesis
+    inbox and the governance evidence job. Public market data only; ledger as the app role;
+    alerts to Telegram (send-only) or the log."""
     import os
 
     from trading_system.ops.alerts import Alerter, LogSink, TelegramSink
@@ -1700,6 +2279,7 @@ def _research_run(config_dir: Path) -> int:
         Path("reports/universe"),
         alerter.send,
         inbox=run_inbox,
+        governance=_governance_evidence_job(config_dir, ledger, store),
     )
     _run_service(scheduler)
     return 0
@@ -1751,22 +2331,17 @@ def main(argv: list[str] | None = None) -> int:
     strat = sub.add_parser("strategy", help="strategy status changes (owner only)")
     strat_sub = strat.add_subparsers(dest="strategy_command", required=True)
     strat_sub.add_parser("status", help="each strategy's current status in the ledger")
+    cmd = strat_sub.add_parser(
+        "promote",
+        help="CONFIRMED -> PAPER; refused unless the signed evidence gate passes and a "
+        "one-slot reference exists",
+    )
+    cmd.add_argument("key")
+    cmd.add_argument("--report", type=Path, required=True, help="the report's .json file")
+    cmd.add_argument("--reason", required=True)
     for name, text in (
-        ("mark-backtested", "DRAFT -> BACKTESTED from a validation report of this version"),
-        (
-            "promote",
-            "BACKTESTED -> VALIDATED; refused unless the signed evidence gate passes "
-            "(recomputed from the report's raw trades and the trial registry)",
-        ),
-    ):
-        cmd = strat_sub.add_parser(name, help=text)
-        cmd.add_argument("key")
-        cmd.add_argument("--report", type=Path, required=True, help="the report's .json file")
-        cmd.add_argument("--reason", required=True)
-    for name, text in (
-        ("suspend", "VALIDATED -> SUSPENDED"),
+        ("suspend", "PAPER -> SUSPENDED"),
         ("retire", "any -> RETIRED"),
-        ("clear-pause", "let a drift-paused strategy open trades again (status unchanged)"),
     ):
         cmd = strat_sub.add_parser(name, help=text)
         cmd.add_argument("key")
@@ -1818,6 +2393,44 @@ def main(argv: list[str] | None = None) -> int:
                 default=None,
                 help="window in days (default: ops.yaml, 30)",
             )
+    gov = sub.add_parser("governance", help="autonomous governance rules (Phase 11)")
+    gov_sub = gov.add_subparsers(dest="governance_command", required=True)
+    gov_sub.add_parser(
+        "status", help="rules hash, signature and why promotion is frozen (changes nothing)"
+    )
+    greplay = gov_sub.add_parser(
+        "replay", help="suspension and retirement on synthetic trades (changes nothing)"
+    )
+    greplay.add_argument("--out", type=Path, default=Path("reports/governance"))
+    greplay.add_argument("--runs", type=_positive_int, help="default: governance.yaml")
+    greplay.add_argument("--seed", type=_non_negative_int, help="default: governance.yaml")
+    gbook = gov_sub.add_parser("rulebook", help="the rules in plain words with their test evidence")
+    gbook.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
+    gbook.add_argument("--out", type=Path, default=Path("docs/GOVERNANCE_RULEBOOK.md"))
+    gbook.add_argument("--check", action="store_true", help="exit 1 if --out is not current")
+    gov_sub.add_parser("library", help="the strategy library as JSON (changes nothing)")
+    gov_sub.add_parser(
+        "run-once",
+        help="one pass of the ops governance job: suspend and retire always, promote only "
+        "when signed",
+    )
+    gkill = gov_sub.add_parser(
+        "kill-switch", help="owner only: the emergency stop (same as risk emergency-stop)"
+    )
+    gkill.add_argument("state", choices=["on", "off"])
+    gkill.add_argument("--reason", required=True)
+    gdemote = gov_sub.add_parser("demote", help="owner only: force SUSPENDED or RETIRED")
+    gdemote.add_argument("key")
+    gdemote.add_argument("--to", required=True, choices=["SUSPENDED", "RETIRED"])
+    gdemote.add_argument("--reason", required=True)
+    grelease = gov_sub.add_parser(
+        "release", help="owner only: hand an owner-forced suspension back to the rules"
+    )
+    grelease.add_argument("key")
+    grelease.add_argument("--reason", required=True)
+    gsign = gov_sub.add_parser("sign", help="owner only: sign the rules on passing evidence")
+    gsign.add_argument("--rulebook", type=Path, required=True, help="the current rulebook")
+    gsign.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
     calib = evid_sub.add_parser(
@@ -1939,6 +2552,27 @@ def main(argv: list[str] | None = None) -> int:
         "check", help="check a local folder as the runner would; exit 1 on any problem"
     )
     icheck.add_argument("dir", type=Path)
+    rgov = research_sub.add_parser(
+        "governance", help="evidence for the governance rules (changes no status)"
+    )
+    rgov_sub = rgov.add_subparsers(dest="research_governance_command", required=True)
+    for name, text in (
+        ("reference", "record the one-slot reference on the allowlisted pairs (in-sample)"),
+        ("forward", "record the forward test of a SUSPENDED strategy since its suspension"),
+    ):
+        cmd = rgov_sub.add_parser(name, help=text)
+        cmd.add_argument("--strategy", required=True, help="registry strategy key")
+        if name == "reference":
+            cmd.add_argument(
+                "--from",
+                dest="start",
+                type=_yyyymmdd,
+                default=None,
+                help="YYYYMMDD (default: universe history_from)",
+            )
+        cmd.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
+        cmd.add_argument("--root", type=Path, default=None, help="default: ops.yaml marketdata")
+        cmd.add_argument("--now", type=datetime.fromisoformat, default=None, help=argparse.SUPPRESS)
     par = research_sub.add_parser(
         "parity",
         help="screener vs Freqtrade on the same candles; records a parity check (gate item 6)",
@@ -1985,6 +2619,20 @@ def main(argv: list[str] | None = None) -> int:
         return _fundamentals(args)
     if args.command == "evidence":
         return _evidence(args)
+    if args.command == "governance":
+        if args.governance_command == "replay":
+            return _governance_replay(args)
+        if args.governance_command == "rulebook":
+            return _governance_rulebook(args)
+        if args.governance_command == "sign":
+            return _governance_sign(args)
+        if args.governance_command == "library":
+            return _governance_library()
+        if args.governance_command == "run-once":
+            return _governance_run_once()
+        if args.governance_command in ("kill-switch", "demote", "release"):
+            return _governance_owner(args)
+        return _governance(args)
     return 2  # pragma: no cover
 
 

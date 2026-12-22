@@ -18,13 +18,13 @@ Strategies do not import Freqtrade, read wallets or size positions. `ConductorSt
 
 ## Registry record
 
-id, name, semver version, category, description, supported regimes, timeframes, required data, entry/exit/stop rules (prose + code reference), sizing requirements, parameters with allowed ranges, risk characteristics, backtest history, out-of-sample results, validation status (`DRAFT → BACKTESTED → VALIDATED → SUSPENDED → RETIRED`), enabled flag, code hash. Only `VALIDATED` + enabled strategies are eligible. Any code or parameter change resets status to `DRAFT`.
+id, name, semver version, category, description, supported regimes, timeframes, required data, entry/exit/stop rules (prose + code reference), sizing requirements, parameters with allowed ranges, risk characteristics, backtest history, out-of-sample results, validation status (`DRAFT → SCREENED → CONFIRMED → PAPER`, with `SUSPENDED` and `RETIRED`; see Status state machine below), enabled flag, code hash. Only `PAPER` (or legacy `VALIDATED`) + enabled strategies are eligible. Any code or parameter change resets status to `DRAFT`.
 
-Implemented in Phase 3 (`domain/intelligence.py`): allowed transitions are DRAFT→BACKTESTED→VALIDATED, VALIDATED⇄SUSPENDED, and any non-retired status→RETIRED; RETIRED is final; every change is a new ledger row. `revise()` creates a new DRAFT row for any code, parameter, version or regime change. The promotion evidence (D-16 thresholds) is not checked yet; that is Phase 6 and needs owner approval of the thresholds.
+History (Phase 3, superseded by the Phase 11 state machine below): allowed transitions are DRAFT→BACKTESTED→VALIDATED, VALIDATED⇄SUSPENDED, and any non-retired status→RETIRED; RETIRED is final; every change is a new ledger row. `revise()` creates a new DRAFT row for any code, parameter, version or regime change. The promotion evidence (D-16 thresholds) is not checked yet; that is Phase 6 and needs owner approval of the thresholds.
 
 ## Selection
 
-For each pair and candle: eligible = enabled ∧ VALIDATED ∧ regime ∈ supported_regimes ∧ signal present ∧ stop distance tradeable at current equity. Pick the eligible strategy with the best **out-of-sample, regime-conditioned, cost-adjusted expectancy** with a penalty for drawdown and small samples. None → NO_TRADE. Output includes the reason for each excluded strategy.
+For each pair and candle: eligible = enabled ∧ PAPER (or legacy VALIDATED) ∧ regime ∈ supported_regimes ∧ signal present ∧ stop distance tradeable at current equity. Pick the eligible strategy with the best **out-of-sample, regime-conditioned, cost-adjusted expectancy** with a penalty for drawdown and small samples. None → NO_TRADE. Output includes the reason for each excluded strategy.
 
 Open trades are exited only by the strategy that opened them (`enter_tag`).
 
@@ -46,7 +46,7 @@ All long-only spot. Excluded permanently: martingale, unlimited averaging down, 
 
 ## Implementation status (Phase 6, 2026-12-11)
 
-- **Verified fact:** owner commands `strategy mark-backtested | promote | suspend | retire` change status only through the allowed transitions, with a required reason and a `strategy.*` system event. Nothing changes status automatically.
+- **Verified fact (history, superseded by Phase 11):** owner commands change status only through the allowed transitions, with a required reason and a `strategy.*` system event. Since Phase 11 the governance job also changes statuses, by the written rules.
 
 ## Blocks and grammar (Phase 10)
 
@@ -73,3 +73,25 @@ All long-only spot. Excluded permanently: martingale, unlimited averaging down, 
 2. Add its `BlockDef` to that file's `BLOCK_LIST` with the argument bounds (`ArgSpec`) and the columns it reads.
 3. Run the block tests: `tests/unit/strategies/test_blocks.py` includes the look-ahead test every block must pass (spec requirement). Add a test of its values.
 4. Update this table and `CHANGELOG.md`, and tell the owner that all strategy versions change (D-59).
+
+## Status state machine (Phase 11)
+
+**Owner decision (spec 6.5, owner-approved design).** Statuses change only under the owner-signed rule set or by explicit owner command; there is no live status. **Open question (D-85):** the spec, and the code, also let suspension and retirement run while the rule set is unsigned.
+
+**Verified fact (code and tests).** Allowed transitions (`domain/intelligence.py`):
+
+| From | To | Who and on what |
+|---|---|---|
+| `DRAFT`, legacy `BACKTESTED` | `SCREENED` | job: screening trial |
+| `SCREENED` | `CONFIRMED` | job: parity over the full allowlist |
+| `CONFIRMED` | `PAPER` | job or `strategy promote`: evidence gate and one-slot reference; both need signed governance rules and a signed gate |
+| `PAPER`, legacy `VALIDATED` | `SUSPENDED` | job: suspension rules; or the owner |
+| `SUSPENDED` | `PAPER` | job: forward test at the current stress costs (never while the owner holds it) |
+| any but `RETIRED` | `RETIRED` | job (from `SUSPENDED`) or the owner |
+
+- **Legacy statuses (recommendation, D-72).** `BACKTESTED` counts as `DRAFT` and `VALIDATED` as `PAPER`. No transition enters them. `mark-backtested` and `clear-pause` are removed. A strategy file may still declare `DRAFT` or `BACKTESTED` only.
+- **Transition records (verified fact).** Each transition is one ledger transaction of the new `StrategyDefinition` row, a `StrategyTransition` (trigger `rules` or `owner`, rule, reason, spec hash, rules hash and whether signed, gate thresholds hash, evidence) and a system event. A write that lost a race is refused ("status changed meanwhile"). Entering `PAPER` is also refused, inside the same write, while another strategy is live or the kill switch is on, and leaving `SUSPENDED` for `PAPER` while the owner holds the suspension. Owner rules are `owner.promote`, `owner.suspended` and `owner.retired`. **Open question (D-86):** the registry sync, which records new `DRAFT`/`BACKTESTED` rows for changed code, does not take that lock; **verified fact (stopgap):** the pipeline treats a newest row of another code or config than it loaded as not eligible.
+- **Retired specs (verified fact).** A spec hash that was ever `RETIRED` never enters `SCREENED`, `CONFIRMED` or `PAPER` again, also if the same code returns.
+- **Identity (recommendation, D-73).** The registry spec hash (key, version, config hash, code hash). Grammar specs that are not in the registry are not governed (D-69).
+
+The rules and values are in `config/intelligence/governance.yaml`, explained in [the rulebook](GOVERNANCE_RULEBOOK.md); decisions D-72 to D-86.

@@ -51,7 +51,7 @@ from trading_system.evidence.inputs import (
     candidate_daily_r,
     daily_csv,
     gate_inputs_from,
-    has_validated,
+    has_live,
     perturbations,
     window_bounds,
 )
@@ -83,8 +83,8 @@ HOLDOUT_CHECKS = frozenset(
 )
 BASELINE_CHECK = "one_slot_vs_baseline"
 SYSTEM_COMPARISON_PENDING = (
-    f"{PHASE_11}: a strategy is VALIDATED and the comparison with the validated set is not "
-    "built until Phase 11, so this verdict cannot be PASS"
+    f"{PHASE_11}: a strategy is PAPER or VALIDATED and is not compared with this one, "
+    "so this verdict cannot be PASS"
 )
 REQUIRED_METRICS = (
     "trades",
@@ -830,7 +830,7 @@ def run_validation(
     split = window.start
     if split <= start:
         raise ValueError("not enough history before the holdout")
-    pending = has_validated(ledger)  # the system comparison is Phase 11
+    pending = has_live(ledger)  # the system comparison is not built (D-44)
     if pending and holdout:
         raise NotImplementedError(PHASE_11)  # before the holdout is spent or anything runs
     max_per_window = gate.holdout.max_accesses_per_window
@@ -1005,7 +1005,15 @@ def run_validation(
     # the trials above name this report: it is written whatever the gate evaluation does
     try:
         inputs = gate_inputs_from(
-            report, ledger, gate, risk_dd, params=item.params, system_comparison_pending=pending
+            report,
+            ledger,
+            gate,
+            risk_dd,
+            params=item.params,
+            # the backtest's own pairs (the guarded config's allowlist): only a parity check
+            # over exactly them counts, as promotion judges it with pairs.json
+            allowlist=list(base_config["exchange"]["pair_whitelist"]),
+            system_comparison_pending=pending,
         )
         verdict = evaluate_gate(inputs, gate, risk_dd)
         gate_v2 = _finite({"verdict": verdict.verdict.value, "checks": verdict.checks})

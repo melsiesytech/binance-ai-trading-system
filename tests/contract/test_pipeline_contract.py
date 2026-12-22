@@ -7,7 +7,7 @@ trade traces to an APPROVED decision."""
 from __future__ import annotations
 
 import copy
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,15 +23,27 @@ from freqtrade.resolvers import StrategyResolver  # noqa: E402
 from freqtrade.strategy import IStrategy  # noqa: E402
 
 from trading_system.domain.decisions import RiskDecision, TradeProposal  # noqa: E402
-from trading_system.domain.enums import PositionStatus, RiskOutcome  # noqa: E402
+from trading_system.domain.enums import PositionStatus, RiskOutcome, StrategyStatus  # noqa: E402
 from trading_system.domain.execution import Position  # noqa: E402
+from trading_system.domain.fundamentals import FundamentalAssessment  # noqa: E402
+from trading_system.domain.intelligence import StrategyDefinition  # noqa: E402
 from trading_system.domain.portfolio import PortfolioSnapshot  # noqa: E402
+from trading_system.governance import owner  # noqa: E402
+from trading_system.governance.states import RuleStamp, apply_transition  # noqa: E402
 from trading_system.integrations.freqtrade.guard import research_allowed  # noqa: E402
+from trading_system.integrations.freqtrade.pipeline import SyntheticBook  # noqa: E402
+from trading_system.intelligence.fundamentals import (  # noqa: E402
+    FundamentalsView,
+    assess,
+    load_policy,
+)
 from trading_system.persistence.db import make_engine, run_migrations  # noqa: E402
 from trading_system.persistence.ledger import Ledger  # noqa: E402
 from trading_system.risk import controls  # noqa: E402
+from trading_system.strategies.promotion import PROMOTED  # noqa: E402
+from trading_system.strategies.registry import load_registry  # noqa: E402
 
-from .conftest import PAIRS  # noqa: E402
+from .conftest import PAIRS, ROOT  # noqa: E402
 from .test_conductor_contract import _instance  # noqa: E402
 
 pytestmark = pytest.mark.contract
@@ -200,6 +212,51 @@ def test_emergency_stop_in_the_research_ledger_blocks_every_entry(
     assert decisions and all(d.outcome is not RiskOutcome.APPROVED for d in decisions)
 
 
+def test_kill_switch_mid_candle_blocks_next_entry(
+    research_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner stops inside candle t, after the stake was approved and decided: that
+    approval is refused at confirmation and nothing is approved afterwards."""
+    base = _conductor(research_config)
+    stopped: list[tuple[str, datetime]] = []
+    filled: list[int] = []
+
+    class Stopping(base):  # type: ignore[valid-type,misc]
+        def order_filled(
+            self, pair: str, trade: Any, order: Any, current_time: Any, **kw: Any
+        ) -> None:
+            super().order_filled(pair, trade, order, current_time, **kw)
+            if order.ft_order_side == trade.entry_side:
+                filled.append(1)
+
+        def _decide_stake(self, **kw: Any) -> float:
+            stake: float = super()._decide_stake(**kw)
+            if filled and stake > 0 and not stopped:  # one trade got through before
+                at = pd.Timestamp(kw["current_time"]).to_pydatetime()
+                owner.kill_switch(self.ledger, True, "contract test", at)
+                stopped.append((kw["pair"], at))
+            return stake
+
+    trades, strat = _run(research_config, Stopping, monkeypatch)
+    assert stopped
+    pair, at = stopped[0]
+    assert len(trades) == 1  # only the one before the stop
+    opened = [pd.Timestamp(t["open_date"]) for t in trades]
+    assert all(o < at for o in opened), (opened, at)
+    assert not [t for t in trades if t["pair"] == pair and pd.Timestamp(t["open_date"]) >= at]
+    decisions = strat.ledger.recorded_since(RiskDecision, at)
+    approved = [d for d in decisions if d.outcome is RiskOutcome.APPROVED]
+    # the one approval at or after the stop time is the one decided just before the stop
+    assert len(approved) == 1 and approved[0].recorded_at == at
+    after = [d for d in decisions if d.id != approved[0].id]
+    assert any(d.proposal_id == approved[0].proposal_id for d in after)  # it was revoked
+    assert all(
+        d.outcome is not RiskOutcome.APPROVED
+        and any(c.code == "EMERGENCY_STOP" and not c.passed for c in d.checks)
+        for d in after
+    )
+
+
 def test_exits_fire_when_the_ledger_is_unreadable(
     research_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -291,3 +348,142 @@ def test_ranking_in_backtests_sees_every_pair(
         winners.add(t["pair"])
     assert shared >= 1
     assert "ETH/USDT" in winners  # processed second, yet it wins when it ranks higher
+
+
+def _paper_ledger(url: str) -> Ledger:
+    """A ledger in which the owner promoted trend-pullback to PAPER, with holdout evidence."""
+    ledger = Ledger(make_engine(url))
+    item = load_registry(ROOT / "config" / "strategies")["trend-pullback"]
+    at = datetime(2024, 1, 1, tzinfo=UTC)
+    cv = ledger.record(item.config_version.model_copy(update={"recorded_at": at}))
+    row = ledger.record(
+        item.definition.model_copy(update={"recorded_at": at, "config_version_id": cv.id})
+    )
+    stamp = RuleStamp(rules_sha256=None, rules_signed=False, gate_thresholds_sha256=None)
+    evidence = [
+        {"strategy_key": "trend-pullback", "regime": regime, "expectancy_r": 2.0, "trades": 100}
+        for regime in ("TREND_UP", "BREAKOUT")
+    ]
+    for step, status in enumerate(
+        (StrategyStatus.SCREENED, StrategyStatus.CONFIRMED, StrategyStatus.PAPER), start=1
+    ):
+        promoted = status is StrategyStatus.PAPER
+        row, _ = apply_transition(
+            ledger,
+            row,
+            status,
+            trigger="owner",
+            rule="owner.promote",
+            reason="contract test",
+            evidence={},
+            stamp=stamp,
+            event_kind=PROMOTED if promoted else "strategy.advanced",
+            event_payload={"evidence": evidence} if promoted else None,
+            now=at + timedelta(seconds=step),
+        )
+    return ledger
+
+
+def test_paper_strategy_trades_in_dry_run_path(
+    research_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = copy.deepcopy(research_config) | {"runmode": RunMode.DRY_RUN}
+    url = f"sqlite:///{tmp_path / 'dry.sqlite'}"
+    run_migrations(url)
+    _paper_ledger(url)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", url)
+    base = _conductor(cfg)
+    policy = load_policy(ROOT / "config/fundamentals/policy.yaml")
+
+    class Clear(FundamentalsView):
+        def assess(self, pair: str, at: datetime) -> FundamentalAssessment:
+            return assess(pair, at, [], policy, research=True)
+
+    class Offline(base):  # type: ignore[valid-type,misc]
+        def _start_pipeline(self) -> None:
+            # a backtest has no live ticker and no reviewed fundamentals files
+            self.fundamentals = Clear(lambda: [], policy, research=False)
+            super()._start_pipeline()
+            self.source._market = SyntheticBook(
+                self.dp.market, self.settings.half_spread, self.settings.est_slippage
+            )
+            # the data provider slices frames to the simulated time only in a backtest runmode;
+            # without this every candle would read the last one
+            self.dp._config = dict(self.dp._config) | {"runmode": RunMode.BACKTEST}
+
+    trades, strat = _run(cfg, Offline, monkeypatch)
+    assert strat.research is False and strat.ledger_url == url
+    assert len(trades) >= 1
+    assert {t["enter_tag"] for t in trades} == {"trend-pullback"}
+    for t in trades:
+        d = _decision_for(strat.ledger, t)
+        assert d.outcome is RiskOutcome.APPROVED
+        lineage = strat.ledger.lineage(d.id)
+        assert lineage.strategy.status is StrategyStatus.PAPER
+
+
+def test_suspension_stops_entries_next_candle(
+    research_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The governance job moves the ledger row to SUSPENDED between two candles: from the
+    next candle on there is no entry decision for that strategy; its open trade still exits
+    by its own rule."""
+    cfg = copy.deepcopy(research_config) | {"runmode": RunMode.DRY_RUN}
+    url = f"sqlite:///{tmp_path / 'dry.sqlite'}"
+    run_migrations(url)
+    _paper_ledger(url)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", url)
+    base = _conductor(cfg)
+    policy = load_policy(ROOT / "config/fundamentals/policy.yaml")
+    suspended: list[datetime] = []
+
+    class Clear(FundamentalsView):
+        def assess(self, pair: str, at: datetime) -> FundamentalAssessment:
+            return assess(pair, at, [], policy, research=True)
+
+    class Suspending(base):  # type: ignore[valid-type,misc]
+        def _start_pipeline(self) -> None:
+            self.fundamentals = Clear(lambda: [], policy, research=False)
+            super()._start_pipeline()
+            self.source._market = SyntheticBook(
+                self.dp.market, self.settings.half_spread, self.settings.est_slippage
+            )
+            self.dp._config = dict(self.dp._config) | {"runmode": RunMode.BACKTEST}
+
+        def order_filled(
+            self, pair: str, trade: Any, order: Any, current_time: Any, **kw: Any
+        ) -> None:
+            super().order_filled(pair, trade, order, current_time, **kw)
+            if order.ft_order_side == trade.entry_side and not suspended:
+                at = pd.Timestamp(current_time).to_pydatetime()
+                row = self.ledger.latest(StrategyDefinition, strategy_key="trend-pullback")
+                apply_transition(
+                    self.ledger,
+                    row,
+                    StrategyStatus.SUSPENDED,
+                    trigger="rules",
+                    rule="suspend.expectancy",
+                    reason="contract test",
+                    evidence={},
+                    stamp=RuleStamp(None, False, None),
+                    event_kind="strategy.suspended",
+                    now=at,
+                )
+                suspended.append(at)
+
+    trades, strat = _run(cfg, Suspending, monkeypatch)
+    assert suspended and len(trades) == 1
+    assert trades[0]["enter_tag"] == "trend-pullback"
+    assert trades[0]["exit_reason"] in EXITS  # its own exit, not the end of the backtest
+    later = [
+        p
+        for p in strat.ledger.recorded_since(TradeProposal, suspended[0])
+        if p.candle_open_time >= suspended[0]
+    ]
+    assert later == []  # no entry decision once the row is SUSPENDED

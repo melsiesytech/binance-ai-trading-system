@@ -104,7 +104,9 @@ def test_screener_trials_counted_in_gate_inputs(ledger: Ledger, tmp_path: Path) 
     mine = family_key(library()["trend-pullback"])
     same = _screener_trial(ledger, tmp_path, "same", mine, 3)
     other = _screener_trial(ledger, tmp_path, "other", family_key(library()["vol-breakout"]), 5)
-    inputs = gate_inputs_from(_report(), ledger, CFG, Decimal("0.05"), params=PARAMS)
+    inputs = gate_inputs_from(
+        _report(), ledger, CFG, Decimal("0.05"), params=PARAMS, allowlist=None
+    )
     assert {str(same.id), str(other.id)} <= set(inputs.all_selecting_daily.columns)
     assert str(same.id) in inputs.family_daily.columns
     assert str(other.id) not in inputs.family_daily.columns

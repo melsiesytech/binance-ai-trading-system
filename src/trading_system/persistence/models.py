@@ -35,6 +35,7 @@ from trading_system.domain.decisions import Opportunity, RiskDecision, TradeProp
 from trading_system.domain.events import SystemEvent as SystemEventRecord
 from trading_system.domain.execution import Fill, Order, Position
 from trading_system.domain.fundamentals import FundamentalAssessment
+from trading_system.domain.governance import GovernanceEvidence, StrategyTransition
 from trading_system.domain.intelligence import (
     FeatureSnapshot,
     RegimeClassification,
@@ -102,6 +103,14 @@ LEDGER_RECORDS: dict[str, tuple[type[Record], dict[str, str]]] = {
     "holdout_accesses": (HoldoutAccess, {}),
     "parity_checks": (ParityCheck, {}),
     "hypotheses": (HypothesisRecord, {}),
+    "strategy_transitions": (
+        StrategyTransition,
+        {
+            "definition_id": "strategy_definitions",
+            "previous_definition_id": "strategy_definitions",
+        },
+    ),
+    "governance_evidence": (GovernanceEvidence, {}),
 }
 LEDGER_TABLES: tuple[str, ...] = (*LEDGER_RECORDS, "system_events")
 TABLE_FOR: dict[type[Record], str] = {rec: name for name, (rec, _) in LEDGER_RECORDS.items()}
@@ -130,6 +139,8 @@ INDEXES: dict[str, list[tuple[str, ...]]] = {
     "holdout_accesses": [("spec_hash",), ("window_start",)],
     "parity_checks": [("spec_hash",)],
     "hypotheses": [("commit",), ("spec_hash",)],
+    "strategy_transitions": [("strategy_key", "recorded_at"), ("spec_hash",)],
+    "governance_evidence": [("spec_hash", "kind", "recorded_at")],
 }
 
 

@@ -14,9 +14,9 @@ A thin adapter: all decisions belong to the ``trading_system`` package.
 
 Research mode (DRAFT strategies may trade) only in a dry-run backtest
 (``guard.research_allowed``), with a fresh ledger at ``user_data/research/<run-id>.sqlite``.
-Dry-run uses ``DATABASE_URL`` and VALIDATED strategies only. Every call into decision code
-is wrapped fail-closed. The constructor refuses to run with an unsafe merged Freqtrade
-configuration.
+Dry-run uses ``DATABASE_URL`` and PAPER (legacy VALIDATED) strategies only. Every call into
+decision code is wrapped fail-closed. The constructor refuses to run with an unsafe merged
+Freqtrade configuration.
 """
 
 from __future__ import annotations

@@ -171,6 +171,14 @@ def test_ops_service() -> None:
     assert "./backups:/freqtrade/backups" in vols and "./reports:/freqtrade/reports" in vols
 
 
+def test_ops_mounts_intelligence_config_read_only() -> None:
+    """The governance job reads governance.yaml and gate.yaml; it never writes config."""
+    vols = _compose()["services"]["ops"]["volumes"]
+    assert "./config/intelligence:/freqtrade/config/intelligence:ro" in vols
+    config_mounts = [v for v in vols if str(v).startswith("./config/")]
+    assert config_mounts and all(str(v).endswith(":ro") for v in config_mounts)
+
+
 def test_capture_service() -> None:
     """Public market data only: no .env, no database, no ports. Writes the marketdata volume;
     ops reads it (health.capture, health.disk) and never writes it."""

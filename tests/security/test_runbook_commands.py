@@ -8,7 +8,12 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-LEDGER_COMMANDS = r"(risk |strategy |evaluate capital|ops |evidence )"
+LEDGER_COMMANDS = r"(risk |strategy |evaluate capital|ops |evidence |governance )"
+# a one-off ops container that may write the rule files and the rulebook (D-84)
+RUN_WRITABLE = (
+    'docker compose run --rm -v "${PWD}\\config\\intelligence:/freqtrade/config/intelligence" '
+    '-v "${PWD}\\docs:/freqtrade/docs"'
+)
 
 
 def test_ledger_commands_run_in_the_ops_container() -> None:
@@ -25,12 +30,19 @@ def test_ledger_commands_run_in_the_ops_container() -> None:
 def test_evidence_commands_run_in_the_ops_container() -> None:
     text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
     for command in (
-        "evidence calibrate --out /freqtrade/reports/calibration",
         "evidence import-legacy --reports /freqtrade/reports/validation",
-        "evidence sign --result /freqtrade/reports/calibration/",
         "evidence trials",
     ):
         assert f"docker compose exec ops python -m trading_system {command}" in text
+    # ops mounts config/intelligence read-only (D-84): these two write gate.yaml, so they
+    # run one-off with the folder mounted read-write
+    for command in (
+        "evidence calibrate --out /freqtrade/reports/evidence",
+        "evidence sign --result /freqtrade/reports/evidence/",
+    ):
+        assert f"{RUN_WRITABLE} ops {command}" in text, command
+    assert "exec ops python -m trading_system evidence calibrate" not in text
+    assert "exec ops python -m trading_system evidence sign" not in text
 
 
 def test_validate_runs_in_container_form_with_the_ledger_up() -> None:
@@ -85,6 +97,43 @@ def test_phase10_research_commands_run_in_the_research_container() -> None:
     elsewhere = re.findall(
         r"docker compose (?:exec|run)[^\n`]*?[ \t](?:ops|freqtrade)[ \t]+"
         r"(?:(?:python )?-m trading_system[ \t]+)?research\b.*",
+        text,
+    )
+    assert elsewhere == []
+
+
+def test_phase11_governance_commands_documented() -> None:
+    """Governance commands run in `ops` (the ledger and the read-only rule files); the two
+    that write the rulebook and the signature run one-off with writable mounts; the
+    reference is computed in `research`."""
+    text = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+    exec_ops = "docker compose exec ops python -m trading_system governance"
+    for command in (
+        "status",
+        "library",
+        "replay --out /freqtrade/reports/governance",
+        "kill-switch on --reason",
+        "demote",
+    ):
+        assert f"{exec_ops} {command}" in text, command
+    for command in (
+        "governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md "
+        "--calibration /freqtrade/reports/evidence/<file>.json",
+        "governance sign --rulebook /freqtrade/docs/GOVERNANCE_RULEBOOK.md "
+        "--calibration /freqtrade/reports/evidence/<file>.json",
+    ):
+        assert f"{RUN_WRITABLE} ops {command}" in text, command
+    assert (
+        "docker compose exec research python -m trading_system research governance reference "
+        "--strategy" in text
+    )
+    assert "clear-pause" not in text
+    assert "mark-backtested" not in text
+    # `research governance` is a research command; a bare `governance` one needs the ledger
+    # and rule files of `ops`
+    elsewhere = re.findall(
+        r"docker compose (?:exec|run)[^\n`]*?(?<!trading_system)[ \t](?:research|freqtrade)[ \t]+"
+        r"(?:(?:python )?-m trading_system[ \t]+)?governance\b.*",
         text,
     )
     assert elsewhere == []

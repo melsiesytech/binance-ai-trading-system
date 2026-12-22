@@ -201,6 +201,7 @@ def test_screen_bench_refuses_without_anchor(
         ["data", "report", "--interval", "1h"],
         ["data", "sync", "--interval", "1h", "--from", "2024-01"],  # argparse type callback
         ["screen", "bench"],
+        ["governance", "forward", "--strategy", "trend-pullback"],
     ],
 )
 def test_research_cli_without_package_exits_2(

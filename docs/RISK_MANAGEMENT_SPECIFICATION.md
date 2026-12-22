@@ -69,7 +69,7 @@ These interactions are recorded as decision D-12 for owner review. No value chan
 
 ## Mandatory checks
 
-Trading mode is `paper`; emergency stop clear; data status `OK` and last closed candle not older than one candle + grace; symbol on allowlist; strategy enabled and `VALIDATED`; no active fundamental block flag for the pair or market (delisting, unlock window, security incident, macro event window); regime not abstained; no duplicate key (`pair + strategy_id + candle_time`) and no open trade on the pair; concurrent positions; per-asset and total exposure; daily and weekly loss; drawdown; consecutive-loss cooldown (provisional 3 losses → 24h pause); spread ≤ limit (provisional 0.15%); estimated slippage ≤ limit; quantity precision and min notional; available balance; correlated exposure (inactive while max positions = 1, but implemented).
+Trading mode is `paper`; emergency stop clear; data status `OK` and last closed candle not older than one candle + grace; symbol on allowlist; strategy enabled and `PAPER` (or legacy `VALIDATED`); no active fundamental block flag for the pair or market (delisting, unlock window, security incident, macro event window); regime not abstained; no duplicate key (`pair + strategy_id + candle_time`) and no open trade on the pair; concurrent positions; per-asset and total exposure; daily and weekly loss; drawdown; consecutive-loss cooldown (provisional 3 losses → 24h pause); spread ≤ limit (provisional 0.15%); estimated slippage ≤ limit; quantity precision and min notional; available balance; correlated exposure (inactive while max positions = 1, but implemented).
 
 ## Fail-safe behaviour
 
@@ -82,3 +82,8 @@ Report maximum drawdown, expectancy, profit factor, Sharpe/Sortino, exposure, tu
 ## Implementation status (Phase 6, 2026-12-11)
 
 - **Verified fact:** `FUNDAMENTAL_BLOCK` now receives real assessments (block-only; UNKNOWN blocks). `CORRELATED_EXPOSURE` now receives correlations via `RiskGate.assess(..., correlations=)`; an open trade without a value counts as 1.0. Engine thresholds unchanged.
+
+## Kill switch (Phase 11)
+
+- **Verified fact (code).** The governance kill switch is the existing emergency stop: `governance kill-switch on|off` writes the same `risk.emergency_stop.*` events as `risk emergency-stop`, which the risk engine already reads. While it is on there are no new entries and no promotion; suspension and retirement keep running.
+- **Verified fact.** Phase 11 changes no risk limit and nothing in `trading_system.risk`'s checks or sizing. The only change the engine sees is which statuses are eligible: `PAPER` and legacy `VALIDATED`, when enabled.

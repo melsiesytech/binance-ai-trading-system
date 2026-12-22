@@ -1,0 +1,41 @@
+# Governance rules (Phase 11; spec docs/superpowers/specs/
+# 2026-12-12-autonomous-research-design.md sections 6.4, 6.5 and 6.7).
+# NOT SIGNED. ALL VALUES ARE PROVISIONAL. approved_sha256 is the owner's signature over every
+# other value in this file plus the governance code version; only the owner writes it, through
+# the CLI, and it counts only together with a `governance.signed` ledger event for the same
+# hash. Any edit of a value, however small, voids the signature and freezes promotion. It does
+# not stop suspension or retirement: those keep running with this file and with the last
+# signed rules, and act if either fires. Comments are not part of the hash.
+# R values and shares are quoted strings so they parse as exact decimals.
+approved_sha256: null
+screen:
+  min_trades: 30
+  min_expectancy_r: "0"
+suspension:
+  min_dry_run_trades: 20
+  percentile: "0.05"               # of the one-slot simulation's expectancy
+  bootstrap_samples: 10000
+  seed: 0
+reinstatement:
+  min_forward_trades: 30           # on data that arrived after the suspension
+  lower_bound_confidence: "0.80"   # one-sided, at stressed costs
+  min_lower_bound_r: "0"           # bound must be above this
+  bootstrap_samples: 10000
+  seed: 0
+  forward_every_days: 7
+retirement:
+  max_suspensions: 2
+  max_suspended_days: 90
+replay:                            # targets the suspension and retirement rules must meet
+  runs: 100
+  seed: 0
+  years: 2
+  trades_per_week: 3
+  win_r: "2"
+  loss_r: "-1"
+  reference_edge_r: "0.2"
+  decayed_edge_r: "-0.25"
+  decay_after_trades: 60
+  max_trades_to_suspend: 100
+  min_detections: 80
+  max_false_suspensions: 10

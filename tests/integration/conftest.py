@@ -4,12 +4,14 @@ TEST_DATABASE_URL points at PostgreSQL (CI `postgres` job), on PostgreSQL as wel
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 
-from trading_system.persistence.db import downgrade_base, run_migrations
+from trading_system.persistence.db import make_engine, run_migrations
+from trading_system.persistence.models import Base
 
 
 def checked_test_url(url: str) -> str:
@@ -27,6 +29,26 @@ def checked_test_url(url: str) -> str:
 PG_URL = os.environ.get("TEST_DATABASE_URL", "")
 
 
+def wipe_database(url: str) -> None:
+    """Drop every ledger table. Not ``downgrade_base``: migration 0008 refuses to downgrade
+    a ledger that holds a SCREENED, CONFIRMED or PAPER row, which tests leave behind."""
+    engine = make_engine(checked_test_url(url))
+    try:
+        Base.metadata.drop_all(engine)
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+            if engine.dialect.name == "postgresql":
+                conn.execute(text("DROP FUNCTION IF EXISTS ledger_append_only()"))
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def wipe() -> Callable[[str], None]:
+    """``wipe_database`` for test modules: ``conftest`` is not a unique module name."""
+    return wipe_database
+
+
 @pytest.fixture(
     params=[
         "sqlite",
@@ -41,8 +63,7 @@ def ledger_url(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[str]:
         return
     if not PG_URL:
         pytest.skip("TEST_DATABASE_URL not set")
-    checked_test_url(PG_URL)
-    downgrade_base(PG_URL)
+    wipe_database(PG_URL)
     run_migrations(PG_URL)
     yield PG_URL
-    downgrade_base(PG_URL)
+    wipe_database(PG_URL)

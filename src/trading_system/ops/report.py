@@ -12,11 +12,13 @@ from decimal import Decimal
 from typing import Any
 
 from trading_system.domain.decisions import RiskDecision
-from trading_system.domain.enums import PositionStatus, RiskOutcome, StrategyStatus
+from trading_system.domain.enums import PositionStatus, RiskOutcome
 from trading_system.domain.execution import Position
 from trading_system.domain.fundamentals import FundamentalAssessment
-from trading_system.domain.intelligence import StrategyDefinition
+from trading_system.domain.governance import StrategyTransition
+from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
 from trading_system.domain.portfolio import PortfolioSnapshot
+from trading_system.governance.library import LibraryRow
 from trading_system.intelligence.evaluation.ledger_view import outcome_of
 from trading_system.ops.alerts import CheckState
 from trading_system.persistence.ledger import Ledger
@@ -45,6 +47,9 @@ class DailyReport:
     fundamentals_blocks: dict[str, str]
     strategies: dict[str, dict[str, Any]]
     health: dict[str, str]
+    library: list[dict[str, Any]]
+    governance: dict[str, Any]
+    transitions: list[dict[str, str]]
     notes: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
@@ -69,7 +74,8 @@ def daily_report(
     *,
     strategy_keys: Sequence[str],
     health: Mapping[str, CheckState],
-    pauses: Mapping[str, str],
+    library: Sequence[LibraryRow],
+    governance: Mapping[str, Any],
     now: datetime,
 ) -> DailyReport:
     start, end = _bounds(day, tz)
@@ -126,13 +132,23 @@ def daily_report(
         row = ledger.latest(StrategyDefinition, strategy_key=key)
         if row is None:
             continue
-        since = promoted_at(ledger, row) if row.status is StrategyStatus.VALIDATED else None
+        since = promoted_at(ledger, row) if row.status in LIVE_STATUSES else None
         strategies[key] = {
             "status": row.status.value,
             "version": row.version,
-            "paused": pauses.get(key),
             "dry_run_day": None if since is None else (now - since).days + 1,
         }
+    transitions = [
+        {
+            "time": f"{t.recorded_at.astimezone(tz):%H:%M}",
+            "strategy": t.strategy_key,
+            "from": t.from_status.value,
+            "to": t.to_status.value,
+            "rule": t.rule,
+            "reason": " ".join(t.reason.split()),
+        }
+        for t in reversed(_within(ledger.recorded_since(StrategyTransition, start), end))
+    ]
     return DailyReport(
         day=day,
         tz=str(tz),
@@ -148,6 +164,9 @@ def daily_report(
         fundamentals_blocks=blocks,
         strategies=strategies,
         health={k: f"{v.level}: {v.detail}" for k, v in sorted(health.items()) if v.level != "ok"},
+        library=[row.to_json() for row in library],
+        governance=dict(governance),
+        transitions=transitions,
     )
 
 
@@ -158,12 +177,98 @@ def _money(v: Decimal | None) -> str:
 def _clock(r: DailyReport) -> list[str]:
     running = {k: v for k, v in r.strategies.items() if v["dry_run_day"] is not None}
     if not running:
-        return ["No VALIDATED strategy — dry-run clock not started (no entries are possible)."]
+        return ["No PAPER strategy — dry-run clock not started (no entries are possible)."]
     weeks = DRY_RUN_WEEKS * 7
     return [
         f"{k} {v['version']}: dry-run day {v['dry_run_day']} of {weeks}"
         for k, v in sorted(running.items())
     ]
+
+
+def _text(value: Any) -> str:
+    return "n/a" if value is None else str(value)
+
+
+def _r(value: Any) -> str:
+    return f"{value:+.3f} R" if isinstance(value, int | float) else "n/a"
+
+
+def _governance_lines(g: Mapping[str, Any]) -> list[str]:
+    promotion = (
+        ["- Promotion: FROZEN", *[f"  - {why}" for why in g["frozen"]]]
+        if g["frozen"]
+        else ["- Promotion: open"]
+    )
+    return [
+        f"- Rules: {'signed' if g['signed'] else 'not signed'}",
+        *promotion,
+        f"- Kill switch: {'ON' if g['kill_switch'] else 'off'}",
+    ]
+
+
+def _library_cells(row: Mapping[str, Any]) -> list[str]:
+    status = _text(row["status"]) + (" (owner-forced)" if row["owner_forced"] else "")
+    trial, parity = row["latest_trial"], row["parity"]
+    return [
+        row["key"],
+        _text(row["version"]),
+        status,
+        "n/a" if row["since"] is None else row["since"][:10],
+        _text(row["last_rule"]),
+        _text(row["suspensions"]),
+        f"{_text(row['family'])} ({_text(row['family_selecting_trials'])})",
+        "n/a"
+        if trial is None
+        else f"{trial['engine']}: {_text(trial['trades'])} trades, "
+        f"{_r(trial['expectancy_r'])}, lower {_r(trial['lower_bound_r'])}, "
+        f"{trial['data_from']} to {trial['data_to']}",
+        "n/a"
+        if parity is None
+        else f"{'pass' if parity['passed'] else 'FAIL'} "
+        f"(match {_text(parity['match_share'])}, diff {_text(parity['expectancy_diff_r'])} R, "
+        f"{parity['at'][:10]})",
+        _text(row["gate_verdict"]),
+        _text(row["reference_trades"]),
+        f"{_text(row['dry_run_trades'])} trades, mean {_r(row['dry_run_mean_r'])}",
+    ]
+
+
+_COLUMNS = (
+    "Strategy",
+    "Version",
+    "Status",
+    "Since",
+    "Last rule",
+    "Suspensions",
+    "Family (trials)",
+    "Latest trial",
+    "Parity",
+    "Gate",
+    "Reference trades",
+    "Dry-run",
+)
+
+
+def _table_row(cells: Sequence[str]) -> str:
+    return "| " + " | ".join(c.replace("|", "/") for c in cells) + " |"
+
+
+def _library_lines(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    if not rows:
+        return ["- None recorded"]
+    lines = [_table_row(_COLUMNS), _table_row(["---"] * len(_COLUMNS))]
+    lines += [_table_row(_library_cells(row)) for row in rows]
+    lines += [f"- {row['key']}: {note}" for row in rows for note in row["notes"]]
+    states = [row for row in rows if row["by_market_state"]]
+    if states:
+        lines += ["", "### Results by market state", ""]
+        lines += [
+            f"- {row['key']}, {state}: {_text(v.get('trades'))} trades, "
+            f"expectancy {_r(v.get('expectancy_r'))}"
+            for row in states
+            for state, v in sorted(row["by_market_state"].items())
+        ]
+    return lines
 
 
 def render_markdown(r: DailyReport) -> str:
@@ -204,16 +309,28 @@ def render_markdown(r: DailyReport) -> str:
         "## Fundamentals blocks",
         *([f"- {p}: {why}" for p, why in sorted(r.fundamentals_blocks.items())] or ["- None"]),
         "",
-        "## Strategies",
+        "## Governance",
+        *_governance_lines(r.governance),
+        "",
+        "## Strategy changes today",
         *(
             [
-                f"- {k} {v['version']}: {v['status']}"
-                + (f", PAUSED ({v['paused']})" if v["paused"] else "")
-                for k, v in sorted(r.strategies.items())
+                f"- {t['time']} {t['strategy']}: {t['from']} → {t['to']} ({t['rule']}): "
+                f"{t['reason']}"
+                for t in r.transitions
             ]
+            or ["- None"]
+        ),
+        "",
+        "## Strategies",
+        *(
+            [f"- {k} {v['version']}: {v['status']}" for k, v in sorted(r.strategies.items())]
             or ["- None recorded"]
         ),
         *[f"- {line}" for line in _clock(r)],
+        "",
+        "## Strategy library",
+        *_library_lines(r.library),
         "",
         "## Health",
         *([f"- {k}: {v}" for k, v in r.health.items()] or ["- All checks ok"]),
@@ -222,19 +339,31 @@ def render_markdown(r: DailyReport) -> str:
     return "\n".join(lines)
 
 
+_TELEGRAM_CHANGES = 3
+_RISK_REDUCING = frozenset({"SUSPENDED", "RETIRED"})
+
+
 def telegram_summary(r: DailyReport) -> str:
+    frozen = r.governance["frozen"]
+    state = (
+        f"frozen ({len(frozen)} reason{'' if len(frozen) == 1 else 's'})" if frozen else "signed"
+    )
+    # suspensions and retirements first (in time order), so the cut never drops one
+    ordered = sorted(r.transitions, key=lambda t: t["to"] not in _RISK_REDUCING)
+    changes = [f"{t['strategy']} {t['from']} → {t['to']} ({t['rule']})" for t in ordered]
+    if len(changes) > _TELEGRAM_CHANGES:
+        changes = [*changes[:_TELEGRAM_CHANGES], f"{len(changes) - _TELEGRAM_CHANGES} more"]
     parts = [
         f"Daily paper report {r.day}: equity {r.equity_end if r.equity_end is not None else 'n/a'}"
         f" USDT, day {_money(r.day_pnl)}, week {_money(r.week_pnl)}.",
+        f"Governance: {state}." + (" KILL SWITCH ON." if r.governance["kill_switch"] else ""),
+        *(["Changes: " + "; ".join(changes) + "."] if changes else []),
         f"Trades closed: {len(r.closed_trades)}. Open: {len(r.open_positions)}.",
         "Decisions: "
         + (", ".join(f"{k} {v}" for k, v in sorted(r.decisions.items())) or "none")
         + ".",
         *_clock(r),
     ]
-    paused = [k for k, v in r.strategies.items() if v["paused"]]
-    if paused:
-        parts.append("Paused by drift: " + ", ".join(paused) + ".")
     if r.health:
         parts.append(f"Health issues: {len(r.health)} (see report).")
     parts.append("Paper trading only.")

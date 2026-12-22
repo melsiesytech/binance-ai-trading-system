@@ -9,26 +9,26 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine
 
 from trading_system.config.safety import SafetySettings
-from trading_system.domain.intelligence import StrategyDefinition
 from trading_system.intelligence.fundamentals import FundamentalsError, announcements
 from trading_system.intelligence.fundamentals.view import CACHE_NAME
 from trading_system.ops.alerts import Alert, Alerter
 from trading_system.ops.backup import backup_job
 from trading_system.ops.config import OpsConfig
-from trading_system.ops.drift import active_pauses, drift_job
+from trading_system.ops.governance import GovernancePaths, governance_job, governance_view
 from trading_system.ops.monitor import HealthMonitor, OpsPaths, default_ping
 from trading_system.ops.report import daily_report, render_markdown, telegram_summary
 from trading_system.ops.scheduler import Job, JobResult, Scheduler
 from trading_system.persistence.ledger import Ledger
 
 FREQTRADE_DB = "db/tradesv3.dryrun.sqlite"
+REPORTS_ROOT = Path("reports")
+"""The default reports folder (relative to the working directory), as ``validate`` uses it."""
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,9 @@ class Layout:
     backups: Path
     reports: Path
     marketdata: Path
+    reports_root: Path = REPORTS_ROOT
+    """Where ``validate`` writes (``reports_root / "validation"``); ``reports`` is the daily
+    report folder."""
 
     @property
     def paths(self) -> OpsPaths:
@@ -62,12 +65,13 @@ def build(
     layout: Layout,
     safety: SafetySettings,
     alerter: Alerter,
-    risk_per_trade: Decimal,
     fetch: Callable[[], Mapping[str, Any]] = announcements.fetch_latest,
     ping: Callable[[str], bool] = default_ping,
 ) -> Scheduler:
     monitor = HealthMonitor(cfg, engine, ledger, layout.paths, safety, ping=ping)
     last_health: dict[str, Any] = {}
+
+    governance_paths = GovernancePaths(layout.config_dir, layout.reports_root)
 
     def health(now: datetime) -> JobResult:
         states = monitor.check(now)
@@ -92,14 +96,15 @@ def build(
     def report(now: datetime) -> JobResult:
         day = (now.astimezone(cfg.timezone) - timedelta(days=1)).date()
         keys = _keys(layout.config_dir)
-        rows = [d for k in keys if (d := ledger.latest(StrategyDefinition, strategy_key=k))]
+        library, header = governance_view(ledger, keys, governance_paths)
         r = daily_report(
             ledger,
             day,
             cfg.timezone,
             strategy_keys=keys,
             health=last_health or monitor.check(now),
-            pauses=active_pauses(ledger, rows),
+            library=library,
+            governance=header,
             now=now,
         )
         layout.reports.mkdir(parents=True, exist_ok=True)
@@ -118,9 +123,14 @@ def build(
         ),
         Job("daily_report", s["daily_report"], report),
         Job(
-            "drift",
-            s["drift"],
-            drift_job(ledger, lambda: _keys(layout.config_dir), cfg.drift, risk_per_trade),
+            "governance",
+            s["governance"],
+            governance_job(
+                ledger,
+                lambda: _keys(layout.config_dir),
+                governance_paths,
+                observe=alerter.observe,
+            ),
         ),
     ]
 

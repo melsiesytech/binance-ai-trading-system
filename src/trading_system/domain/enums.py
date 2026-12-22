@@ -21,8 +21,13 @@ class RegimeLabel(StrEnum):
 
 class StrategyStatus(StrEnum):
     DRAFT = "DRAFT"
+    # Legacy (Phase 6). Stored rows are append-only, so the values stay readable; no
+    # transition enters them once Phase 11 is complete.
     BACKTESTED = "BACKTESTED"
     VALIDATED = "VALIDATED"
+    SCREENED = "SCREENED"
+    CONFIRMED = "CONFIRMED"
+    PAPER = "PAPER"
     SUSPENDED = "SUSPENDED"
     RETIRED = "RETIRED"
 
