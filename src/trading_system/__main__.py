@@ -330,6 +330,34 @@ def _governance_rulebook(args: argparse.Namespace) -> int:
     return 0
 
 
+def _governance_sign(args: argparse.Namespace) -> int:
+    """``governance sign``: the owner's signature. Refused (exit 1, nothing changed) unless the
+    rulebook is current and its evidence passes."""
+    print(
+        "WARNING (owner only): signing authorises autonomous promotion, suspension and "
+        "retirement of strategies under these rules. It never authorises live trading.",
+        file=sys.stderr,
+    )
+    from trading_system.governance import signing
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    opened = _ledger_from_settings()
+    if opened is None:
+        return 1
+    ledger, engine = opened
+    try:
+        signed = signing.sign_rules(
+            _config_dir(), args.rulebook, args.calibration, ledger, datetime.now(UTC)
+        )
+    except signing.SignRefused as exc:
+        print(json.dumps({"refused": exc.reasons}))
+        return 1
+    finally:
+        engine.dispose()
+    print(json.dumps({"approved_sha256": signed}))
+    return 0
+
+
 def _governance(args: argparse.Namespace) -> int:
     """``governance status``: the rule set's hash and signature, and why promotion is frozen.
     Read only. Unusable governance rules are a freeze reason; an unusable gate or risk file
@@ -2237,6 +2265,9 @@ def main(argv: list[str] | None = None) -> int:
     gbook.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
     gbook.add_argument("--out", type=Path, default=Path("docs/GOVERNANCE_RULEBOOK.md"))
     gbook.add_argument("--check", action="store_true", help="exit 1 if --out is not current")
+    gsign = gov_sub.add_parser("sign", help="owner only: sign the rules on passing evidence")
+    gsign.add_argument("--rulebook", type=Path, required=True, help="the current rulebook")
+    gsign.add_argument("--calibration", type=Path, help="evidence calibrate .json report")
     evid = sub.add_parser("evidence", help="evidence gate: calibration, signature, trials")
     evid_sub = evid.add_subparsers(dest="evidence_command", required=True)
     calib = evid_sub.add_parser(
@@ -2430,6 +2461,8 @@ def main(argv: list[str] | None = None) -> int:
             return _governance_replay(args)
         if args.governance_command == "rulebook":
             return _governance_rulebook(args)
+        if args.governance_command == "sign":
+            return _governance_sign(args)
         return _governance(args)
     return 2  # pragma: no cover
 

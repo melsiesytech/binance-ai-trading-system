@@ -14,6 +14,7 @@ from trading_system.__main__ import main
 from trading_system.domain.events import SystemEvent
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
+from trading_system.governance import signing
 from trading_system.governance.replay import ReplayResult, replay
 from trading_system.integrations.freqtrade import launch
 from trading_system.persistence.db import make_engine, run_migrations
@@ -271,3 +272,57 @@ def test_rulebook_cli_unwritable_out(
     (tmp_path / "file").write_text("not a directory")
     assert main(["governance", "rulebook", "--out", str(tmp_path / "file" / "r.md")]) == 1
     assert "error" in json.loads(capsys.readouterr().out)
+
+
+WARNING = (
+    "WARNING (owner only): signing authorises autonomous promotion, suspension and "
+    "retirement of strategies under these rules. It never authorises live trading."
+)
+
+
+def test_sign_cli_warns_on_stderr(
+    config_dir: Path,
+    url: str,
+    cached_replay: None,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = (config_dir / "intelligence/governance.yaml").read_bytes()
+    book = tmp_path / "RULEBOOK.md"
+    assert main(["governance", "rulebook", "--out", str(book)]) == 0
+    capsys.readouterr()
+    assert main(["governance", "sign", "--rulebook", str(book)]) == 1
+    out = capsys.readouterr()
+    assert out.err.startswith(WARNING + "\n")
+    assert set(json.loads(out.out)) == {"refused"}
+    assert (config_dir / "intelligence/governance.yaml").read_bytes() == before
+
+
+def test_sign_cli_prints_the_hash(
+    config_dir: Path,
+    url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen: list[tuple[Path, Path, Path | None]] = []
+
+    def signed(
+        config: Path, book: Path, calibration: Path | None, ledger: Ledger, now: datetime
+    ) -> str:
+        seen.append((config, book, calibration))
+        return "a" * 64
+
+    monkeypatch.setattr(signing, "sign_rules", signed)
+    args = ["governance", "sign", "--rulebook", "book.md", "--calibration", "cal.json"]
+    assert main(args) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out) == {"approved_sha256": "a" * 64}
+    assert WARNING in out.err
+    assert seen == [(config_dir, Path("book.md"), Path("cal.json"))]
+
+
+def test_sign_cli_needs_a_rulebook(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["governance", "sign"])
+    assert "--rulebook" in capsys.readouterr().err

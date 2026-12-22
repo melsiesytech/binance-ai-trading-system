@@ -15,8 +15,9 @@ from pydantic import ValidationError
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.events import SystemEvent
-from trading_system.evidence.gate import load_gate
+from trading_system.evidence.gate import GateConfig, load_gate
 from trading_system.governance import rules as gr
+from trading_system.governance.decisions import risk_rule_sets
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
 from trading_system.strategies import promotion
@@ -30,6 +31,8 @@ T0 = datetime(2026, 12, 1, 12, tzinfo=UTC)
 NOT_SIGNED = "governance rules not signed (approved_sha256 does not match the current rules)"
 NO_EVENT = "no governance.signed ledger event for the current rules"
 KILL = "kill switch is on"
+GATE_CHANGED = "gate thresholds changed since governance signing"
+GATE_SHA = load_gate(GATE_YAML).thresholds_sha256()
 
 
 def _shipped() -> dict[str, Any]:
@@ -73,8 +76,11 @@ def _sign_event(
     at: datetime = T0,
     *,
     digest: str | None = None,
+    gate_sha: str | None = GATE_SHA,
 ) -> None:
     payload = gr.signed_payload(rules)
+    if gate_sha is not None:
+        payload["gate_thresholds_sha256"] = gate_sha
     if digest is not None:
         payload["rules_sha256"] = digest
     ledger.record(SystemEvent(recorded_at=at, kind=gr.SIGNED, payload=payload))
@@ -223,7 +229,7 @@ def test_snapshot_survives_code_upgrade(
 )
 def test_unusable_snapshot(tmp_path: Path, ledger: Ledger, damage: str) -> None:
     path, rules = _approved(tmp_path)
-    payload = gr.signed_payload(rules)
+    payload = gr.signed_payload(rules) | {"gate_thresholds_sha256": GATE_SHA}
     if damage == "tampered":
         payload["rules"]["suspension"]["min_dry_run_trades"] = 500
     elif damage == "no_version":
@@ -244,7 +250,7 @@ def test_unusable_snapshot(tmp_path: Path, ledger: Ledger, damage: str) -> None:
 def test_damaged_snapshot_is_not_signed(tmp_path: Path, ledger: Ledger) -> None:
     """File and event both carry the current hash; only the stored rules are damaged."""
     path, rules = _approved(tmp_path)
-    payload = gr.signed_payload(rules)
+    payload = gr.signed_payload(rules) | {"gate_thresholds_sha256": GATE_SHA}
     payload["rules"]["screen"]["min_trades"] = 1
     ledger.record(SystemEvent(recorded_at=T0, kind=gr.SIGNED, payload=payload))
     state = gr.rule_state(path, ledger)
@@ -322,3 +328,36 @@ def test_no_gate_freezes(tmp_path: Path, ledger: Ledger) -> None:
     state = gr.rule_state(path, ledger)
     reasons = gr.freeze_reasons(state, None, Decimal("0.05"), Decimal("0.0025"), False)
     assert reasons == [promotion.UNSIGNED]
+
+
+def _signed_gate() -> GateConfig:
+    gate = load_gate(GATE_YAML)
+    return gate.model_copy(
+        update={
+            "approved_sha256": gate.thresholds_sha256(),
+            "calibration_sha256": gate.calibration_key(RISK.max_drawdown, RISK.risk_per_trade),
+        }
+    )
+
+
+@pytest.mark.parametrize("gate_sha", ["0" * 64, None], ids=["changed", "not_recorded"])
+def test_gate_thresholds_change_freezes_promotion_only(
+    tmp_path: Path, ledger: Ledger, gate_sha: str | None
+) -> None:
+    path, rules = _approved(tmp_path)
+    _sign_event(ledger, rules, gate_sha=gate_sha)
+    state = gr.rule_state(path, ledger)
+    args = (state, _signed_gate(), RISK.max_drawdown, RISK.risk_per_trade, False)
+    assert gr.freeze_reasons(*args) == [GATE_CHANGED]
+    assert not gr.promotion_open(*args)
+    # suspension and retirement are untouched: the signature and its snapshot stay usable
+    assert state.signed and not state.snapshot_unusable
+    assert risk_rule_sets(state) == [rules]
+
+
+def test_unchanged_gate_thresholds_do_not_freeze(tmp_path: Path, ledger: Ledger) -> None:
+    path, rules = _approved(tmp_path)
+    _sign_event(ledger, rules)
+    state = gr.rule_state(path, ledger)
+    args = (state, _signed_gate(), RISK.max_drawdown, RISK.risk_per_trade, False)
+    assert gr.freeze_reasons(*args) == []

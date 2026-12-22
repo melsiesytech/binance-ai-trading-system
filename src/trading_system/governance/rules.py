@@ -4,8 +4,10 @@ The rules are signed only when the file's ``approved_sha256`` is the hash of its
 values and the newest ``governance.signed`` ledger event is for that same hash. That event
 (``signed_payload``) also holds the signed rule set and the code version it was signed with,
 which suspension and retirement keep using while the file is unsigned or unusable, also after
-a code upgrade. Promotion is open only when ``freeze_reasons`` is empty. Nothing
-here writes the file or the ledger."""
+a code upgrade. Promotion is open only when ``freeze_reasons`` is empty. The gate
+thresholds hash the event records (``gate_thresholds_sha256``) must also still be gate.yaml's,
+or promotion is frozen; suspension and retirement are unaffected. Nothing here writes the file
+or the ledger."""
 
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ GOVERNANCE_CODE_VERSION = "11.0"
 SIGNED = "governance.signed"
 _APPROVED = "approved_sha256"
 UNUSABLE_SNAPSHOT = "last signed rules unusable: re-sign required"
+GATE_CHANGED = "gate thresholds changed since governance signing"
 
 
 def snapshot_sha256(rules: dict[str, Any], code_version: str) -> str:
@@ -141,7 +144,8 @@ class RuleState:
     stored in the newest ``governance.signed`` event (``approved_sha256`` is None there), only
     if intact and still valid. ``signed``: file and newest event both carry the current hash
     and the snapshot is usable. ``snapshot_unusable``: a signed event exists but its snapshot
-    is not usable. ``signed_sha256``: the hash that event names."""
+    is not usable. ``signed_sha256``: the hash that event names. ``signed_event``: a signed event
+    exists; ``signed_gate_sha256``: the gate thresholds hash it records."""
 
     current: GovernanceRules | None
     error: str | None
@@ -149,6 +153,8 @@ class RuleState:
     signed: bool
     snapshot_unusable: bool
     signed_sha256: str | None
+    signed_event: bool = False
+    signed_gate_sha256: str | None = None
 
 
 def rule_state(path: Path, ledger: Ledger) -> RuleState:
@@ -170,7 +176,12 @@ def rule_state(path: Path, ledger: Ledger) -> RuleState:
         and current.approved_sha256 == current.rules_sha256() == stored_hash
     )
     unusable = event is not None and snapshot is None
-    return RuleState(current, error, snapshot, signed, unusable, stored_hash)
+    gate_hash = None if event is None else event.payload.get("gate_thresholds_sha256")
+    if not isinstance(gate_hash, str):
+        gate_hash = None
+    return RuleState(
+        current, error, snapshot, signed, unusable, stored_hash, event is not None, gate_hash
+    )
 
 
 def stamp(state: RuleState, gate: GateConfig | None) -> RuleStamp:
@@ -203,6 +214,13 @@ def freeze_reasons(
             reasons.append("no governance.signed ledger event for the current rules")
     if state.snapshot_unusable:
         reasons.append(UNUSABLE_SNAPSHOT)
+    # an event without the hash counts as changed (fail closed)
+    if (
+        state.signed_event
+        and gate is not None
+        and state.signed_gate_sha256 != gate.thresholds_sha256()
+    ):
+        reasons.append(GATE_CHANGED)
     if gate is None or not (
         gate.owner_approved and gate.calibrated_for(risk_max_drawdown, risk_per_trade)
     ):
