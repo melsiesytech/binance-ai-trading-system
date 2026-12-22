@@ -66,6 +66,7 @@ NO_CELLS = (
     "run validate again)"
 )
 NO_CELL_RULE = "governance rules lack regime_cells"
+NO_REFERENCE_RULE = "governance rules unusable: the one-slot reference length cannot be checked"
 _MALFORMED = (KeyError, TypeError, ValueError, AttributeError, ArithmeticError)
 _REASON_MAX = 500  # StrategyTransition.reason
 
@@ -98,8 +99,8 @@ def _cells_or_refusal(
         return [], NO_CELL_RULE
     try:
         return cells_for(report, cfg, params).to_json(), None
-    except _MALFORMED:
-        return [], NO_CELLS
+    except _MALFORMED as exc:  # the cause is shown: what to fix in the report
+        return [], f"{NO_CELLS}: {type(exc).__name__}: {exc}"[:_REASON_MAX]
 
 
 def check_promotion(
@@ -113,12 +114,15 @@ def check_promotion(
     *,
     allowlist: Sequence[str],
     cell_params: CellParams | None,
+    min_reference_trades: int | None,
 ) -> list[str]:
     """Every reason the report cannot promote ``current``; empty means it may. The gate is
     re-evaluated from the report's raw trades and the ledger; ``gate_v2`` is ignored.
     ``allowlist`` is the full pair allowlist: the reference must cover exactly it, and the
     gate's parity item judges the newest check over exactly it. ``cell_params`` is the signed
-    rules' ``regime_cells`` section (None: the rules have none)."""
+    rules' ``regime_cells`` section (None: the rules have none). ``min_reference_trades`` is
+    the largest ``suspension.min_reference_trades`` of the rule sets suspension runs with
+    (None: no usable rules, refused)."""
     if report.get("schema") != SCHEMA:
         return [LEGACY_REPORT]
     reasons: list[str] = []
@@ -144,7 +148,9 @@ def check_promotion(
         if not hold.get("evidence"):
             reasons.append("holdout evidence is missing")
     try:
-        _, missing = usable_reference(ledger, _spec_of(current, config_hash), allowlist)
+        _, missing = usable_reference(
+            ledger, _spec_of(current, config_hash), allowlist, min_reference_trades
+        )
         if missing is not None:
             reasons.append(missing)
     except ValueError as exc:  # a stored row that no longer validates: fail closed
@@ -189,17 +195,27 @@ def _spec_of(current: StrategyDefinition, config_hash: str) -> str:
 
 
 def usable_reference(
-    ledger: Ledger, spec: str, allowlist: Sequence[str]
+    ledger: Ledger, spec: str, allowlist: Sequence[str], min_reference_trades: int | None
 ) -> tuple[GovernanceEvidence | None, str | None]:
     """The newest one-slot reference of exactly this spec, if the current engine computed it
-    over exactly ``allowlist``; else None and why. A mismatching newest one counts as missing
-    (``research governance reference`` computes a new one)."""
+    over exactly ``allowlist`` and it has at least ``min_reference_trades`` trades (the
+    governance rules' ``suspension.min_reference_trades``: a shorter one would suspend the
+    strategy at once, D-76); else None and why. A mismatching or short newest one counts as
+    missing (``research governance reference`` computes a new one). ``min_reference_trades``
+    None (no usable rules) refuses: fail closed."""
+    if min_reference_trades is None:
+        return None, NO_REFERENCE_RULE
     ref = ledger.latest(GovernanceEvidence, kind="one_slot_reference", spec_hash=spec)
     if ref is None:
         return None, NO_REFERENCE
     why = reference_mismatch(ref, allowlist)
     if why is not None:
         return None, f"{NO_REFERENCE}; the newest one was {why}"
+    if len(ref.trades) < min_reference_trades:
+        return None, (
+            f"{NO_REFERENCE}; the newest one has {len(ref.trades)} trades, the governance "
+            f"rules need at least {min_reference_trades}"
+        )
     return ref, None
 
 
@@ -336,11 +352,12 @@ def promotion_record(
     *,
     allowlist: Sequence[str],
     cell_params: CellParams | None,
+    min_reference_trades: int | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The transition evidence and the ``strategy.promoted`` event payload of a promotion that
     ``check_promotion`` allowed. ``parity_id`` names the newest parity check over exactly the
     full pair ``allowlist`` (as ``confirm.parity`` uses it), never a narrowed one."""
-    reference, missing = usable_reference(ledger, spec, allowlist)
+    reference, missing = usable_reference(ledger, spec, allowlist, min_reference_trades)
     if reference is None:  # checked by check_promotion; the ledger is append-only
         raise PromotionRefused([missing or NO_REFERENCE])
     cells, no_cells = _cells_or_refusal(report, cfg, cell_params)
@@ -376,6 +393,7 @@ def promote(
     stamp: RuleStamp,
     allowlist: Sequence[str],
     cell_params: CellParams | None,
+    min_reference_trades: int | None,
 ) -> StrategyDefinition:
     """CONFIRMED -> PAPER, only through ``check_promotion``, with the governance rules signed
     and the kill switch off. ``stamp`` is the rule state in force (``governance.rules.stamp``):
@@ -398,6 +416,7 @@ def promote(
         risk_per_trade,
         allowlist=allowlist,
         cell_params=cell_params,
+        min_reference_trades=min_reference_trades,
     )
     if not stamp.rules_signed:
         refused.append(GOVERNANCE_UNSIGNED)
@@ -415,6 +434,7 @@ def promote(
         cfg,
         allowlist=allowlist,
         cell_params=cell_params,
+        min_reference_trades=min_reference_trades,
     )
     return _change(
         ledger,

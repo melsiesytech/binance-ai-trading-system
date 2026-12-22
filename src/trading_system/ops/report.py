@@ -18,7 +18,7 @@ from trading_system.domain.execution import Position
 from trading_system.domain.fundamentals import FundamentalAssessment
 from trading_system.domain.governance import StrategyTransition
 from trading_system.domain.intelligence import LIVE_STATUSES, StrategyDefinition
-from trading_system.domain.models import ModelTransition
+from trading_system.domain.models import FILTER_EVENT, ModelTransition
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.governance.library import LibraryRow
 from trading_system.intelligence.evaluation.ledger_view import outcome_of
@@ -32,7 +32,6 @@ DISCLAIMER = (
 )
 DRY_RUN_WEEKS = 8
 # the event the trading pipeline records when it applies an ACTIVE model to a candidate
-_FILTER_EVENT = "model.filter"
 
 
 @dataclass(frozen=True)
@@ -94,7 +93,7 @@ def _model_filter(ledger: Ledger, start: datetime, end: datetime) -> dict[str, i
     blocked because the model failed (D-95); without one the model vetoed it. Anything but
     ``kept: true`` counts as dropped."""
     counts = {"kept": 0, "vetoed": 0, "blocked": 0}
-    for e in _within(ledger.recorded_since(SystemEvent, start, kind=_FILTER_EVENT), end):
+    for e in _within(ledger.recorded_since(SystemEvent, start, kind=FILTER_EVENT), end):
         if e.payload.get("kept") is True:
             counts["kept"] += 1
         else:

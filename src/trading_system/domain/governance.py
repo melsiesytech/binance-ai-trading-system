@@ -28,11 +28,14 @@ if TYPE_CHECKING:
 
 _TRADE_KEYS = {"pair", "closed", "r"}
 REFERENCE_ENGINE = "screener 10.1/governance 11.0"
-"""The ``engine_version`` the research image records on ``GovernanceEvidence`` (its screener
-version and the governance code version). A one-slot reference computed by another engine is
-not used for promotion or reinstatement (it still bounds a suspension). Defined here so the
-trading path can check it without importing research code; research uses this constant and
-a test ties it to ``SCREENER_VERSION``."""
+"""The ``engine_version`` the research image records on ``GovernanceEvidence``: the version of
+the screener and one-slot engine that computed the trades. The "governance 11.0" part is a
+fixed label of the evidence format, not the governance code version
+(``rules.GOVERNANCE_CODE_VERSION``): a rule change (such as 12.1, D-82) does not change how the
+trades are computed, so it leaves this constant and every recorded reference valid. A one-slot
+reference computed by another engine is not used for promotion or reinstatement (it still
+bounds a suspension). Defined here so the trading path can check it without importing research
+code; research uses this constant and a test ties it to ``SCREENER_VERSION``."""
 
 
 class StrategyTransition(Record):

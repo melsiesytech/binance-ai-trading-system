@@ -61,8 +61,8 @@ class SuspensionRule(_Strict):
 
     min_dry_run_trades: int = Field(ge=1, strict=True)
     method: Literal["cusum"]
-    bar_r: Decimal
-    threshold_sd: Decimal = Field(gt=0)
+    bar_r: Decimal = Field(ge=-1, le=1)
+    threshold_sd: Decimal = Field(gt=0, le=100)
     min_reference_trades: int = Field(ge=2, strict=True)
 
 

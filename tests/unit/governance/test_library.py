@@ -441,24 +441,49 @@ def test_library_malformed_cells_are_a_note(ledger: Ledger, tmp_path: Path) -> N
     assert row.cells is None and any(n.startswith("regime cells unreadable") for n in row.notes)
 
 
-def test_library_model_skips_retired_and_names_an_older_active_one(
+def test_library_model_shows_the_active_filter_over_a_newer_ladder(
     ledger: Ledger, tmp_path: Path
 ) -> None:
+    """The Model column shows the ACTIVE filter (the one that vetoes entries), not the
+    newest ladder; RETIRED models are never shown."""
     strategy(ledger)
     models = tmp_path / "models"
     first = modelkit.ladder(ledger, models, "linear", at=modelkit.NOW - 2 * H)
     step(ledger, first, "linear", ModelStatus.CANDIDATE, ModelStatus.VALIDATED, ModelStatus.ACTIVE)
     second = modelkit.ladder(ledger, models, "gbt", at=modelkit.NOW - H)
-    [row] = view(ledger, tmp_path)
-    assert row.model is not None and row.model["version"] == second.artefacts["gbt"].version
     old = first.artefacts["linear"]
-    assert f"active filter is {old.name} {old.version}, not the model shown" in row.notes
-    for rung in ("linear", "gbt"):
-        step(ledger, second, rung, ModelStatus.RETIRED)
     [row] = view(ledger, tmp_path)
     assert row.model is not None
-    assert (row.model["name"], row.model["status"]) == (old.name, "ACTIVE")
-    assert row.notes == []
+    assert (row.model["name"], row.model["version"]) == (old.name, old.version)
+    assert row.model["status"] == "ACTIVE" and row.notes == []
+    step(ledger, first, "linear", ModelStatus.RETIRED)
+    [row] = view(ledger, tmp_path)  # no ACTIVE one left: the newer ladder's adopted rung
+    assert row.model is not None
+    assert (row.model["version"], row.model["status"]) == (
+        second.artefacts["gbt"].version,
+        "RESEARCH",
+    )
+    for rung in ("linear", "gbt"):
+        step(ledger, second, rung, ModelStatus.RETIRED)
+    step(ledger, first, "gbt", ModelStatus.RETIRED)  # each ladder has both rungs
+    [row] = view(ledger, tmp_path)
+    assert row.model is None
+
+
+def test_library_model_furthest_progressed_before_newest(ledger: Ledger, tmp_path: Path) -> None:
+    """Without an ACTIVE filter: an older VALIDATED model is shown before a newer RESEARCH
+    one."""
+    strategy(ledger)
+    models = tmp_path / "models"
+    first = modelkit.ladder(ledger, models, "linear", at=modelkit.NOW - 2 * H)
+    step(ledger, first, "linear", ModelStatus.CANDIDATE, ModelStatus.VALIDATED)
+    modelkit.ladder(ledger, models, "gbt", at=modelkit.NOW - H)
+    [row] = view(ledger, tmp_path)
+    assert row.model is not None
+    assert (row.model["version"], row.model["status"]) == (
+        first.artefacts["linear"].version,
+        "VALIDATED",
+    )
 
 
 def test_library_model_of_another_spec_is_not_shown(ledger: Ledger, tmp_path: Path) -> None:

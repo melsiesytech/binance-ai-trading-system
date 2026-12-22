@@ -93,9 +93,19 @@ def test_gbt_deterministic_sha() -> None:
 
 
 def test_ml_code_hash_is_stable_hex() -> None:
-    value = ml_code_hash()
+    value = ml_code_hash(CFG)
     assert len(value) == 64 and int(value, 16) >= 0
-    assert ml_code_hash() == value
+    assert ml_code_hash(CFG.model_copy()) == value
+
+
+def test_ml_code_hash_follows_the_loaded_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The hash covers the settings the ladder loaded, not a file an environment variable
+    points to."""
+    value = ml_code_hash(CFG)
+    monkeypatch.setenv("TRADING_SYSTEM_CONFIG_DIR", "/nowhere")
+    assert ml_code_hash(CFG) == value
+    changed = CFG.model_copy(update={"gbt": CFG.gbt.model_copy(update={"seed": 1})})
+    assert ml_code_hash(changed) != value
 
 
 def test_config_refuses_unquoted_decimals() -> None:

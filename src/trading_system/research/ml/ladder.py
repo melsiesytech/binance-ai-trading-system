@@ -213,7 +213,7 @@ def train_ladder(
 
     finals = {rung: fitters[rung](X_all, y_all) for rung in LADDER_RUNGS}
     ladder_id = uuid.uuid4()
-    code_hash = ml_code_hash()
+    code_hash = ml_code_hash(cfg)
     sample_x = [[float(v) for v in row] for row in X_all[: cfg.sample_rows]]
     hyper = {"linear": cfg.linear.model_dump(mode="json"), "gbt": cfg.gbt.model_dump(mode="json")}
     records: list[Record] = []

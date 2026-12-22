@@ -226,10 +226,39 @@ def test_adoption_bad_fold_refused(where: tuple[Any, ...], value: Any, message: 
         _adoption(folds)
 
 
-@pytest.mark.parametrize("ids", [{}, {"rules": MODEL_ID}, {"linear": "not-a-uuid"}])
+@pytest.mark.parametrize(
+    "ids",
+    [
+        {},
+        {"rules": MODEL_ID},
+        {"linear": "not-a-uuid"},
+        {"linear": MODEL_ID.upper()},  # not canonical
+        {"linear": MODEL_ID.replace("-", "")},  # not canonical
+        {"linear": "{" + MODEL_ID + "}"},
+    ],
+)
 def test_adoption_model_ids_must_be_rung_uuids(ids: dict[str, str]) -> None:
     with pytest.raises(ValidationError):
         _adoption(_folds(), model_version_ids=ids)
+
+
+def test_adoption_model_ids_must_be_distinct() -> None:
+    folds = _folds()
+    for fold in folds:
+        for trade in fold["trades"]:
+            trade["kept"] = {"linear": trade["kept"]["linear"], "gbt": True}
+    other = str(uuid.uuid4())
+    assert _adoption(folds, model_version_ids={"linear": MODEL_ID, "gbt": other})
+    with pytest.raises(ValidationError, match="different model for each rung"):
+        _adoption(folds, model_version_ids={"linear": MODEL_ID, "gbt": MODEL_ID})
+
+
+@pytest.mark.parametrize("trades", [{}, "trades", None, ({"pair": "BTC/USDT"},)])
+def test_adoption_fold_trades_must_be_a_list(trades: Any) -> None:
+    folds = _folds()
+    folds[0]["trades"] = trades
+    with pytest.raises(ValidationError, match="trades must be a list"):
+        _adoption(folds)
 
 
 def test_model_transition_must_change_status() -> None:

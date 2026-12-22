@@ -282,6 +282,10 @@ def test_code_version_in_hash(monkeypatch: pytest.MonkeyPatch) -> None:
         ("suspension", "threshold_sd", "-1"),
         ("suspension", "threshold_sd", "NaN"),
         ("suspension", "bar_r", "Infinity"),
+        ("suspension", "threshold_sd", "100.0001"),
+        ("suspension", "threshold_sd", "1000"),
+        ("suspension", "bar_r", "-1.0001"),
+        ("suspension", "bar_r", "1.0001"),
         ("suspension", "method", "percentile"),
         ("suspension", "min_reference_trades", 1),
         ("suspension", "min_reference_trades", True),
@@ -303,6 +307,22 @@ def test_bounds_refused(block: str, key: str, value: Any) -> None:
     data[block][key] = value
     with pytest.raises(ValidationError):
         gr.GovernanceRules.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("threshold_sd", "100"),
+        ("threshold_sd", "0.0001"),
+        ("bar_r", "-1"),
+        ("bar_r", "1"),
+    ],
+)
+def test_suspension_bounds_inclusive(key: str, value: str) -> None:
+    """threshold_sd in (0, 100] and bar_r in [-1, 1]: the edges themselves are accepted."""
+    data = _shipped()
+    data["suspension"][key] = value
+    assert getattr(gr.GovernanceRules.model_validate(data).suspension, key) == Decimal(value)
 
 
 def test_signed_needs_matching_file_and_ledger_event(tmp_path: Path, ledger: Ledger) -> None:

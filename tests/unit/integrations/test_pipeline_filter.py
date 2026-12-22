@@ -518,15 +518,32 @@ def test_filter_event_recorded(ledger: Ledger, models_dir: Path) -> None:
 
 
 def test_filter_event_recorded_once_per_candle(ledger: Ledger, models_dir: Path) -> None:
+    """Two selected pairs, asked for in either order and again: one event per candle, for
+    the winner (ETH here), and none for the loser."""
     activate(ledger, models_dir, intercept=0.75)
-    src = source(ledger, models_dir)
-    first = src.decision_for("BTC/USDT", CANDLE, NOW)
-    again = src.decision_for("BTC/USDT", CANDLE, NOW + timedelta(seconds=30))
-    src.decision_for("ETH/USDT", CANDLE, NOW + timedelta(seconds=40))  # runs _top too
+    frames = {
+        "BTC/USDT": _with(BTC, regime_confidence=0.7),
+        "ETH/USDT": _with(BTC, regime_confidence=0.9),
+    }
+    for pair in ("BTC/USDT", "ETH/USDT"):  # both are selected at this candle
+        row = frames[pair].loc[frames[pair]["date"] == pd.Timestamp(CANDLE)].iloc[0]
+        assert row[pl.COL_SELECTED] == KEY
+    src = source(ledger, models_dir, frames)
+    assert src.decision_for("BTC/USDT", CANDLE, NOW) is None  # not the winner
+    first = src.decision_for("ETH/USDT", CANDLE, NOW + timedelta(seconds=20))
+    again = src.decision_for("ETH/USDT", CANDLE, NOW + timedelta(seconds=30))
+    assert src.decision_for("BTC/USDT", CANDLE, NOW + timedelta(seconds=40)) is None
     assert first is not None and again is not None and again.id == first.id
-    assert len(events(ledger)) == 1
+    assert ledger.lineage(_approved(first).id).proposal.pair == "ETH/USDT"
+    [event] = events(ledger)
+    assert (event.payload["pair"], event.payload["kept"]) == ("ETH/USDT", True)
+    # a later candle where the two pairs tie: NO_TRADE before the filter, so no event
     later = _PICKED.iloc[1]["date"].to_pydatetime()
-    src.decision_for("BTC/USDT", later, later + timedelta(hours=1))
+    assert src.decision_for("ETH/USDT", later, later + timedelta(hours=1)) is None
+    assert len(events(ledger)) == 1
+    # with one pair it is that pair's candle: a second event, for the new candle
+    single = source(ledger, models_dir)
+    single.decision_for("BTC/USDT", later, later + timedelta(hours=1, seconds=5))
     assert sorted(e.payload["candle_open"] for e in events(ledger)) == [
         CANDLE.isoformat(),
         later.isoformat(),
@@ -543,7 +560,10 @@ def test_recorded_veto_stands_for_the_candle(ledger: Ledger, models_dir: Path) -
 
 
 def test_event_write_failure_blocks_entry(
-    ledger: Ledger, models_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ledger: Ledger,
+    models_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     activate(ledger, models_dir, intercept=5.0)
     src = source(ledger, models_dir)
@@ -555,9 +575,23 @@ def test_event_write_failure_blocks_entry(
         return record(self, item)
 
     monkeypatch.setattr(Ledger, "record", failing)
-    assert src.decision_for("BTC/USDT", CANDLE, NOW) is None
+    with caplog.at_level("WARNING", logger=pl.__name__):
+        assert src.decision_for("BTC/USDT", CANDLE, NOW) is None
     assert ledger.latest(TradeProposal) is None
+    (warning,) = [r for r in caplog.records if r.name == pl.__name__]
+    assert warning.levelname == "WARNING"
+    assert "not written; candidate dropped: RuntimeError" in warning.getMessage()
+    assert "database gone" not in warning.getMessage()  # the type only
     monkeypatch.setattr(Ledger, "record", record)
     # the next call records the event and may then go on
     _approved(src.decision_for("BTC/USDT", CANDLE, NOW + timedelta(seconds=10)))
     assert len(events(ledger)) == 1
+
+
+def test_one_filter_event_kind_for_writer_and_reader() -> None:
+    """The pipeline writes and the daily report reads the same domain constant."""
+    from trading_system.domain import models as dm
+    from trading_system.ops import report
+
+    assert dm.FILTER_EVENT == "model.filter"
+    assert pl.FILTER_EVENT is dm.FILTER_EVENT and report.FILTER_EVENT is dm.FILTER_EVENT

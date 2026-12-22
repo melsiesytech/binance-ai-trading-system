@@ -48,12 +48,8 @@ def test_replay_is_deterministic() -> None:
 
 
 def test_shipped_rules_replay_result_is_pinned(shipped: gp.ReplayResult) -> None:
-    """The CUSUM rule (D-82) meets both targets on the rule set's own seed.
-
-    This pins the measured deterministic result (runs=100, seed=0). Over seeds 0 to 99 it
-    meets both in 43 of 100 (research note); how the replay is judged is an open owner
-    question (D-82).
-    """
+    """One replay of seed 0 (runs=100), pinned. The rules are judged on the averaged replay
+    (owner decision D-82), pinned in ``test_averaged_replay_is_pinned``."""
     assert shipped.rules_sha256 == RULES.rules_sha256()
     assert (shipped.runs, shipped.seed) == (100, 0)
     assert shipped.detections == 82, shipped.to_json()
@@ -256,10 +252,96 @@ def test_replay_refuses_bad_arguments(runs: int, seed: int) -> None:
 def test_write_replay(tmp_path: Path) -> None:
     result = gp.replay(_rules(), runs=2)
     json_path, md_path = gp.write_replay(result, tmp_path / "out")
-    stem = f"replay-{result.rules_sha256[:8]}"
+    stem = f"replay-{result.rules_sha256[:8]}-seed0"
     assert (json_path.name, md_path.name) == (f"{stem}.json", f"{stem}.md")
     assert json.loads(json_path.read_text()) == result.to_json()
     assert result.rules_sha256 in md_path.read_text()
+
+
+@pytest.fixture(scope="module")
+def averaged() -> gp.AveragedReplay:
+    return gp.averaged_replay(RULES)
+
+
+def test_averaged_replay_is_pinned(averaged: gp.AveragedReplay) -> None:
+    """Owner decision D-82 (2026-12-22, "average over 100 replays"): the shipped rules pass
+    on the mean over seeds 0 to 99; 43 of the 100 replays pass on their own."""
+    assert gp.REPLAY_RUNS == 100
+    assert averaged.rules_sha256 == RULES.rules_sha256()
+    assert (averaged.replays, averaged.first_seed, averaged.runs) == (100, 0, 100)
+    assert averaged.mean_detections == pytest.approx(81.46), averaged.mean_detections
+    assert averaged.mean_false_suspensions == pytest.approx(9.42)
+    assert averaged.mean_early_suspensions == pytest.approx(0.39)
+    assert averaged.seeds_passing == 43
+    assert averaged.retirement_checks == dict.fromkeys(CHECKS, True)
+    assert (averaged.passed, averaged.failed) == (True, [])
+    assert [r.seed for r in averaged.per_seed] == list(range(100))
+
+
+def test_averaged_replay_is_the_mean_of_single_replays() -> None:
+    rules = _rules({"seed": 7})
+    result = gp.averaged_replay(rules, replays=4, runs=10)
+    singles = [gp.replay(rules, runs=10, seed=s) for s in range(7, 11)]
+    assert [r.seed for r in result.per_seed] == [7, 8, 9, 10]
+    assert result.mean_detections == sum(r.detections for r in singles) / 4
+    assert result.mean_false_suspensions == sum(r.false_suspensions for r in singles) / 4
+    assert result.mean_early_suspensions == sum(r.early_suspensions for r in singles) / 4
+    assert result.seeds_passing == sum(r.passed for r in singles)
+    assert [r.detections for r in result.per_seed] == [r.detections for r in singles]
+
+
+def test_averaged_replay_judges_the_mean_not_each_seed(averaged: gp.AveragedReplay) -> None:
+    """Targets at the exact means pass (>= and <=); one more detection or one fewer false
+    suspension per replay fails."""
+    total_d = sum(r.detections for r in averaged.per_seed)
+    total_f = sum(r.false_suspensions for r in averaged.per_seed)
+    assert (total_d, total_f) == (8146, 942)
+    # integer targets: 81 passes, 82 fails; 10 passes, 9 fails
+    fail_d = gp.averaged_replay(_rules({"min_detections": 82}), replays=100)
+    assert fail_d.failed == ["mean detections 81.46 < 82 over 100 replays"]
+    fail_f = gp.averaged_replay(_rules({"max_false_suspensions": 9}), replays=100)
+    assert fail_f.failed == ["mean false suspensions 9.42 > 9 over 100 replays"]
+    assert not fail_d.passed and not fail_f.passed
+
+
+def test_averaged_replay_exact_boundary() -> None:
+    """The mean is compared as an exact integer sum. Seeds 0 and 1 with 20 runs: detections
+    17 and 14 (mean 15.5), false suspensions 5 and 1 (mean exactly 3)."""
+
+    def judged(**targets: int) -> list[str]:
+        return gp.averaged_replay(_rules({"runs": 20} | targets), replays=2).failed
+
+    probe = gp.averaged_replay(_rules({"runs": 20}), replays=2)
+    assert [(r.detections, r.false_suspensions) for r in probe.per_seed] == [(17, 5), (14, 1)]
+    assert judged(min_detections=15, max_false_suspensions=3) == []  # 3 == 3 passes
+    assert judged(min_detections=15, max_false_suspensions=2) == [
+        "mean false suspensions 3.00 > 2 over 2 replays"
+    ]
+    assert judged(min_detections=16, max_false_suspensions=3) == [
+        "mean detections 15.50 < 16 over 2 replays"
+    ]
+    # seed 1 alone misses 15 detections and seed 0 alone misses 3 false: only the mean counts
+    assert not probe.per_seed[1].detections >= 15 and not probe.per_seed[0].false_suspensions <= 3
+
+
+def test_averaged_replay_fails_on_a_retirement_check() -> None:
+    result = gp.averaged_replay(_rules(retirement={"max_suspensions": 3}), replays=2, runs=1)
+    assert "retirement check second_suspension failed" in result.failed
+    assert result.passed is False
+
+
+def test_averaged_replay_refuses_zero_replays() -> None:
+    with pytest.raises(ValueError, match="replays must be"):
+        gp.averaged_replay(RULES, replays=0)
+
+
+def test_write_averaged_replay(tmp_path: Path) -> None:
+    result = gp.averaged_replay(_rules(), replays=3, runs=2)
+    json_path, md_path = gp.write_replay(result, tmp_path / "out")
+    assert json_path.name == f"replay-{result.rules_sha256[:8]}.json"
+    assert json.loads(json_path.read_text()) == result.to_json()
+    text = md_path.read_text()
+    assert "Replays: 3 (seeds 0 to 2)" in text and "| 2 |" in text
 
 
 @pytest.mark.slow
@@ -268,5 +350,5 @@ def test_write_replay(tmp_path: Path) -> None:
 )
 def test_replay_100_runs_under_60s() -> None:
     start = time.monotonic()
-    gp.replay(RULES, runs=100)
+    gp.averaged_replay(RULES)  # 100 replays of 100 runs
     assert time.monotonic() - start < 60

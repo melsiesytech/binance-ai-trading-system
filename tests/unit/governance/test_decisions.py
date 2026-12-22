@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -116,6 +117,69 @@ def test_cusum_shortfall_is_the_recursion(r: list[float], bar: float) -> None:
         s = max(0.0, s + (bar - x))
         assert s >= 0.0
     assert gd.cusum_shortfall(r, bar) == s
+
+
+@pytest.mark.parametrize(
+    ("r", "from_n", "expected"),
+    [
+        ([], 1, 0.0),
+        ([-1.0] * 3, 5, 0.0),  # fewer trades than from_n: nothing judged
+        ([-1.0] * 5, 5, 5.0),
+        ([-1.0] * 5 + [2.0, 2.0], 5, 5.0),  # crossed, then recovered: the peak counts
+        ([-1.0] * 5 + [2.0, 2.0], 7, 1.0),  # the peak before from_n does not count
+        ([-1.0, -1.0, 2.0, -1.0], 2, 2.0),
+    ],
+)
+def test_max_shortfall_hand_cases(r: list[float], from_n: int, expected: float) -> None:
+    assert gd.max_shortfall(r, 0.0, from_n) == expected
+
+
+@settings(max_examples=50, deadline=None)
+@given(st.lists(st.floats(-5, 5), max_size=40), st.floats(-1, 1), st.integers(1, 45))
+def test_max_shortfall_is_the_highest_prefix_tally(r: list[float], bar: float, n: int) -> None:
+    prefixes = [gd.cusum_shortfall(r[:i], bar) for i in range(n, len(r) + 1)]
+    assert gd.max_shortfall(r, bar, n) == max(prefixes, default=0.0)
+
+
+def test_cross_then_recover_still_suspends() -> None:
+    """D-82 first crossing: a tally that crossed the threshold and came back below it before
+    the job ran still suspends, as the replay judges it."""
+    rule = _exact()  # threshold exactly 20 R
+    crossed = [-1.0] * 21 + [2.0] * 5  # tally 21 after trade 21, then 11
+    assert gd.cusum_shortfall(crossed, 0.0) == 11.0
+    (check,) = _suspend(crossed, EXACT, rules=[rule])
+    assert check.rule == "suspend.expectancy"
+    assert (check.metrics["cusum_r"], check.metrics["trades"]) == (21.0, 26)
+    assert "the highest since dry-run trade 20" in check.reason
+
+
+def test_live_check_equals_the_replay_first_crossing() -> None:
+    """Judged once at the end, the live check fires iff a per-trade loop (the replay's
+    definition) would have fired at some trade count."""
+    rule = _exact()
+    rng = random.Random(4)  # noqa: S311 - a reproducible test sequence
+    for _ in range(200):
+        path = [rng.choice([2.0, -1.0, -1.0]) for _ in range(rng.randint(1, 60))]
+        any_prefix = any(_suspend(path[:n], EXACT, rules=[rule]) for n in range(1, len(path) + 1))
+        assert bool(_suspend(path, EXACT, rules=[rule])) is any_prefix
+
+
+# A realistic one-slot reference: 2 R / -1 R trades with 40 % wins (edge 0.2 R, as the replay)
+REALISTIC = [2.0] * 12 + [-1.0] * 18
+
+
+def test_twenty_straight_losses_do_not_suspend_with_shipped_values() -> None:
+    """D-82: on a pure losing streak the risk engine's drawdown breaker (max drawdown 5 % at
+    0.25 % risk per trade: about 21 losses of 1 R) halts trading first; suspension is the
+    slower guard. With the shipped threshold (15.5 x SD) and this reference the threshold is
+    about 23.2 R, so 20 losses of -1 R (tally 20) do not suspend and 24 do."""
+    assert RULES.suspension.threshold_sd == Decimal("15.5")
+    threshold = 15.5 * gd.reference_sigma(REALISTIC)
+    assert 23.0 < threshold < 23.3
+    assert _suspend([-1.0] * 20, REALISTIC) == []
+    assert _suspend([-1.0] * 23, REALISTIC) == []
+    (check,) = _suspend([-1.0] * 24, REALISTIC)
+    assert check.rule == "suspend.expectancy"
 
 
 def test_reference_sigma_is_sample_sd() -> None:

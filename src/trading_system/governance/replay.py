@@ -4,12 +4,20 @@ A decaying strategy must be suspended within a stated number of trades and a sta
 rarely. Trades are ``win_r`` or ``loss_r`` with the probability that gives the wanted edge.
 One reference of one-slot trades is shared by every run; run ``i`` draws one series of
 uniforms, which makes both its stable and its decaying path. The suspension rule is the
-CUSUM shortfall rule of ``decisions.suspension_checks`` (D-82), judged after every trade as
-the ops job does: the reference check and the threshold come from the same decision
-functions, and the tally is the same recursion as ``decisions.cusum_shortfall``, computed for
-all runs at once (the tests hold it equal to the per-trade loop). Retirement and
-reinstatement are fixed timelines through the decision functions. Pure: no ledger, no
-market data; only ``write_replay`` touches the disk."""
+CUSUM shortfall rule of ``decisions.suspension_checks`` (D-82): a run is suspended at the
+first trade count from ``min_dry_run_trades`` on at which the tally is above the threshold,
+which is when the ops job's check fires (it judges the highest tally since
+``min_dry_run_trades``, ``decisions.max_shortfall``, so a missed run of the job changes
+nothing). The reference check and the threshold come from the same decision functions, and
+the tally is the same recursion as ``decisions.cusum_shortfall``, computed for all runs at
+once (the tests hold it equal to the per-trade loop). Retirement and reinstatement are fixed
+timelines through the decision functions.
+
+The rules are judged on ``averaged_replay`` (owner decision D-82, 2026-12-22, "average over
+100 replays"): ``REPLAY_RUNS`` independent replays, seeds ``replay.seed`` to
+``replay.seed + REPLAY_RUNS - 1``, pass iff the mean detections reach ``min_detections`` and
+the mean false suspensions stay at or below ``max_false_suspensions`` (and every retirement
+check passes). Pure: no ledger, no market data; only ``write_replay`` touches the disk."""
 
 from __future__ import annotations
 
@@ -30,6 +38,11 @@ from trading_system.governance.rules import GovernanceRules, SuspensionRule
 _Floats = npt.NDArray[np.float64]
 _T0 = datetime(2000, 1, 3, tzinfo=UTC)  # any Monday: the timelines only use differences
 _REFERENCE_STREAM = 2**32 - 1  # the reference's rng stream; no run index reaches it
+# Owner decision D-82 (2026-12-22): the replay is judged on the mean over this many
+# independent replays (seeds replay.seed, replay.seed + 1, ...). A code constant, not a rule
+# value: governance.yaml has no key for it, so a change of it needs a governance code version
+# bump (rules.GOVERNANCE_CODE_VERSION), which voids any signature.
+REPLAY_RUNS = 100
 
 
 @dataclass(frozen=True)
@@ -75,7 +88,8 @@ def _first_suspensions(
     rule: SuspensionRule, reference: Sequence[float], paths: _Floats
 ) -> list[int | None]:
     """For each row, the first trade count at which ``decisions.suspension_checks`` fires (no
-    parity check; the trades are finite), or None."""
+    parity check; the trades are finite): the first count from ``min_dry_run_trades`` on
+    whose tally is above the threshold, or None."""
     if decisions.reference_problem(reference, [rule]) is not None:
         return [1] * paths.shape[0]  # no usable reference: suspended at once
     threshold = decisions.shortfall_threshold(rule, decisions.reference_sigma(reference))
@@ -201,6 +215,96 @@ def replay(
     )
 
 
+@dataclass(frozen=True)
+class SeedResult:
+    """One replay's counts within an averaged replay."""
+
+    seed: int
+    detections: int
+    early_suspensions: int
+    false_suspensions: int
+    passed: bool
+
+
+@dataclass(frozen=True)
+class AveragedReplay:
+    """The replay as the rules are judged (owner decision D-82): ``replays`` replays of
+    ``runs`` runs each, seeds ``first_seed`` on. ``seeds_passing`` counts the replays that
+    pass on their own; it is reported, not judged."""
+
+    rules_sha256: str
+    replays: int
+    first_seed: int
+    runs: int
+    trades_per_run: int
+    mean_detections: float
+    mean_false_suspensions: float
+    mean_early_suspensions: float
+    seeds_passing: int
+    retirement_checks: dict[str, bool]
+    per_seed: list[SeedResult]
+    passed: bool
+    failed: list[str]
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def averaged_replay(
+    rules: GovernanceRules, *, replays: int = REPLAY_RUNS, runs: int | None = None
+) -> AveragedReplay:
+    """``replays`` replays of ``rules`` with seeds ``replay.seed`` to
+    ``replay.seed + replays - 1``, each exactly ``replay(rules, runs=runs, seed=s)``. Passes
+    iff the mean detections are at least ``min_detections``, the mean false suspensions at
+    most ``max_false_suspensions`` and every retirement check passes. The means are compared
+    as exact integer sums (``sum >= target x replays``), so no rounding decides."""
+    if replays < 1:
+        raise ValueError(f"replays must be at least 1: {replays}")
+    target = rules.replay
+    first = target.seed
+    results = [replay(rules, runs=runs, seed=first + k) for k in range(replays)]
+    per_seed = [
+        SeedResult(r.seed, r.detections, r.early_suspensions, r.false_suspensions, r.passed)
+        for r in results
+    ]
+    detections = sum(r.detections for r in results)
+    false = sum(r.false_suspensions for r in results)
+    early = sum(r.early_suspensions for r in results)
+    # fixed timelines, the same in every replay; a check passes only if it passed in all
+    checks = {
+        name: all(r.retirement_checks[name] for r in results)
+        for name in results[0].retirement_checks
+    }
+
+    failed: list[str] = []
+    if detections < target.min_detections * replays:
+        failed.append(
+            f"mean detections {detections / replays:.2f} < {target.min_detections} "
+            f"over {replays} replays"
+        )
+    if false > target.max_false_suspensions * replays:
+        failed.append(
+            f"mean false suspensions {false / replays:.2f} > {target.max_false_suspensions} "
+            f"over {replays} replays"
+        )
+    failed += [f"retirement check {name} failed" for name, ok in checks.items() if not ok]
+    return AveragedReplay(
+        rules_sha256=rules.rules_sha256(),
+        replays=replays,
+        first_seed=first,
+        runs=results[0].runs,
+        trades_per_run=results[0].trades_per_run,
+        mean_detections=detections / replays,
+        mean_false_suspensions=false / replays,
+        mean_early_suspensions=early / replays,
+        seeds_passing=sum(r.passed for r in results),
+        retirement_checks=checks,
+        per_seed=per_seed,
+        passed=not failed,
+        failed=failed,
+    )
+
+
 def _markdown(result: ReplayResult) -> str:
     lines = [
         "# Governance replay",
@@ -227,11 +331,49 @@ def _markdown(result: ReplayResult) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_replay(result: ReplayResult, out_dir: Path) -> tuple[Path, Path]:
-    """``replay-<first 8 of the rules hash>.json`` and ``.md`` in ``out_dir``."""
+def _averaged_markdown(result: AveragedReplay) -> str:
+    lines = [
+        "# Governance replay (averaged)",
+        "",
+        "Synthetic trades; this tests the suspension and retirement rules, not any strategy.",
+        "Judged on the mean over the replays (owner decision D-82).",
+        "",
+        f"- Result: {'PASS' if result.passed else 'FAIL'}",
+        f"- Rules hash: `{result.rules_sha256}`",
+        f"- Replays: {result.replays} (seeds {result.first_seed} to "
+        f"{result.first_seed + result.replays - 1}), runs per replay: {result.runs}, "
+        f"trades per run: {result.trades_per_run}",
+        f"- Mean decaying runs suspended in time: {result.mean_detections}",
+        f"- Mean decaying runs suspended before the decay: {result.mean_early_suspensions}",
+        f"- Mean stable runs suspended: {result.mean_false_suspensions}",
+        f"- Replays passing on their own: {result.seeds_passing} of {result.replays}",
+        "",
+        "## Retirement checks",
+        "",
+    ]
+    lines += [
+        f"- {name}: {'pass' if ok else 'FAIL'}" for name, ok in result.retirement_checks.items()
+    ]
+    if result.failed:
+        lines += ["", "## Missed", ""] + [f"- {miss}" for miss in result.failed]
+    lines += ["", "## Per seed", "", "| seed | detections | early | false | passed |"]
+    lines += ["|---|---|---|---|---|"] + [
+        f"| {r.seed} | {r.detections} | {r.early_suspensions} | {r.false_suspensions} | "
+        f"{'yes' if r.passed else 'no'} |"
+        for r in result.per_seed
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def write_replay(result: ReplayResult | AveragedReplay, out_dir: Path) -> tuple[Path, Path]:
+    """``replay-<first 8 of the rules hash>.json`` and ``.md`` in ``out_dir`` for the
+    averaged replay; ``replay-<hash8>-seed<seed>`` for a single one."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"replay-{result.rules_sha256[:8]}"
+    if isinstance(result, AveragedReplay):
+        stem, text = f"replay-{result.rules_sha256[:8]}", _averaged_markdown(result)
+    else:
+        stem, text = f"replay-{result.rules_sha256[:8]}-seed{result.seed}", _markdown(result)
     json_path, md_path = out_dir / f"{stem}.json", out_dir / f"{stem}.md"
     json_path.write_text(json.dumps(result.to_json(), indent=2, sort_keys=True) + "\n")
-    md_path.write_text(_markdown(result))
+    md_path.write_text(text)
     return json_path, md_path

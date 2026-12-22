@@ -24,6 +24,7 @@ from trading_system.domain.types import PAIR_RE, Record, UtcDatetime
 from trading_system.domain.versions import SemVer, Sha256Hex, Slug
 
 ModelUse = Literal["trade_filter"]
+FILTER_EVENT = "model.filter"  # SystemEvent kind: one ACTIVE-filter application per candle
 Rung = Literal["linear", "gbt"]
 RUNGS: tuple[str, ...] = ("rules", "linear", "gbt")  # lowest first
 _MODEL_RUNGS = frozenset(RUNGS[1:])
@@ -128,8 +129,12 @@ class ModelAdoption(Record):
         rungs = set(self.model_version_ids)
         if not rungs or not rungs <= _MODEL_RUNGS:
             raise ValueError(f"model_version_ids keys must be rungs above rules: {sorted(rungs)}")
-        for value in self.model_version_ids.values():
-            uuid.UUID(value)
+        ids = list(self.model_version_ids.values())
+        for value in ids:
+            if not isinstance(value, str) or str(uuid.UUID(value)) != value:
+                raise ValueError(f"model_version_ids must be canonical UUID strings: {value!r}")
+        if len(set(ids)) != len(ids):
+            raise ValueError("model_version_ids must name a different model for each rung")
         if not self.folds:
             raise ValueError("an adoption needs at least one fold")
         previous_end = self.data_from
@@ -148,6 +153,8 @@ class ModelAdoption(Record):
             previous_end = end
             if train_to > start - timedelta(hours=self.embargo_hours):
                 raise ValueError(f"fold {number}: train_to is inside the embargo before test_from")
+            if not isinstance(fold["trades"], list):
+                raise ValueError(f"fold {number}: trades must be a list")
             for trade in fold["trades"]:
                 self._check_trade(trade, start, rungs)
         if self.trades_sha256 != folds_digest(self.folds):

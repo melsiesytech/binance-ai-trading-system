@@ -50,6 +50,19 @@ def cusum_shortfall(r: Sequence[float], bar_r: float) -> float:
     return tally
 
 
+def max_shortfall(r: Sequence[float], bar_r: float, from_n: int) -> float:
+    """The largest tally ``S_i`` over ``i`` from ``from_n`` to ``len(r)`` (D-82): the rule
+    suspends at the first crossing, so a tally that crossed the threshold and then recovered
+    still suspends, exactly as the replay judges it. Same operations as
+    ``cusum_shortfall``; 0.0 when ``r`` has fewer than ``from_n`` trades."""
+    tally, peak = 0.0, 0.0
+    for i, value in enumerate(r, start=1):
+        tally = max(0.0, tally + (bar_r - value))
+        if i >= from_n:
+            peak = max(peak, tally)
+    return peak
+
+
 def reference_sigma(reference_r: Sequence[float]) -> float:
     """The sample standard deviation (ddof 1) of the reference's trade R; NaN for fewer than
     two trades, inf if it overflows."""
@@ -153,16 +166,17 @@ def _expectancy_check(
     for rule in rules:
         if n < rule.min_dry_run_trades:
             continue
-        tally = cusum_shortfall(dry_run_r, float(rule.bar_r))
+        tally = max_shortfall(dry_run_r, float(rule.bar_r), rule.min_dry_run_trades)
         threshold = shortfall_threshold(rule, sigma)
         if tally > threshold:
             mean = float(np.mean(dry_run_r))
             return Check(
                 True,
                 "suspend.expectancy",
-                f"shortfall tally {tally:.4f} R against {rule.bar_r} R over {n} dry-run trades "
-                f"is above {threshold:.4f} R ({rule.threshold_sd} x the one-slot simulation's "
-                f"trade SD {sigma:.4f} R); mean {mean:.4f} R",
+                f"shortfall tally {tally:.4f} R against {rule.bar_r} R (the highest since dry-run "
+                f"trade {rule.min_dry_run_trades}, over {n} dry-run trades) is above "
+                f"{threshold:.4f} R ({rule.threshold_sd} x the one-slot simulation's trade SD "
+                f"{sigma:.4f} R); mean {mean:.4f} R",
                 {
                     "trades": n,
                     "expectancy_r": mean,

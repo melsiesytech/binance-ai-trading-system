@@ -40,7 +40,7 @@ from trading_system.governance import owner, signing
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
 from trading_system.governance.adoption import AdoptionCalibration
-from trading_system.governance.replay import ReplayResult
+from trading_system.governance.replay import REPLAY_RUNS, AveragedReplay
 from trading_system.governance.states import TransitionRefused, apply_transition
 from trading_system.integrations.freqtrade.guard import load_allowlist
 from trading_system.intelligence.evaluation.trades import TradeOutcome
@@ -308,18 +308,19 @@ def test_unsigned_no_forward_transition(ledger: Ledger, paths: gov.GovernancePat
     assert "governance rules not signed" in job.summary
 
 
-def _passing_replay(rules: gr.GovernanceRules) -> ReplayResult:
-    return ReplayResult(
+def _passing_replay(rules: gr.GovernanceRules) -> AveragedReplay:
+    return AveragedReplay(
         rules_sha256=rules.rules_sha256(),
+        replays=REPLAY_RUNS,
+        first_seed=rules.replay.seed,
         runs=rules.replay.runs,
-        seed=rules.replay.seed,
         trades_per_run=312,
-        detections=rules.replay.runs,
-        early_suspensions=0,
-        false_suspensions=0,
-        median_trades_to_suspend=40.0,
-        p80_trades_to_suspend=60.0,
+        mean_detections=float(rules.replay.runs),
+        mean_false_suspensions=0.0,
+        mean_early_suspensions=0.0,
+        seeds_passing=REPLAY_RUNS,
         retirement_checks={"suspended_twice": True, "suspended_days": True},
+        per_seed=[],
         passed=True,
         failed=[],
     )
@@ -336,7 +337,7 @@ def test_signed_but_gate_unsigned_still_frozen(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(rb, "replay", _passing_replay)
+    monkeypatch.setattr(rb, "averaged_replay", _passing_replay)
     monkeypatch.setattr(rb, "calibrate_adoption", _passing_adoption)
     gate_path = config_dir / "intelligence/gate.yaml"
     gate = load_gate(gate_path)
@@ -1314,6 +1315,7 @@ def test_owner_promotion_refused_when_paper_appears_before_write(
             stamp=STAMP,
             allowlist=ALLOW,
             cell_params=CELLS,
+            min_reference_trades=30,
         )
     assert current(ledger).status is StrategyStatus.CONFIRMED
 
@@ -1450,3 +1452,38 @@ def test_owner_promote_cli_needs_the_governance_signature(
     assert json.loads(capsys.readouterr().out)["status"] == "PAPER"
     change = ledger.latest(StrategyTransition, strategy_key=KEY)
     assert change is not None and change.rule == "owner.promote" and change.rules_signed
+
+
+def test_failed_model_retirement_alerted_once_per_repeat_window(
+    ledger: Ledger, paths: gov.GovernancePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retirement of an ACTIVE model that keeps failing is a persisting condition
+    (``governance.model.<key>``) that the ops Alerter de-duplicates, not a new critical alert
+    every hour; it resolves once the retirement is written."""
+    from trading_system.governance import models as gm
+    from trading_system.ops.alerts import Alert, Alerter
+
+    key = gm.model_condition(KEY)
+    detail: list[str | None] = ["ACTIVE model m 1.0.0 should be RETIRED (x) but ..."]
+
+    def models(*_a: Any, **_k: Any) -> gm.ModelRun:
+        failing = detail[0] is not None
+        return gm.ModelRun([], [], [], failing, {key: detail[0]})
+
+    monkeypatch.setattr(gov, "run_models", models)
+    sent: list[Alert] = []
+
+    class Sink:
+        def send(self, alert: Alert) -> bool:
+            sent.append(alert)
+            return True
+
+    alerter = Alerter(Sink(), repeat_after=timedelta(hours=6))
+    job = gov.governance_job(ledger, lambda: [KEY], paths, observe=alerter.observe)
+    for hour in range(1, 4):  # three hourly runs: one critical alert
+        result = job(T0 + hour * H)
+        assert not result.ok and result.alerts == []
+    assert [(a.level, a.key) for a in sent if a.key == key] == [("critical", key)]
+    detail[0] = None  # written now
+    assert job(T0 + 4 * H).ok
+    assert [a.level for a in sent if a.key == key] == ["critical", "info"]  # resolved

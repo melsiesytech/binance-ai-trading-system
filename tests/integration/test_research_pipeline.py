@@ -789,6 +789,7 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
         stamp=STAMP,
         allowlist=["BTC/USDT"],
         cell_params=CellParams(Decimal("0.95"), 30),
+        min_reference_trades=30,
     )
     ev = src.current_evidence(t + timedelta(seconds=3))
     assert [e.strategy_key for e in ev.entries] == ["trend-pullback"]

@@ -83,9 +83,9 @@ Automatic when the evidence gate passes, recomputed from raw trades. All must ho
 Automatic. Any one reason is enough.
 
 - 20 — expectancy is judged once there are at least 20 dry-run trades — 6.5: fewer trades are too noisy to judge (`governance.suspension.min_dry_run_trades`)
-- cusum — the expectancy rule is a cusum shortfall tally: after every dry-run trade since the strategy entered PAPER, the tally adds the bar minus the trade's R and never goes below zero, so wins before a decay are not banked against the losses after it — owner decision D-82 (2026-12-22, redesign): replaces the spec 6.5 percentile rule, which missed both replay targets; a cumulative mean dilutes a decay with the good trades before it (`governance.suspension.method`)
+- cusum — the expectancy rule is a cusum shortfall tally: after every dry-run trade since the strategy entered PAPER, the tally adds the bar minus the trade's R and never goes below zero, so wins before a decay are not banked against the losses after it; the highest tally since the minimum dry-run trades is judged, so a crossing suspends even if later wins bring the tally down before the job runs — owner decision D-82 (2026-12-22, redesign): replaces the spec 6.5 percentile rule, which missed both replay targets; a cumulative mean dilutes a decay with the good trades before it (`governance.suspension.method`)
 - 0 — each dry-run trade is scored against 0 R — recommendation (D-82): break-even lies between a healthy and a decayed edge whatever the reference's luck; a decay to about 0 R is rarely caught (`governance.suspension.bar_r`)
-- 15.5 — suspend when the tally is above 15.5 x the standard deviation of the one-slot simulation's trade R (equal does not suspend) — recommendation (D-82): the strategy's own simulation sets the scale; tuned on the replay, where it meets both targets in about 43 of 100 seeds (`governance.suspension.threshold_sd`)
+- 15.5 — suspend when the tally is above 15.5 x the standard deviation of the one-slot simulation's trade R (equal does not suspend) — recommendation (D-82): the strategy's own simulation sets the scale; tuned on the replay, where it meets both targets on average over 100 replays (mean 81.46 detections, 9.42 false suspensions; 43 of 100 seeds pass on their own) (`governance.suspension.threshold_sd`)
 - 30 — a one-slot reference with fewer than 30 trades, or a trade R standard deviation that is not above 0, counts as no usable reference and suspends — recommendation (D-82): fail closed; a short reference gives no stable scale (`governance.suspension.min_reference_trades`)
 - Also suspended: on a data failure, on a parity check that fails after entry (same parity values as above), and without a usable one-slot reference (none, non-finite R, too few trades, or no spread).
 - Suspension compares with the newest one-slot reference, whatever engine or pair set computed it.
@@ -117,8 +117,8 @@ Automatic on either limit. It is final for that spec.
 
 What the replay of synthetic trades must show before the rules can be signed.
 
-- 100 — the replay has 100 decaying and 100 stable runs — 6.5: the rules are tested before they are signed (`governance.replay.runs`)
-- 0 — the replay seed is 0 — 6.5: the replay is reproducible (`governance.replay.seed`)
+- 100 — each replay has 100 decaying and 100 stable runs — 6.5: the rules are tested before they are signed (`governance.replay.runs`)
+- 0 — the 100 replays use seed 0 and the 99 seeds after it — 6.5: the replay is reproducible (`governance.replay.seed`)
 - 2 — each run covers 2 years — assumption: long enough to show a decay (`governance.replay.years`)
 - 3 — each run has 3 trades per week — assumption: the trading frequency of one slot (`governance.replay.trades_per_week`)
 - 2 — a winning trade is 2 R — assumption: a fixed win size (`governance.replay.win_r`)
@@ -127,8 +127,9 @@ What the replay of synthetic trades must show before the rules can be signed.
 - -0.25 — a decayed strategy has a true edge of -0.25 R — assumption: a decay worth catching (`governance.replay.decayed_edge_r`)
 - 60 — the decay starts after 60 trades — assumption: the strategy works for a while first (`governance.replay.decay_after_trades`)
 - 100 — a decay is detected if suspension follows within 100 trades — 6.5: late detection costs money (`governance.replay.max_trades_to_suspend`)
-- 80 — at least 80 decaying runs are detected — 6.5: the suspension rule must catch decay (`governance.replay.min_detections`)
-- 10 — at most 10 stable runs are suspended — 6.5: the suspension rule must not stop strategies that work (`governance.replay.max_false_suspensions`)
+- 80 — on average over the replays, at least 80 decaying runs are detected — 6.5: the suspension rule must catch decay (`governance.replay.min_detections`)
+- 10 — on average over the replays, at most 10 stable runs are suspended — 6.5: the suspension rule must not stop strategies that work (`governance.replay.max_false_suspensions`)
+- Owner decision D-82 (2026-12-22): the rules are judged on the mean over 100 independent replays (code constant REPLAY_RUNS, part of the governance code version), not on one seed; the mean detections must reach the detection target and the mean false suspensions stay within the false target, and every retirement check must pass.
 
 ## Regime cells (6.6)
 
@@ -186,9 +187,11 @@ A calibration counts only for risk max_drawdown 0.05 and risk_per_trade 0.0025.
 
 ### governance_replay: passing
 
-- decaying runs suspended in time: 82 of 100
-- stable runs suspended: 10 of 100
-- decaying runs suspended before the decay: 1
+- replays: 100 (seeds 0 to 99) of 100 runs each
+- mean decaying runs suspended in time: 81.46 of 100
+- mean stable runs suspended: 9.42 of 100
+- mean decaying runs suspended before the decay: 0.39
+- replays passing on their own: 43 of 100
 - retirement check ninety_days: pass
 - retirement check second_suspension: pass
 - retirement check forward_not_holdout: pass

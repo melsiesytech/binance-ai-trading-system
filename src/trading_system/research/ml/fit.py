@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
-import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -14,17 +13,9 @@ from typing import Any
 import numpy as np
 
 from trading_system.models.artefact import ArtefactDoc, GbtSpec, LinearSpec, Tree, TreeNode
-from trading_system.research.ml.config import GbtConfig
+from trading_system.research.ml.config import GbtConfig, ModelTrainingConfig
 
 _PACKAGE = Path(__file__).resolve().parents[2]  # src/trading_system
-
-
-def _models_yaml() -> Path:
-    """``config/research/models.yaml``, found as the grammar library finds config/."""
-    config = Path(os.environ.get("TRADING_SYSTEM_CONFIG_DIR", "/freqtrade/config"))
-    if not config.is_dir():
-        config = Path(__file__).resolve().parents[4] / "config"
-    return config / "research" / "models.yaml"
 
 
 def lightgbm_version() -> str:
@@ -34,10 +25,11 @@ def lightgbm_version() -> str:
         return "absent"
 
 
-def ml_code_hash() -> str:
+def ml_code_hash(cfg: ModelTrainingConfig) -> str:
     """sha256 over the code and settings a trained model depends on: ``research/ml/*.py``,
-    ``models/inputs.py``, ``models/artefact.py``, the ``lightgbm`` version and
-    ``models.yaml``."""
+    ``models/inputs.py``, ``models/artefact.py``, the ``lightgbm`` version and the training
+    settings the ladder actually loaded (``cfg``, as canonical JSON; not whatever file an
+    environment variable points to)."""
     digest = hashlib.sha256()
     sources = sorted((_PACKAGE / "research" / "ml").glob("*.py"))
     sources += [_PACKAGE / "models" / "inputs.py", _PACKAGE / "models" / "artefact.py"]
@@ -45,7 +37,7 @@ def ml_code_hash() -> str:
         digest.update(path.relative_to(_PACKAGE).as_posix().encode() + b"\0")
         digest.update(path.read_bytes() + b"\0")
     digest.update(f"lightgbm {lightgbm_version()}\0".encode())
-    digest.update(_models_yaml().read_bytes())
+    digest.update(cfg.model_dump_json().encode())
     return digest.hexdigest()
 
 

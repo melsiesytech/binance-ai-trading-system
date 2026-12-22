@@ -452,7 +452,12 @@ def test_status_read_failure_is_handled_per_model(
 
     monkeypatch.setattr(gm, "model_status", flaky)
     out = run(ledger, models_dir, [], NOW + H)
-    assert [a.level for a in out.alerts] == ["critical"]
+    condition = out.conditions[gm.model_condition(KEY)]
+    if persistent:  # the retirement was not written: a persisting condition, not an alert
+        assert out.alerts == []
+        assert condition is not None and "should be RETIRED" in condition
+    else:
+        assert [a.level for a in out.alerts] == ["critical"] and condition is None
     assert any("status unreadable" in n for n in out.notes)
     # the other model was still taken care of
     assert any(t.model_version_id != active for t in out.transitions) or any(
@@ -484,6 +489,34 @@ def test_status_read_failure_keeps_a_research_model(
     assert out.transitions == [] and out.alerts == [] and not out.failed
     assert any("status unreadable" in n for n in out.notes)
     assert status(ledger, built, "linear") is S.RESEARCH
+
+
+def test_failed_active_retirement_is_a_persisting_condition(
+    ledger: Ledger, models_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retirement of an ACTIVE model that cannot be written is a condition (de-duplicated
+    by the ops Alerter), not a new critical alert every run; it is ok once written."""
+    built = ladder(ledger, models_dir)
+    row = ledger.record(transition(strategy(ledger), StrategyStatus.PAPER, NOW - H))
+    move(ledger, built, "linear", S.RESEARCH, S.CANDIDATE, S.VALIDATED, S.ACTIVE)
+    ledger.record(transition(row, StrategyStatus.SUSPENDED, NOW))
+    real = gm.apply_model_transition
+
+    def refused(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("ledger refused the write")
+
+    monkeypatch.setattr(gm, "apply_model_transition", refused)
+    for hour in (1, 2):
+        out = run(ledger, models_dir, FROZEN, NOW + hour * H)
+        assert out.failed and out.alerts == []
+        detail = out.conditions[gm.model_condition(KEY)]
+        assert detail is not None and "should be RETIRED (model.retire.suspended)" in detail
+        assert status(ledger, built, "linear") is S.ACTIVE
+    monkeypatch.setattr(gm, "apply_model_transition", real)
+    out = run(ledger, models_dir, FROZEN, NOW + 3 * H)
+    assert not out.failed and out.conditions == {gm.model_condition(KEY): None}
+    assert [a.level for a in out.alerts] == ["critical"]  # the retirement itself, once
+    assert status(ledger, built, "linear") is S.RETIRED
 
 
 # --- forward steps ----------------------------------------------------------------------------

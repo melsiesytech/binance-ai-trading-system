@@ -50,7 +50,6 @@ from trading_system.research.screener.trials import (
 from trading_system.research.universe.select import pair_name
 from trading_system.strategies.base import StrategySpec
 
-MIN_REFERENCE_TRADES = 20
 MAX_DATA_LAG = timedelta(days=1)
 """How far before ``end`` a checked pair's last stored candle may open, and the longest step
 between two BTC candle opens inside the range."""
@@ -146,8 +145,11 @@ def one_slot_reference(
     min_quote_volume_24h: float,
     fundamentals: FundamentalsView | None,
     now: datetime,
+    min_trades: int,
 ) -> GovernanceEvidence:
-    """The one-slot trades closed within ``[start, end)``; refused with fewer than 20."""
+    """The one-slot trades closed within ``[start, end)``; refused with fewer than
+    ``min_trades``, the governance rules' ``suspension.min_reference_trades`` (D-76): a
+    shorter reference would suspend the strategy at once."""
     check_screenable(strategy)
     check_reference_range(ledger, start, end, now)
     pairs = _pairs(bases)
@@ -164,10 +166,8 @@ def one_slot_reference(
     )
     simulated = len(trades)
     trades = [t for t in trades if t.exit_reason != "end_of_range"]
-    if len(trades) < MIN_REFERENCE_TRADES:
-        raise EvidenceRefused(
-            f"reference has {len(trades)} trades; at least {MIN_REFERENCE_TRADES} needed"
-        )
+    if len(trades) < min_trades:
+        raise EvidenceRefused(f"reference has {len(trades)} trades; at least {min_trades} needed")
     return _record(
         ledger,
         "one_slot_reference",

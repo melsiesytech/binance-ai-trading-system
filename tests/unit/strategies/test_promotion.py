@@ -182,8 +182,8 @@ def parity(ledger: Ledger, spec: str) -> None:
 
 
 def reference(ledger: Ledger, spec: str) -> GovernanceEvidence:
-    """A one-slot reference on record for ``spec``."""
-    trades = [{"pair": "BTC/USDT", "closed": T0.isoformat(), "r": 1.0}]
+    """A one-slot reference on record for ``spec``: 30 trades, the rules' minimum."""
+    trades = [{"pair": "BTC/USDT", "closed": T0.isoformat(), "r": 1.0}] * 30
     return ledger.record(
         GovernanceEvidence(
             recorded_at=T0,
@@ -217,6 +217,7 @@ def refusals(r: dict[str, Any], ledger: Ledger, cfg: GateConfig = SIGNED, **kw: 
         kw.get("risk_per_trade", RISK_PER_TRADE),
         allowlist=kw.get("allowlist", ALLOW),
         cell_params=kw.get("cell_params", CELLS),
+        min_reference_trades=kw.get("min_reference_trades", 30),
     )
 
 
@@ -421,7 +422,11 @@ def test_report_without_cells_refused(ledger: Ledger) -> None:
     old = _without(_rows(400, IN_SAMPLE_START), "regime", "volatility")
     unlabelled = [{**row, "regime": "UNKNOWN"} for row in _rows(400, IN_SAMPLE_START)]
     for stressed in (old, unlabelled, []):
-        assert NO_CELLS in refusals(report(trades_r__stressed=stressed), ledger)
+        reasons = refusals(report(trades_r__stressed=stressed), ledger)
+        (no_cells,) = [r for r in reasons if r.startswith(NO_CELLS)]
+        # the underlying error is named, so the owner knows what to fix
+        assert no_cells.startswith(f"{NO_CELLS}: ") and len(no_cells) > len(NO_CELLS) + 2
+        assert len(no_cells) <= 500
 
 
 def test_rules_without_regime_cells_refused(ledger: Ledger) -> None:

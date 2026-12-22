@@ -62,6 +62,7 @@ from trading_system.governance.decisions import (
     Check,
     confirm_check,
     cusum_shortfall,
+    max_shortfall,
     may_reinstate,
     reference_problem,
     reference_sigma,
@@ -404,8 +405,9 @@ class _Run:
     def shortfall(
         self, checks: list[Check], dry_run_r: list[float], reference_r: list[float] | None
     ) -> dict[str, float | None]:
-        """The shortfall tally, its threshold and the reference SD: those of the expectancy
-        check if it fired, otherwise of the first rule set; None where they cannot be
+        """The highest shortfall tally since ``min_dry_run_trades`` (D-82; with fewer trades,
+        the tally so far), its threshold and the reference SD: those of the expectancy check
+        if it fired, otherwise of the first rule set; None where they cannot be
         computed (no usable reference, or non-finite trades)."""
         keys = ("cusum_r", "threshold_r", "sigma_ref")
         for c in checks:
@@ -415,8 +417,14 @@ class _Run:
         if reference_r is None or reference_problem(reference_r, rules) is not None:
             return dict.fromkeys(keys)
         rule, sigma = rules[0], reference_sigma(reference_r)
+        bar = float(rule.bar_r)
+        tally = (  # before min_dry_run_trades nothing is judged: the tally so far
+            cusum_shortfall(dry_run_r, bar)
+            if len(dry_run_r) < rule.min_dry_run_trades
+            else max_shortfall(dry_run_r, bar, rule.min_dry_run_trades)
+        )
         return {
-            "cusum_r": _finite(cusum_shortfall(dry_run_r, float(rule.bar_r))),
+            "cusum_r": _finite(tally),
             "threshold_r": _finite(shortfall_threshold(rule, sigma)),
             "sigma_ref": _finite(sigma),
         }
@@ -516,6 +524,8 @@ class _Run:
         rules = self.state.current
         section = None if rules is None else rules.regime_cells
         cell_params = None if section is None else section.params()
+        # the reference must be long enough for every rule set suspension runs with (D-76)
+        min_reference = max((r.suspension.min_reference_trades for r in self.sets), default=None)
         try:
             report, digest = read_report(path)
             reasons = check_promotion(
@@ -528,6 +538,7 @@ class _Run:
                 risk.risk_per_trade,
                 allowlist=self.allowlist(),
                 cell_params=cell_params,
+                min_reference_trades=min_reference,
             )
             if reasons:
                 self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {'; '.join(reasons)}")
@@ -542,6 +553,7 @@ class _Run:
                 gate,
                 allowlist=self.allowlist(),
                 cell_params=cell_params,
+                min_reference_trades=min_reference,
             )
         except PromotionRefused as exc:
             self.notes.append(f"{d.strategy_key}: stays CONFIRMED: {exc}")
@@ -801,6 +813,10 @@ def run_once(
         run.notes += moved.notes
         run.alerts += [Alert(a.level, a.key, a.message) for a in moved.alerts]
         run.failed |= moved.failed
+        run.conditions |= {
+            key: CheckState("ok", "ok") if detail is None else CheckState("critical", detail)
+            for key, detail in moved.conditions.items()
+        }
     except Exception as exc:  # the strategy steps above stand; tell the owner
         run.failed = True
         run.notes.append(f"model steps failed: {_error(exc)}")

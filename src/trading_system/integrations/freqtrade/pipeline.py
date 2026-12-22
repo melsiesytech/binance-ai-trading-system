@@ -20,6 +20,7 @@ the ledger or the gate, so exits keep working when those fail.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -50,6 +51,7 @@ from trading_system.domain.intelligence import (
     StrategyEvaluation,
 )
 from trading_system.domain.market import MarketObservation, TradingPair
+from trading_system.domain.models import FILTER_EVENT
 from trading_system.domain.portfolio import PortfolioSnapshot
 from trading_system.domain.risk_inputs import MarketSnapshot
 from trading_system.domain.types import fit_scale
@@ -85,7 +87,7 @@ COL_SELECTED = "ts_selected"
 COL_STOP = "ts_stop"
 COL_TARGET = "ts_target"
 _SIGNAL_COLUMNS = ("entry", "stop", "target")
-FILTER_EVENT = "model.filter"
+_log = logging.getLogger(__name__)
 _FILTER_MEMORY = timedelta(days=2)  # how long a candle's recorded filter result is kept
 
 
@@ -500,7 +502,14 @@ class PipelineProposalSource:
             return kept  # recorded for this candle already (R3)
         try:
             self._ledger.record(SystemEvent(recorded_at=now, kind=FILTER_EVENT, payload=payload))
-        except Exception:  # fail closed: an unrecorded application allows no entry
+        except Exception as exc:  # fail closed: an unrecorded application allows no entry
+            _log.warning(
+                "model filter record for %s %s at %s not written; candidate dropped: %s",
+                key,
+                pair,
+                candle_open.isoformat(),
+                type(exc).__name__,
+            )
             return False
         self._filtered = {
             m: v for m, v in self._filtered.items() if m[2] >= candle_open - _FILTER_MEMORY

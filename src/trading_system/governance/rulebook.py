@@ -25,7 +25,7 @@ from trading_system.governance.adoption import (
     calibrate_adoption,
     missed_targets,
 )
-from trading_system.governance.replay import ReplayResult, replay
+from trading_system.governance.replay import REPLAY_RUNS, AveragedReplay, averaged_replay
 from trading_system.governance.rules import GOVERNANCE_CODE_VERSION, GovernanceRules, load_rules
 
 RULEBOOK_VERSION = "1"
@@ -289,7 +289,9 @@ RULES: tuple[RuleText, ...] = (
         "suspension.method",
         "the expectancy rule is a {value} shortfall tally: after every dry-run trade since the "
         "strategy entered PAPER, the tally adds the bar minus the trade's R and never goes "
-        "below zero, so wins before a decay are not banked against the losses after it",
+        "below zero, so wins before a decay are not banked against the losses after it; the "
+        "highest tally since the minimum dry-run trades is judged, so a crossing suspends even "
+        "if later wins bring the tally down before the job runs",
         "owner decision D-82 (2026-12-22, redesign): replaces the spec 6.5 percentile rule, "
         "which missed both replay targets; a cumulative mean dilutes a decay with the good "
         "trades before it",
@@ -305,7 +307,8 @@ RULES: tuple[RuleText, ...] = (
         "suspend when the tally is above {value} x the standard deviation of the one-slot "
         "simulation's trade R (equal does not suspend)",
         "recommendation (D-82): the strategy's own simulation sets the scale; tuned on the "
-        "replay, where it meets both targets in about 43 of 100 seeds",
+        "replay, where it meets both targets on average over 100 replays (mean 81.46 "
+        "detections, 9.42 false suspensions; 43 of 100 seeds pass on their own)",
     ),
     _g(
         "suspension.min_reference_trades",
@@ -355,10 +358,14 @@ RULES: tuple[RuleText, ...] = (
     ),
     _g(
         "replay.runs",
-        "the replay has {value} decaying and {value} stable runs",
+        "each replay has {value} decaying and {value} stable runs",
         "6.5: the rules are tested before they are signed",
     ),
-    _g("replay.seed", "the replay seed is {value}", "6.5: the replay is reproducible"),
+    _g(
+        "replay.seed",
+        f"the {REPLAY_RUNS} replays use seed {{value}} and the {REPLAY_RUNS - 1} seeds after it",
+        "6.5: the replay is reproducible",
+    ),
     _g("replay.years", "each run covers {value} years", "assumption: long enough to show a decay"),
     _g(
         "replay.trades_per_week",
@@ -389,12 +396,12 @@ RULES: tuple[RuleText, ...] = (
     ),
     _g(
         "replay.min_detections",
-        "at least {value} decaying runs are detected",
+        "on average over the replays, at least {value} decaying runs are detected",
         "6.5: the suspension rule must catch decay",
     ),
     _g(
         "replay.max_false_suspensions",
-        "at most {value} stable runs are suspended",
+        "on average over the replays, at most {value} stable runs are suspended",
         "6.5: the suspension rule must not stop strategies that work",
     ),
     _g(
@@ -589,7 +596,13 @@ _SECTIONS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
         "Test targets for suspension and retirement",
         "What the replay of synthetic trades must show before the rules can be signed.",
         ("governance.replay.",),
-        (),
+        (
+            f"Owner decision D-82 (2026-12-22): the rules are judged on the mean over "
+            f"{REPLAY_RUNS} independent replays (code constant REPLAY_RUNS, part of the "
+            "governance code version), not on one seed; the mean detections must reach the "
+            "detection target and the mean false suspensions stay within the false target, "
+            "and every retirement check must pass.",
+        ),
     ),
     (
         "Regime cells (6.6)",
@@ -699,12 +712,15 @@ def calibration_evidence(
     return item("passing", list(passes), sha)
 
 
-def replay_evidence(result: ReplayResult, rules: GovernanceRules) -> EvidenceItem:
-    """Passing only for a full, passed replay of exactly these rules."""
+def replay_evidence(result: AveragedReplay, rules: GovernanceRules) -> EvidenceItem:
+    """Passing only for a full, passed averaged replay of exactly these rules (D-82)."""
     lines = [
-        f"decaying runs suspended in time: {result.detections} of {result.runs}",
-        f"stable runs suspended: {result.false_suspensions} of {result.runs}",
-        f"decaying runs suspended before the decay: {result.early_suspensions}",
+        f"replays: {result.replays} (seeds {result.first_seed} to "
+        f"{result.first_seed + result.replays - 1}) of {result.runs} runs each",
+        f"mean decaying runs suspended in time: {result.mean_detections:.2f} of {result.runs}",
+        f"mean stable runs suspended: {result.mean_false_suspensions:.2f} of {result.runs}",
+        f"mean decaying runs suspended before the decay: {result.mean_early_suspensions:.2f}",
+        f"replays passing on their own: {result.seeds_passing} of {result.replays}",
     ]
     lines += [
         f"retirement check {name}: {'pass' if ok else 'FAIL'}"
@@ -717,6 +733,12 @@ def replay_evidence(result: ReplayResult, rules: GovernanceRules) -> EvidenceIte
         problems.append("the replay was run for other rules")
     if result.runs != rules.replay.runs:
         problems.append(f"the replay ran {result.runs} runs, the rules require {rules.replay.runs}")
+    if result.replays != REPLAY_RUNS:
+        problems.append(f"the replay was averaged over {result.replays} replays, not {REPLAY_RUNS}")
+    if result.first_seed != rules.replay.seed:
+        problems.append(
+            f"the replays started at seed {result.first_seed}, the rules say {rules.replay.seed}"
+        )
     sha = hashlib.sha256(json.dumps(result.to_json(), sort_keys=True).encode()).hexdigest()
     return EvidenceItem(
         "governance_replay", "failing" if problems else "passing", lines + problems, sha
@@ -844,7 +866,7 @@ def build(config_dir: Path, calibration: Path | None) -> Rulebook:
     risk = load_risk_config(config_dir / "risk" / "provisional.yaml")
     evidence = [
         calibration_evidence(calibration, gate, risk.max_drawdown, risk.risk_per_trade),
-        replay_evidence(replay(rules), rules),
+        replay_evidence(averaged_replay(rules), rules),
         _adoption_item(rules),
     ]
     name = None if calibration is None else calibration.name

@@ -212,6 +212,18 @@ def _cell_params(ledger: Ledger, config_dir: Path) -> CellParams | None:
     return None if rules is None or rules.regime_cells is None else rules.regime_cells.params()
 
 
+def _min_reference_trades(ledger: Ledger, config_dir: Path) -> int | None:
+    """The largest ``suspension.min_reference_trades`` of the rule sets suspension runs with
+    (governance.yaml and the last signed rules, D-76); None when the rules are unusable, which
+    refuses (fail closed)."""
+    from trading_system.governance import rules as gr
+    from trading_system.governance.decisions import risk_rule_sets
+
+    state = gr.rule_state(config_dir / "intelligence" / "governance.yaml", ledger)
+    sets = risk_rule_sets(state)
+    return max((r.suspension.min_reference_trades for r in sets), default=None)
+
+
 def _demote(
     ledger: Ledger, key: str, to: Literal["SUSPENDED", "RETIRED"], reason: str, now: datetime
 ) -> dict[str, str]:
@@ -323,6 +335,7 @@ def _strategy(args: argparse.Namespace) -> int:
                 stamp=_rule_stamp(ledger, _config_dir()),
                 allowlist=allowlist,
                 cell_params=_cell_params(ledger, _config_dir()),
+                min_reference_trades=_min_reference_trades(ledger, _config_dir()),
             )
         else:  # suspend | retire: the same forced demotion as `governance demote`
             to: Literal["SUSPENDED", "RETIRED"] = (
@@ -352,10 +365,12 @@ def _strategy(args: argparse.Namespace) -> int:
 
 def _governance_replay(args: argparse.Namespace) -> int:
     """``governance replay``: the suspension and retirement rules on synthetic trades. It
-    changes nothing; exit 1 when a target is missed or the rules are unusable."""
+    changes nothing. Without ``--seed`` it runs the averaged replay the rules are judged on
+    (owner decision D-82: the mean over ``REPLAY_RUNS`` replays); with ``--seed`` one replay
+    of that seed, for diagnosis. Exit 1 when a target is missed or the rules are unusable."""
     import yaml
 
-    from trading_system.governance.replay import replay, write_replay
+    from trading_system.governance.replay import averaged_replay, replay, write_replay
     from trading_system.governance.rules import load_rules
     from trading_system.integrations.freqtrade.launch import _config_dir
 
@@ -364,7 +379,11 @@ def _governance_replay(args: argparse.Namespace) -> int:
     except (OSError, ValueError, yaml.YAMLError) as exc:  # this file holds no secrets
         print(json.dumps({"error": f"governance rules unusable: {type(exc).__name__}: {exc}"}))
         return 1
-    result = replay(rules, runs=args.runs, seed=args.seed)
+    result = (
+        averaged_replay(rules, runs=args.runs)
+        if args.seed is None
+        else replay(rules, runs=args.runs, seed=args.seed)
+    )
     try:
         write_replay(result, args.out)
     except OSError as exc:
@@ -2140,6 +2159,11 @@ def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledge
 
     target = _registry_target(config_dir, args.strategy)
     gov.check_screenable(target.strategy)
+    min_trades = _min_reference_trades(ledger, config_dir)
+    if min_trades is None:  # fail closed: the length a reference needs is unknown
+        raise gov.EvidenceRefused(
+            "governance rules unusable: the one-slot reference length cannot be checked"
+        )
     first = args.start
     if first is None:
         data = load_research_data_config(config_dir / "research" / "data.yaml")
@@ -2183,6 +2207,7 @@ def _reference_run(args: argparse.Namespace, store: Any, config_dir: Path, ledge
         min_quote_volume_24h=regime_cfg.min_quote_volume_24h,
         fundamentals=_fundamentals_view(config_dir, args.user_data_dir),
         now=args.now,
+        min_trades=min_trades,
     )
 
 
@@ -2655,8 +2680,15 @@ def main(argv: list[str] | None = None) -> int:
         "replay", help="suspension and retirement on synthetic trades (changes nothing)"
     )
     greplay.add_argument("--out", type=Path, default=Path("reports/governance"))
-    greplay.add_argument("--runs", type=_positive_int, help="default: governance.yaml")
-    greplay.add_argument("--seed", type=_non_negative_int, help="default: governance.yaml")
+    greplay.add_argument(
+        "--runs", type=_positive_int, help="runs per replay; default: governance.yaml"
+    )
+    greplay.add_argument(
+        "--seed",
+        type=_non_negative_int,
+        help="one replay of this seed (diagnosis); default: the averaged replay over "
+        "REPLAY_RUNS seeds from governance.yaml's seed, as the rules are judged (D-82)",
+    )
     gadopt = gov_sub.add_parser(
         "adoption-calibration",
         help="the model adoption test on synthetic trades (changes nothing)",

@@ -22,7 +22,7 @@ from trading_system.evidence.gate import load_gate
 from trading_system.governance import adoption as ad
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
-from trading_system.governance.replay import ReplayResult, replay
+from trading_system.governance.replay import AveragedReplay, averaged_replay
 from trading_system.governance.signing import SignRefused, sign_rules
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
@@ -38,15 +38,15 @@ NOT_SIGNED = "governance rules not signed (approved_sha256 does not match the cu
 
 
 @cache
-def _replayed(rules: str) -> ReplayResult:
-    return replay(gr.GovernanceRules.model_validate_json(rules))
+def _replayed(rules: str) -> AveragedReplay:
+    return averaged_replay(gr.GovernanceRules.model_validate_json(rules))
 
 
-def _real(rules: gr.GovernanceRules) -> ReplayResult:
+def _real(rules: gr.GovernanceRules) -> AveragedReplay:
     return _replayed(rules.model_dump_json())
 
 
-def _passing(rules: gr.GovernanceRules) -> ReplayResult:
+def _passing(rules: gr.GovernanceRules) -> AveragedReplay:
     return replace(_real(rules), passed=True, failed=[])
 
 
@@ -65,7 +65,7 @@ def _passing_adoption(rules: gr.GovernanceRules) -> ad.AdoptionCalibration:
 
 @pytest.fixture(autouse=True)
 def cached_replay(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(rb, "replay", _real)
+    monkeypatch.setattr(rb, "averaged_replay", _real)
     monkeypatch.setattr(rb, "calibrate_adoption", _real_adoption)
 
 
@@ -116,7 +116,7 @@ def _book(config_dir: Path, calibration: Path | None, out: Path) -> Path:
 @pytest.fixture
 def passing(config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """A current rulebook with passing evidence, and its calibration report."""
-    monkeypatch.setattr(rb, "replay", _passing)
+    monkeypatch.setattr(rb, "averaged_replay", _passing)
     monkeypatch.setattr(rb, "calibrate_adoption", _passing_adoption)
     calibration = _calibrate(config_dir, tmp_path / "reports")
     return _book(config_dir, calibration, tmp_path / "RULEBOOK.md"), calibration
@@ -137,7 +137,7 @@ def _refused(config_dir: Path, book: Path, calibration: Path | None, ledger: Led
 
 def test_sign_refused_today(config_dir: Path, ledger: Ledger, tmp_path: Path) -> None:
     book = _book(config_dir, None, tmp_path / "RULEBOOK.md")
-    assert _refused(config_dir, book, None, ledger) == [  # the replay passes since D-82
+    assert _refused(config_dir, book, None, ledger) == [  # the averaged replay passes (D-82)
         EVIDENCE + "gate_calibration: missing",
         EVIDENCE + "model_adoption_calibration: failing",
     ]
@@ -157,14 +157,19 @@ def test_sign_lists_every_reason(config_dir: Path, ledger: Ledger, tmp_path: Pat
     assert reasons[0] == STALE and len(reasons) == 3
 
 
-def _failing(rules: gr.GovernanceRules) -> ReplayResult:
-    return replace(_real(rules), detections=79, passed=False, failed=["detections 79 < 80"])
+def _failing(rules: gr.GovernanceRules) -> AveragedReplay:
+    return replace(
+        _real(rules),
+        mean_detections=79.5,
+        passed=False,
+        failed=["mean detections 79.50 < 80 over 100 replays"],
+    )
 
 
 def test_sign_refused_when_replay_fails(
     config_dir: Path, ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(rb, "replay", _failing)
+    monkeypatch.setattr(rb, "averaged_replay", _failing)
     calibration = _calibrate(config_dir, tmp_path / "reports")
     book = _book(config_dir, calibration, tmp_path / "RULEBOOK.md")
     assert _refused(config_dir, book, calibration, ledger) == [

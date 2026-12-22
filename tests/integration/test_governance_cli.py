@@ -21,7 +21,7 @@ from trading_system.domain.intelligence import StrategyDefinition, transition
 from trading_system.governance import rulebook as rb
 from trading_system.governance import rules as gr
 from trading_system.governance import signing
-from trading_system.governance.replay import ReplayResult, replay
+from trading_system.governance.replay import AveragedReplay, averaged_replay
 from trading_system.integrations.freqtrade import launch
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.ledger import Ledger
@@ -158,10 +158,25 @@ def test_replay_cli_writes_reports(
     out = json.loads(capsys.readouterr().out)
     # whether the shipped rules meet their targets is the unit tests' question
     assert code == (0 if out["passed"] else 1)
-    assert (out["runs"], out["seed"], out["trades_per_run"]) == (100, 0, 312)
+    # without --seed: the averaged replay the rules are judged on (D-82)
+    assert (out["replays"], out["first_seed"], out["runs"]) == (100, 0, 100)
+    assert out["trades_per_run"] == 312 and len(out["per_seed"]) == 100
     stem = f"replay-{out['rules_sha256'][:8]}"
     assert json.loads((out_dir / f"{stem}.json").read_text()) == out
     assert (out_dir / f"{stem}.md").is_file()
+
+
+def test_replay_cli_one_seed(
+    config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--seed`` runs one replay of that seed, for diagnosis."""
+    out_dir = tmp_path / "reports"
+    code = main(["governance", "replay", "--out", str(out_dir), "--seed", "0"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and (out["runs"], out["seed"]) == (100, 0)
+    assert (out["detections"], out["false_suspensions"]) == (82, 10)
+    stem = f"replay-{out['rules_sha256'][:8]}-seed0"
+    assert json.loads((out_dir / f"{stem}.json").read_text()) == out
 
 
 def test_replay_cli_exits_zero_on_pass(
@@ -215,15 +230,15 @@ def test_replay_cli_bad_seed(seed: str, capsys: pytest.CaptureFixture[str]) -> N
 def cached_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     """The real replay, run once per rule set for this module."""
 
-    def once(rules: gr.GovernanceRules) -> ReplayResult:
+    def once(rules: gr.GovernanceRules) -> AveragedReplay:
         return _replayed(rules.model_dump_json())
 
-    monkeypatch.setattr(rb, "replay", once)
+    monkeypatch.setattr(rb, "averaged_replay", once)
 
 
 @cache
-def _replayed(rules: str) -> ReplayResult:
-    return replay(gr.GovernanceRules.model_validate_json(rules))
+def _replayed(rules: str) -> AveragedReplay:
+    return averaged_replay(gr.GovernanceRules.model_validate_json(rules))
 
 
 def test_committed_rulebook_current(
@@ -235,7 +250,7 @@ def test_committed_rulebook_current(
     assert out["current"] is True and out["evidence_complete"] is False
     assert out["evidence"] == {
         "gate_calibration": "missing",
-        "governance_replay": "passing",  # D-82: the CUSUM rule meets both on seed 0
+        "governance_replay": "passing",  # D-82: mean 81.46 / 9.42 over 100 replays
         "model_adoption_calibration": "failing",
     }
 
@@ -297,10 +312,10 @@ def test_rulebook_cli_build_error(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def broken(rules: gr.GovernanceRules) -> ReplayResult:
+    def broken(rules: gr.GovernanceRules) -> AveragedReplay:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(rb, "replay", broken)
+    monkeypatch.setattr(rb, "averaged_replay", broken)
     out = tmp_path / "RULEBOOK.md"
     assert main(["governance", "rulebook", "--out", str(out)]) == 1
     error = json.loads(capsys.readouterr().out)["error"]

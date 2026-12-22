@@ -253,6 +253,7 @@ def promote(
         stamp=stamp,
         allowlist=ALLOW,
         cell_params=CELLS,
+        min_reference_trades=30,
     )
 
 

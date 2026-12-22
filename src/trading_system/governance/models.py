@@ -366,6 +366,12 @@ class ModelAlert:
     message: str
 
 
+def model_condition(strategy_key: str) -> str:
+    """The persisting condition of a strategy's models: critical while a retirement of its
+    ACTIVE model the job wanted to write was not written, ok otherwise."""
+    return f"governance.model.{strategy_key}"
+
+
 @dataclass(frozen=True)
 class ModelRun:
     transitions: list[ModelTransition]
@@ -373,6 +379,10 @@ class ModelRun:
     notes: list[str]
     failed: bool = False
     """A retirement of an ACTIVE model the run wanted to write was not written."""
+    conditions: dict[str, str | None] = field(default_factory=dict)
+    """Per ``model_condition`` key: why it is critical, or None for ok. The ops ``Alerter``
+    de-duplicates these (``observe``), so a retirement that keeps failing is not a new
+    critical alert every run."""
 
 
 @dataclass
@@ -389,6 +399,14 @@ class _Models:
     failed: bool = False
     held: int = 0
     """Models with no forward step because promotion is frozen."""
+    conditions: dict[str, str | None] = field(default_factory=dict)
+
+    def trouble(self, art: ModelArtefact, text: str) -> None:
+        """A persisting critical condition for ``art``'s strategy (see ``ModelRun``)."""
+        self.failed = True
+        key = model_condition(art.strategy_key)
+        before = self.conditions.get(key)
+        self.conditions[key] = (text if before is None else f"{before}; {text}")[:1000]
 
     def change(
         self, mv: ModelVersion, art: ModelArtefact, to: ModelStatus, check: Check
@@ -422,18 +440,19 @@ class _Models:
             self.notes.append(f"{_label(art)}: RETIRED not written: {_error(exc)}")
         if status is not _S.ACTIVE:
             return
-        if done is None:
-            self.failed = True
-            text = (
-                f"{_label(art)} of {art.strategy_key} should be RETIRED ({check.rule}) but the "
-                "change was not written; the job retries every run."
+        if done is None:  # persisting: alerted again only after the repeat window
+            self.trouble(
+                art,
+                f"ACTIVE model {_label(art)} should be RETIRED ({check.rule}) but the change "
+                "was not written; the job retries every run and no entry passes a failing "
+                "ACTIVE model meanwhile (D-95).",
             )
-        else:
-            text = (
-                f"model {_label(art)} of {art.strategy_key} RETIRED ({check.rule}): "
-                f"{check.reason}. The strategy trades on its rules alone."
-            )
-        self.alerts.append(ModelAlert("critical", f"governance.model.{art.strategy_key}", text))
+            return
+        text = (
+            f"model {_label(art)} of {art.strategy_key} RETIRED ({check.rule}): "
+            f"{check.reason}. The strategy trades on its rules alone."
+        )
+        self.alerts.append(ModelAlert("critical", model_condition(art.strategy_key), text))
 
     def forward(
         self,
@@ -467,6 +486,7 @@ class _Models:
             )
 
     def model(self, art: ModelArtefact, records: int) -> None:
+        self.conditions.setdefault(model_condition(art.strategy_key), None)  # ok unless trouble
         status: ModelStatus | None = None
         mv: ModelVersion | None = None
         try:
@@ -497,14 +517,10 @@ class _Models:
             if status is not _S.ACTIVE:
                 return
             if mv is None:
-                self.failed = True
-                self.alerts.append(
-                    ModelAlert(
-                        "critical",
-                        f"governance.model.{art.strategy_key}",
-                        f"ACTIVE model {_label(art)} cannot be judged and has no model record "
-                        f"to retire: {_error(exc)}",
-                    )
+                self.trouble(
+                    art,
+                    f"ACTIVE model {_label(art)} cannot be judged and has no model record to "
+                    f"retire: {_error(exc)}",
                 )
                 return
             self.retire(mv, art, status, Check(True, "model.retire.error", _error(exc)))
@@ -534,7 +550,7 @@ def run_models(
     if run.held:
         why = "; ".join(run.frozen) or "the rules have no models section"
         run.notes.append(f"models: {run.held} held while frozen: {why}")
-    return ModelRun(run.transitions, run.alerts, run.notes, run.failed)
+    return ModelRun(run.transitions, run.alerts, run.notes, run.failed, run.conditions)
 
 
 def model_rows(ledger: Ledger, rule: ModelRule | None) -> list[dict[str, Any]]:

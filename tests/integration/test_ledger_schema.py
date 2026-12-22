@@ -242,3 +242,17 @@ def test_model_tables_append_only(engine: Engine) -> None:
                 conn.execute(text(stmt))
         with engine.connect() as conn:
             assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 1  # noqa: S608
+
+
+def test_model_tables_refuse_truncate(engine: Engine) -> None:
+    """PostgreSQL only (SQLite has no TRUNCATE): the three model tables refuse it too."""
+    if engine.dialect.name != "postgresql":
+        pytest.skip("TRUNCATE exists only on PostgreSQL")
+    ledger = Ledger(engine)
+    for record in build_chain().records():
+        ledger.record(record)
+    for table in MODEL_TABLES:
+        with pytest.raises(DBAPIError, match="append-only"), engine.begin() as conn:
+            conn.execute(text(f"TRUNCATE {table} CASCADE"))
+        with engine.connect() as conn:
+            assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 1  # noqa: S608

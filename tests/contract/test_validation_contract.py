@@ -113,6 +113,7 @@ def test_validate_writes_a_complete_report(
         Decimal("0.0025"),
         allowlist=research_config["exchange"]["pair_whitelist"],
         cell_params=CellParams(Decimal("0.95"), 30),
+        min_reference_trades=30,
     )
     assert NO_CELLS not in reasons, reasons
     assert not any("malformed" in r or "does not match" in r for r in reasons), reasons

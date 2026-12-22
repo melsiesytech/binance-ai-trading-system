@@ -8,8 +8,8 @@ retirement rule does. ``by_market_state`` is by strategy key. Only selecting tri
 shown: a perturbed or cost-stress run is not the strategy's result. The dry-run numbers
 are every closed dry-run trade of the spec, over all its periods in PAPER; the suspension
 rule judges only those since the newest entry. ``cells`` are the regime cells stored with
-the current spec's newest promotion. ``model`` is the current spec's newest trade filter
-that is not RETIRED. A note is one line; a database error is
+the current spec's newest promotion. ``model`` is the current spec's ACTIVE trade filter,
+or else its furthest-progressed one that is not RETIRED. A note is one line; a database error is
 named by its type only (its text can hold the query and connection details)."""
 
 from __future__ import annotations
@@ -241,22 +241,22 @@ def _raised_folds(
 def _model(
     ledger: Ledger, spec: str, rule: ModelRule | None, notes: list[str]
 ) -> dict[str, Any] | None:
-    """The newest trade filter of ``spec`` that is not RETIRED. Between the rungs of one
-    ladder: the furthest in its life, then the adopted one, then the higher rung. An ACTIVE
-    filter that is not the one shown is named in a note."""
+    """The trade filter of ``spec`` to show: the ACTIVE one if there is one, else the
+    furthest in its life that is not RETIRED. Between equals: the newest, then the adopted
+    one, then the higher rung. Another ACTIVE filter (never expected) is named in a note."""
     records = ledger.recorded_since(ModelArtefact, _EPOCH, spec_hash=spec, use="trade_filter")
     live = [(art, model_status(ledger, art.model_version_id)) for art in records]
     live = [(art, status) for art, status in live if status is not ModelStatus.RETIRED]
     if not live:
         return None
-    newest = max(art.recorded_at for art, _ in live)
+    best = max((_PROGRESS.index(status), art.recorded_at) for art, status in live)
     judged = []
     for art, status in live:
-        if art.recorded_at != newest:
+        if (_PROGRESS.index(status), art.recorded_at) != best:
             continue
         why: list[str] = []
         raised, adopted = _raised_folds(ledger, art, rule, why)
-        order = (_PROGRESS.index(status), adopted, RUNGS.index(art.rung))
+        order = (adopted, RUNGS.index(art.rung))
         judged.append((order, art, status, raised, why))
     _, art, status, raised, why = max(judged, key=lambda j: j[0])
     notes.extend(why)
