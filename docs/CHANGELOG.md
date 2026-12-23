@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-23 — Universe selection reads the archive coin by coin (branch `perf/universe-memory`, not merged)
+- **Verified fact (measured 2026-12-23, synthetic archive of 732 symbols and 39,656 files, cloud container).** `universe select`, the weekly universe job and `universe backfill` opened one DuckDB view over every stored 1h file. Finding the candidate pairs alone was killed for lack of memory in a container limited to 1.5 GB, and reading one symbol's history from that view took over 3 s and about 2.1 GB. They now read each symbol's own files: the candidates take 3 s and 204 MB, and the full backfill of 207 weeks took 7 minutes with at most about 480 MB in use.
+- **Verified fact (code and tests).** Results are unchanged: all 50 weekly lists computed over a 10-symbol archive have the same sha256 before and after, and `UNIVERSE_CODE_VERSION` stays 9.1. A new test refuses any read that spans more than one symbol.
+- **Runbook:** wait for `errors` 0 and `refused` 0 before the backfill, because stored weeks are never recomputed; `--jobs 1` for the screener on a PC with about 4 GB for Docker.
+- No change to the universe rules, risk limits, gate thresholds, strategy statuses or `dry_run`.
+
 ## 2026-12-23 — Stalled archive downloads (branch `fix/stalled-downloads`, not merged)
 - **Verified fact (measured on the owner's PC, 2026-12-23).** The parallel sync averaged 19 files a minute. Of 9 test downloads, 8 took 2 to 3 s and one 65 s: a connection that sent nothing until the 60 s timeout. Parsing and writing a file took under 0.1 s, so the disk is not the limit. Because files are stored in order, one stalled file left the other workers idle after 8 files.
 - **Verified fact (code and tests).** `http_fetch` gives up on a silent connection after 10 s instead of 60 and makes up to 6 attempts instead of 3; a body cut short is tried again too. The sync starts up to 32 files and listings ahead (`DOWNLOAD_WORKERS * AHEAD`), still with 8 requests at once and the same order of writes and manifest lines.

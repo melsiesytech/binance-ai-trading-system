@@ -303,7 +303,7 @@ docker compose exec research python -m trading_system research data report --int
 ```
 **Success looks like:** `reports\data\data-report-1h.json` exists, with one entry per symbol listing its gaps (every gap is reported per pair, none hidden) and its `odd_candles` (candles an exchange outage left odd, and whether each was kept or left out).
 
-**4. Past universes (weekly, from 2023-01-02).** Needs step 1 finished first. Stored weeks are never changed; running it again skips them.
+**4. Past universes (weekly, from 2023-01-02).** Needs step 1 finished first. Check first that the newest `archive_sync_finished` line shows `symbols_done` equal to `symbols`, `errors` 0 and `refused` 0: a coin that is missing now would be missing from the stored weeks for good. Stored weeks are never changed; running it again skips them.
 ```powershell
 docker compose exec research python -m trading_system research universe backfill --from 2023-01-02
 docker compose exec research python -m trading_system research universe backfill --from 2023-01-02 --verify
@@ -368,6 +368,7 @@ docker compose ps
 ```powershell
 docker compose exec research python -m trading_system research screen bench --variants 200 --jobs 4
 ```
+With about 4 GB of memory for Docker use `--jobs 1`: every extra job holds its own copy of the candles (measured on synthetic data: 0.7 GB for 30 coins and 1.5 GB for 90 with one job).
 **Success looks like:** one JSON line with `"variants_per_hour"` of at least 1000, `"variants": 81` (the default spec has 4 parameters, so 81 is its whole grid) and `"in_sample_end"` (note this date: it is the holdout start). Send the line back; the number goes into D-61 and `PROJECT_STATUS.md`. Below 1000: report it; the target is not changed. A benchmark records no trials.
 
 **4. Parity for each strategy.** Replace `YYYYMMDD` with the `in_sample_end` date from step 3; `20230102` is the universe `history_from`.
