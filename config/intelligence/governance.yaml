@@ -51,7 +51,8 @@ models:                          # spec 6.6 ML track
   min_folds_improved: 3
   embargo_hours: 168
   min_fold_trades: 30
-  lower_bound_confidence: "0.80" # out-of-sample bound, as the gate's holdout bound
+  lower_bound_confidence: "0.80" # out-of-sample bound per fold
+  pooled_confidence: "0.99"      # D-92: gain over all folds together, one-sided
   bootstrap_samples: 2000
   seed: 0
   max_ladders_per_window: 1

@@ -162,7 +162,7 @@ def condition_alerts(run: GovernanceRun) -> list[Alert]:
 
 
 def find_promotion_report(validation_dir: Path, spec: str) -> Path | None:
-    """The newest file, by name, that is a schema-2 report of exactly ``spec`` with a
+    """The newest file, by name, that is a schema-3 report of exactly ``spec`` with a
     first-use holdout. Unreadable files are skipped."""
     try:
         files = sorted(

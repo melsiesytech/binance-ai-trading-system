@@ -1,4 +1,4 @@
-"""GateInputs from a schema-2 report and the trial registry (validate and promotion)."""
+"""GateInputs from a schema-3 report and the trial registry (validate and promotion)."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from trading_system.evidence.inputs import (
     perturbations,
     read_daily,
     report_spec_hash,
+    window_bounds,
 )
 from trading_system.evidence.trials import spec_hash
 from trading_system.persistence.db import make_engine, run_migrations
@@ -58,7 +59,7 @@ def _rows(n: int, start: datetime) -> list[dict[str, Any]]:
 def _report(**over: Any) -> dict[str, Any]:
     base = _rows(40, datetime(2024, 1, 1, tzinfo=UTC))
     return {
-        "schema": 2,
+        "schema": 3,
         "strategy": "trend-pullback",
         "version": "1.0.0",
         "config_hash": H,
@@ -71,7 +72,7 @@ def _report(**over: Any) -> dict[str, Any]:
             {"params": p, "bound": None if i == 1 else 0.2}
             for i, p in enumerate(perturbations(PARAMS, SIZE))
         ],
-        "one_slot": {"max_drawdown": 0.01, "trades": 40},
+        "one_slot": {"max_drawdown": 0.01, "typical_year_drawdown": 0.008, "trades": 40},
         "windows": [{"expectancy_r": 99.0}],  # old field: never read
     } | over
 
@@ -130,21 +131,22 @@ def _trial(
     )
 
 
-def test_legacy_report_is_refused() -> None:
-    with pytest.raises(ValueError, match=r"report predates the Phase 8 gate \(schema 1\)"):
+@pytest.mark.parametrize("report", [{"strategy": "x"}, {"schema": 2, "strategy": "x"}])
+def test_legacy_report_is_refused(report: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match=r"predates the current gate \(schema 3\)"):
         gate_inputs_from(
-            {"strategy": "x"},
+            report,
             None,  # type: ignore[arg-type]
             CFG,
             RISK_DD,
             params=PARAMS,
             allowlist=PAIRS,
         )
-    assert LEGACY_REPORT == "report predates the Phase 8 gate (schema 1)"
+    assert LEGACY_REPORT == "report predates the current gate (schema 3): run validate again"
 
 
 def test_inputs_come_from_the_raw_report(ledger: Ledger) -> None:
-    report = _report()
+    report = _report(in_sample="20240101-20240701")
     inputs = gate_inputs_from(report, ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS)
     candidate = report_spec_hash(report)
     assert inputs.candidate == candidate == spec_hash("trend-pullback", "1.0.0", H, H)
@@ -159,13 +161,15 @@ def test_inputs_come_from_the_raw_report(ledger: Ledger) -> None:
         pytest.approx(sum(second) / len(second)),
     ]
     assert inputs.perturbation_bounds[0] == 0.2 and math.isnan(inputs.perturbation_bounds[1])
-    assert inputs.one_slot.max_drawdown == 0.01 and inputs.one_slot.trades == inputs.in_sample
+    assert inputs.one_slot.max_drawdown == 0.01
+    assert inputs.one_slot.typical_year_drawdown == 0.008
+    assert inputs.one_slot.trades == inputs.in_sample
     assert inputs.baseline is None and inputs.missing_r_share == 0.025
     assert list(inputs.all_selecting_daily.columns) == [candidate]
     assert inputs.family_size == 1 and inputs.extra_independent_trials == 0
     own = candidate_daily_r(report)
     assert own.index[0] == pd.Timestamp("2024-01-01", tz="UTC")
-    assert own.index[-1] == pd.Timestamp("2024-05-31", tz="UTC")
+    assert own.index[-1] == pd.Timestamp("2024-06-30", tz="UTC")
     assert own.sum() == pytest.approx(sum(t.r for t in inputs.in_sample))
 
 
@@ -274,11 +278,15 @@ def test_live_strategy_raises_phase_11(ledger: Ledger, status: StrategyStatus) -
     assert not has_live(ledger)
 
 
+@pytest.mark.parametrize("field", ["max_drawdown", "typical_year_drawdown"])
 @pytest.mark.parametrize("dd", [-0.01, float("nan")])
-def test_one_slot_drawdown_must_be_a_positive_fraction(ledger: Ledger, dd: float) -> None:
+def test_one_slot_drawdown_must_be_a_positive_fraction(
+    ledger: Ledger, dd: float, field: str
+) -> None:
+    slot = {"max_drawdown": 0.01, "typical_year_drawdown": 0.01, "trades": 1} | {field: dd}
     with pytest.raises(ValueError, match="positive fraction"):
         gate_inputs_from(
-            _report(one_slot={"max_drawdown": dd, "trades": 1}),
+            _report(one_slot=slot),
             ledger,
             CFG,
             RISK_DD,
@@ -304,11 +312,29 @@ def test_windows_follow_the_gate_window_months(ledger: Ledger) -> None:
     assert len(inputs.windows_r) == 5  # 2024-01 .. 2024-05
 
 
+def test_leftover_days_join_the_window_before_them() -> None:
+    def at(*day: int) -> datetime:
+        return datetime(*day, tzinfo=UTC)  # type: ignore[misc, arg-type]
+
+    q1, q2 = (at(2024, 1, 1), at(2024, 4, 1)), (at(2024, 4, 1), at(2024, 7, 1))
+    assert window_bounds(q1[0], q2[1], 3) == [q1, q2]
+    for end in (at(2024, 7, 4), at(2024, 9, 30)):  # three days, and one day short of a quarter
+        assert window_bounds(q1[0], end, 3) == [q1, (q2[0], end)]
+    assert window_bounds(q1[0], at(2024, 10, 1), 3) == [q1, q2, (q2[1], at(2024, 10, 1))]
+    assert window_bounds(q1[0], at(2024, 2, 1), 3) == [(q1[0], at(2024, 2, 1))]  # under one
+    assert window_bounds(q1[0], q1[0], 3) == []
+
+
 def test_empty_window_is_none(ledger: Ledger) -> None:
     rows = [{"pair": "P/USDT", "closed": "2024-01-05T00:00:00+00:00", "r": 1.0}]
     raw = {"base": rows, "stressed": rows, "holdout_stressed": None}
     inputs = gate_inputs_from(
-        _report(trades_r=raw), ledger, CFG, RISK_DD, params=PARAMS, allowlist=PAIRS
+        _report(trades_r=raw, in_sample="20240101-20240701"),
+        ledger,
+        CFG,
+        RISK_DD,
+        params=PARAMS,
+        allowlist=PAIRS,
     )
     assert inputs.windows_r == [1.0, None]
 

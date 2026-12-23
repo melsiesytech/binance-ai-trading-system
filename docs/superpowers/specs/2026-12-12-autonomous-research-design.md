@@ -137,6 +137,9 @@ All values provisional until signed. A candidate passes only if all hold:
 
 **Thresholds are provisional (owner clarification 4).** None of the numbers above can be signed until Phase 8 shows, for that exact threshold set, that zero-edge strategies pass in ≤ 5 of 100 simulated runs and a planted 0.2 R edge over 400 trades passes in ≥ 80 of 100. If the power test fails, the thresholds (or the data requirements) change, not the test.
 
+- Owner decision 2026-12-22 (D-42), after the power test failed: ≥ 600 in-sample trades and the planted edge tested over 600 (items 1 and thresholds); a 12-month holdout whose expectancy must be > 0, without a lower bound (item 4); instead of the 30% pair share, an 80% lower bound > 0 without the best pair (item 5); the drawdown of a typical 12 months instead of the whole history's (item 7); a leftover shorter than a 3-month window joins the window before it (item 5); 1,000 calibration runs per scenario at the same rates. See D-42.
+- Owner decision 2026-12-22 (D-97): one holdout look per strategy, whatever its version, until the window has rolled past that data (item 4).
+
 ### 6.5 Governance and state machine (Phase 11)
 States: `DRAFT → SCREENED → CONFIRMED → PAPER → (LIVE: never without separate owner authorisation)`, plus `SUSPENDED` and `RETIRED`.
 - `SCREENED → CONFIRMED`: parity passed. `CONFIRMED → PAPER`: evidence gate passed. Automatic, with an evidence record (report hashes, trial counts, metrics, rule-set hash).
@@ -154,6 +157,8 @@ States: `DRAFT → SCREENED → CONFIRMED → PAPER → (LIVE: never without sep
 - A strategy's regime filter is kept only if its expectancy differs between regimes at 95% confidence on in-sample data, Holm-corrected across that strategy's regime cells; otherwise the regimes are merged for that strategy.
 - Selection and ranking stay as built, with `expected_edge` = the gate's lower-bound expectancy for that regime cell, not the point estimate.
 - **ML research track (owner clarification 6):** a model ladder, each rung adopted only if it beats the rung below on walk-forward out-of-sample data: rules → regularised linear/logistic models → gradient-boosted trees → sequence models (only if data volume supports them). Uses: market-state/regime model, trade-quality filter on a PAPER strategy (meta-labeling), and volatility forecasts for stops. Adoption test: raises the out-of-sample expectancy lower bound in ≥ 3 of 4 folds (provisional, same calibration rule as the gate).
+  - Owner decision 2026-12-22 (D-92): the kept trades must also beat the compared ones over all folds together at 99% confidence.
+  - Owner decision 2026-12-22 (D-89, D-90): a strategy's regimes are never widened automatically, and outside research the ranking no longer subtracts costs a second time.
 - Models are trained only in the research image, on purged and embargoed walk-forward splits, and exported as versioned, hashed artefacts with a `ModelVersion` record (`RESEARCH → CANDIDATE → VALIDATED → ACTIVE → RETIRED`). The trading process only loads an approved artefact read-only and uses its output as a feature or filter; a missing or failing model means the rule fallback, never a trade. Model promotion follows the same signed rulebook.
 - LLMs never authorise trades, size positions or enforce risk.
 

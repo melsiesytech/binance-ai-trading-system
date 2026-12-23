@@ -29,7 +29,7 @@ from trading_system.strategies import promotion
 
 # Version of the code that applies the rules. Bump it whenever the meaning of a rule changes:
 # it is inside the rules hash, so a code change voids the signature.
-GOVERNANCE_CODE_VERSION = "12.1"
+GOVERNANCE_CODE_VERSION = "13.0"
 SIGNED = "governance.signed"
 _APPROVED = "approved_sha256"
 UNUSABLE_SNAPSHOT = "last signed rules unusable: re-sign required"
@@ -136,6 +136,7 @@ class ModelRule(_Strict):
     embargo_hours: int = Field(ge=0, strict=True)
     min_fold_trades: int = Field(ge=1, strict=True)
     lower_bound_confidence: Decimal = Field(ge=Decimal("0.5"), lt=1)
+    pooled_confidence: Decimal = Field(ge=Decimal("0.5"), lt=1)
     bootstrap_samples: int = Field(ge=100, strict=True)
     seed: int = Field(ge=0, strict=True)
     max_ladders_per_window: int = Field(ge=1, strict=True)

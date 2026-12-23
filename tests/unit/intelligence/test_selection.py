@@ -159,6 +159,7 @@ def test_score_formula_with_evidence() -> None:
             "regime_confidence": 0.8,
             "liquidity_factor": liq,
             "cost_penalty": cost,
+            "cost_r": cost,
         }
     )
     assert r.score == pytest.approx(edge * 0.8 * liq - cost)
@@ -358,3 +359,67 @@ def test_score_formula_unchanged() -> None:
     (without,) = rank([vcand(None)], ev, research=False)
     assert with_vol.components == without.components and with_vol.score == without.score
     assert with_vol.score == pytest.approx(0.6 * 90 / 120 * 0.8 * 1.0 - 2 * 0.0015 / 0.02)
+
+
+def test_promoted_score_does_not_subtract_cost() -> None:
+    (r,) = rank([vcand(HIGH)], cell_evidence(("HIGH_VOLATILITY", 0.08)), research=False)
+    assert r.score == pytest.approx(0.08 * 0.8)
+    assert r.components["cost_penalty"] == 0.0
+    assert r.components["cost_r"] == pytest.approx(0.15)
+    assert top([r], research=False) is r
+
+
+def test_research_score_still_subtracts_cost() -> None:
+    entry = {
+        "strategy_key": "trend-pullback",
+        "regime": "TREND_UP",
+        "expectancy_r": 0.4,
+        "trades": 30,
+    }
+    ev = Evidence.model_validate({"basis": "in-sample", "entries": [entry]})
+    (r,) = rank([vcand(HIGH)], ev, research=False)
+    assert r.components["cost_penalty"] == r.components["cost_r"] == pytest.approx(0.15)
+    assert r.score == pytest.approx(0.2 * 0.8 - 0.15)
+
+
+@pytest.mark.parametrize("stop", [100.0, 101.0, float("nan")])
+def test_invalid_stop_never_trades(stop: float) -> None:
+    c = dataclasses.replace(vcand(HIGH), stop=stop)
+    ranked = rank([c], cell_evidence(("HIGH_VOLATILITY", 0.7)), research=False)
+    assert top(ranked, research=False) is None
+
+
+def test_equal_scores_take_lower_cost() -> None:
+    ev = cell_evidence(("HIGH_VOLATILITY", 0.08))
+    tight = dataclasses.replace(cand("AAA/USDT", stop=98.0), volatility=HIGH)
+    wide = dataclasses.replace(cand("ZZZ/USDT", stop=97.0), volatility=HIGH)
+    for pairs in ([tight, wide], [wide, tight]):
+        best = top(rank(pairs, ev, research=False), research=False)
+        assert best is not None and best.candidate.pair == "ZZZ/USDT"
+
+
+def test_equal_scores_and_cost_is_no_trade() -> None:
+    ev = cell_evidence(("HIGH_VOLATILITY", 0.08))
+    pairs = [dataclasses.replace(cand(p), volatility=HIGH) for p in ("BTC/USDT", "ETH/USDT")]
+    ranked = rank(pairs, ev, research=False)
+    assert ranked[0].score > 0 and top(ranked, research=False) is None
+
+
+def test_research_order_ignores_cost() -> None:
+    ranked = rank([cand("BTC/USDT", stop=98.0), cand("ETH/USDT", stop=97.0)], Evidence(), True)
+    assert [r.candidate.pair for r in ranked] == ["BTC/USDT", "ETH/USDT"]
+
+
+@pytest.mark.parametrize("noise", [-1e-11, -2e-16, 2e-16, 1e-11])
+def test_score_noise_does_not_hide_the_cheaper_trade(noise: float) -> None:
+    ev = cell_evidence(("HIGH_VOLATILITY", 0.08))
+    tight = dataclasses.replace(cand("AAA/USDT", stop=98.0), volatility=HIGH)
+    wide = dataclasses.replace(cand("ZZZ/USDT", stop=97.0), volatility=HIGH)
+    ranked = rank([tight, wide], ev, research=False)
+    noisy = [
+        dataclasses.replace(r, score=r.score + (noise if r.candidate is tight else 0.0))
+        for r in ranked
+    ]
+    noisy.sort(key=lambda r: -r.score)
+    best = top(noisy, research=False)
+    assert best is not None and best.candidate.pair == "ZZZ/USDT"

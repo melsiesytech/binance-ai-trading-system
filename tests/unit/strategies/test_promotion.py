@@ -63,7 +63,7 @@ def _perturbations(bound: float | None = 0.3) -> list[dict[str, Any]]:
     return [{"params": p, "bound": bound} for p in perturbations(ITEM.params, SIZE)]
 
 
-def _rows(n: int, start: datetime, step_hours: float = 60.0) -> list[dict[str, Any]]:
+def _rows(n: int, start: datetime, step_hours: float = 40.0) -> list[dict[str, Any]]:
     """+2, +2, -1 repeating (mean 1 R) over 8 pairs and many weeks."""
     return [
         {
@@ -78,10 +78,10 @@ def _rows(n: int, start: datetime, step_hours: float = 60.0) -> list[dict[str, A
 
 
 def report(**over: Any) -> dict[str, Any]:
-    """A schema-2 report whose raw trades pass every gate check."""
-    base = _rows(400, IN_SAMPLE_START)
+    """A schema-3 report whose raw trades pass every gate check."""
+    base = _rows(600, IN_SAMPLE_START)
     r: dict[str, Any] = {
-        "schema": 2,
+        "schema": 3,
         "strategy": "trend-pullback",
         "version": ITEM.definition.version,
         "config_hash": ITEM.config_version.config_hash,
@@ -97,7 +97,7 @@ def report(**over: Any) -> dict[str, Any]:
         "daily_r_path": "/nowhere/daily.csv",
         "daily_r_sha256": "f" * 64,
         "perturbations": _perturbations(),
-        "one_slot": {"max_drawdown": 0.02, "trades": 400},
+        "one_slot": {"max_drawdown": 0.02, "typical_year_drawdown": 0.02, "trades": 600},
         "windows": [{"expectancy_r": -1.0}] * 11,  # old field: never read
         "gate_v2": {"verdict": "PASS", "checks": []},
         "holdout": {
@@ -235,7 +235,9 @@ def test_legacy_report_refused_with_reason(ledger: Ledger) -> None:
         "stressed": {"profit_factor": 1.3},
         "holdout": {"label": "holdout (first use)", "evidence": [{"x": 1}]},
     }
-    assert refusals(legacy, ledger) == ["report predates the Phase 8 gate (schema 1)"]
+    assert refusals(legacy, ledger) == [
+        "report predates the current gate (schema 3): run validate again"
+    ]
 
 
 def test_promotion_recomputes_gate_from_trades(ledger: Ledger) -> None:
@@ -311,11 +313,11 @@ def test_has_live_blocks_second_promotion(ledger: Ledger, status: StrategyStatus
         ({"holdout": None}, "holdout"),
         ({"holdout__evidence": []}, "evidence"),
         ({"trades_r__holdout_stressed": None}, "holdout_present"),
-        ({"one_slot__max_drawdown": 0.041}, "one_slot_drawdown"),
+        ({"one_slot__typical_year_drawdown": 0.041}, "one_slot_drawdown"),
         ({"holdout__label": "holdout (second use)"}, "first use"),
         # every base trade in the first 3-month window: the others are empty
         (
-            {"trades_r__base": _rows(400, IN_SAMPLE_START, 5.0)},
+            {"trades_r__base": _rows(600, IN_SAMPLE_START, 3.0)},
             "positive_windows",
         ),
         ({"perturbations": []}, "not exactly the single and pairwise"),
@@ -326,7 +328,7 @@ def test_has_live_blocks_second_promotion(ledger: Ledger, status: StrategyStatus
             "outside the granted holdout window",
         ),
         (
-            {"trades_r__base": _rows(400, datetime(2023, 1, 1, tzinfo=UTC), 60.0)},
+            {"trades_r__base": _rows(600, datetime(2023, 1, 1, tzinfo=UTC), 40.0)},
             "outside the in-sample range",
         ),
     ],
@@ -388,6 +390,11 @@ def test_malformed_report_is_refused_not_crashed(ledger: Ledger, drop: str) -> N
     assert any("malformed" in r for r in refusals(broken, ledger))
 
 
+def test_report_without_typical_year_drawdown_is_malformed(ledger: Ledger) -> None:
+    broken = report(one_slot={"max_drawdown": 0.02, "trades": 600})
+    assert any("malformed" in r for r in refusals(broken, ledger))
+
+
 def test_negative_one_slot_drawdown_is_malformed(ledger: Ledger) -> None:
     reasons = refusals(report(one_slot__max_drawdown=-0.02), ledger)
     assert any("malformed" in r and "positive fraction" in r for r in reasons), reasons
@@ -419,8 +426,8 @@ def _without(rows: list[dict[str, Any]], *keys: str) -> list[dict[str, Any]]:
 
 
 def test_report_without_cells_refused(ledger: Ledger) -> None:
-    old = _without(_rows(400, IN_SAMPLE_START), "regime", "volatility")
-    unlabelled = [{**row, "regime": "UNKNOWN"} for row in _rows(400, IN_SAMPLE_START)]
+    old = _without(_rows(600, IN_SAMPLE_START), "regime", "volatility")
+    unlabelled = [{**row, "regime": "UNKNOWN"} for row in _rows(600, IN_SAMPLE_START)]
     for stressed in (old, unlabelled, []):
         reasons = refusals(report(trades_r__stressed=stressed), ledger)
         (no_cells,) = [r for r in reasons if r.startswith(NO_CELLS)]

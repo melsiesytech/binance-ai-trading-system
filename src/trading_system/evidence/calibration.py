@@ -2,7 +2,8 @@
 
 Synthetic strategies with fixed-R outcomes (+2 R win, -1 R loss) are pushed through the
 real ``evaluate_gate``. Four scenarios, each ``runs`` times with its own seeded stream, all
-with ``calibration.power_trades`` in-sample trades:
+with ``calibration.power_trades`` in-sample trades at ``calibration.trades_per_year``
+(together the length of the history) and a holdout of ``holdout.span_days`` at the same rate:
 
 * null single: one zero-edge strategy (true mean exactly 0 R);
 * null best-of-N: N zero-edge variants on the same period, the one with the highest Sharpe
@@ -45,11 +46,16 @@ from trading_system.evidence.gate import (
     evaluate_gate,
     load_gate,
 )
+from trading_system.evidence.inputs import window_expectancies
 from trading_system.evidence.parity import ParityResult
-from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
+from trading_system.evidence.stats import (
+    Insufficient,
+    TradeR,
+    expectancy_lower_bound,
+    typical_year_drawdown,
+)
 
 REFERENCE_END = datetime(2026, 1, 1, tzinfo=UTC)  # in-sample ends here, holdout follows
-HOLDOUT_DAYS = 182
 # Changing a scenario or these constants changes what a calibration proves: bump
 # gate.GATE_CODE_VERSION with it, which voids calibration_sha256 and approved_sha256.
 CLUSTER_SHOCK = 0.1  # null clustered: win probability 1/3 +/- this per calendar week
@@ -102,6 +108,11 @@ class _Draw:
 
 def _period(years: float) -> tuple[datetime, datetime]:
     return REFERENCE_END - timedelta(days=365.25 * years), REFERENCE_END
+
+
+def _holdout_trades(trades_per_year: int, holdout_days: int) -> int:
+    """The trades a strategy at this rate closes in the holdout."""
+    return round(trades_per_year * holdout_days / 365.25)
 
 
 def _draw(
@@ -172,27 +183,19 @@ def _daily(draw: _Draw, index: pd.DatetimeIndex) -> np.ndarray:
     return np.bincount(day[keep], weights=draw.r[keep], minlength=len(index)).astype(float)
 
 
-def _windows(draw: _Draw, start: datetime, end: datetime, window_months: int) -> list[float | None]:
-    """Mean R per calendar ``window_months`` window over [start, end); None when empty."""
-
-    def window(at: datetime) -> int:
-        return (at.year * 12 + at.month - 1) // window_months
-
-    first = window(start)
-    count = window(end - timedelta(microseconds=1)) - first + 1
-    sums, counts = np.zeros(count), np.zeros(count)
-    for c, r in zip(draw.closes, draw.r, strict=True):
-        i = window(datetime.fromtimestamp(float(c), UTC)) - first
-        sums[i] += r
-        counts[i] += 1
-    return [None if n == 0 else float(s / n) for s, n in zip(sums, counts, strict=True)]
-
-
-def _max_drawdown(r: np.ndarray, risk_fraction: float) -> float:
-    """Peak-to-trough share of equity compounding each trade's R x risk_fraction."""
-    equity = np.concatenate(([1.0], np.cumprod(1.0 + r * risk_fraction)))
-    peak = np.maximum.accumulate(equity)
-    return float(np.clip(np.max(1.0 - equity / peak), 0.0, 1.0))
+def _one_slot(
+    trades: list[TradeR], risk_fraction: float, start: datetime, end: datetime
+) -> OneSlotResult:
+    """The trades as the one-slot run: equity compounds each trade's R x risk_fraction."""
+    equity = np.cumprod([1.0 + t.r * risk_fraction for t in trades])
+    peak = np.maximum.accumulate(np.concatenate(([1.0], equity)))[1:]
+    return OneSlotResult(
+        trades=trades,
+        max_drawdown=float(np.clip(np.max(1.0 - equity / peak), 0.0, 1.0)),
+        typical_year_drawdown=typical_year_drawdown(
+            [t.closed for t in trades], equity.tolist(), 1.0, start, end
+        ),
+    )
 
 
 def _inputs(
@@ -220,12 +223,12 @@ def _inputs(
         in_sample=trades,
         in_sample_stressed=trades,  # costs are already inside R
         holdout_stressed=_trades(holdout),
-        windows_r=_windows(draw, start, end, window_months),
+        windows_r=window_expectancies(trades, start, end, window_months),
         perturbation_bounds=bounds,
         family_daily=daily,
         all_selecting_daily=daily,
         family_size=family_size,
-        one_slot=OneSlotResult(trades=trades, max_drawdown=_max_drawdown(draw.r, risk_fraction)),
+        one_slot=_one_slot(trades, risk_fraction, start, end),
         baseline=None,
         missing_r_share=0.0,
         # parity is not what calibration measures: every scenario carries a passing one
@@ -239,25 +242,27 @@ def synthetic_inputs(
     rng: np.random.Generator,
     *,
     window_months: int,
+    trades_per_year: int,
+    holdout_days: int,
     pairs: int = 8,
-    years: float = 3.0,
     risk_fraction: float = 0.0025,
     confidence: float = 0.95,
     n_boot: int = 10_000,
     boot_seed: int = 0,
 ) -> GateInputs:
-    """One synthetic strategy: ``n_trades`` in-sample trades over ``years`` ending at
-    ``REFERENCE_END``, R +2 with probability (1 + edge_r) / 3 else -1 (true mean edge_r),
-    close times uniform, pairs uniform among ``pairs``; a holdout of ``n_trades // 5``
-    trades over the next 182 days; the one-slot run is the in-sample trades; no baseline.
+    """One synthetic strategy: ``n_trades`` in-sample trades at ``trades_per_year`` ending
+    at ``REFERENCE_END``, R +2 with probability (1 + edge_r) / 3 else -1 (true mean edge_r),
+    close times uniform, pairs uniform among ``pairs``; a holdout of the next
+    ``holdout_days`` at the same trade rate; the one-slot run is the in-sample trades; no baseline.
     ``perturbation_bounds`` is the in-sample bound at ``confidence`` (empty if insufficient);
-    ``windows_r`` uses calendar windows of ``window_months`` (gate.yaml robustness).
+    ``windows_r`` uses the gate's own windows of ``window_months`` (gate.yaml robustness).
     """
     if n_trades < 1:
         raise ValueError(f"n_trades must be at least 1, got {n_trades}")
-    start, end = _period(years)
+    start, end = _period(n_trades / trades_per_year)
     draw = _draw(edge_r, n_trades, rng, start, end, pairs)
-    holdout = _draw(edge_r, n_trades // 5, rng, end, end + timedelta(days=HOLDOUT_DAYS), pairs)
+    n_holdout = _holdout_trades(trades_per_year, holdout_days)
+    holdout = _draw(edge_r, n_holdout, rng, end, end + timedelta(days=holdout_days), pairs)
     index = _day_index(start, end)
     daily = pd.DataFrame({CANDIDATE: _daily(draw, index)}, index=index)
     return _inputs(
@@ -286,9 +291,10 @@ def best_of_null_inputs(
     rng: np.random.Generator,
     *,
     window_months: int,
+    trades_per_year: int,
+    holdout_days: int,
     variants: int = 50,
     pairs: int = 8,
-    years: float = 3.0,
     risk_fraction: float = 0.0025,
     confidence: float = 0.95,
     n_boot: int = 10_000,
@@ -299,13 +305,14 @@ def best_of_null_inputs(
     and the family (so PBO applies when ``variants`` reaches the family threshold)."""
     if variants < 2:
         raise ValueError(f"variants must be at least 2, got {variants}")
-    start, end = _period(years)
+    start, end = _period(n_trades / trades_per_year)
     index = _day_index(start, end)
     draws = [_draw(0.0, n_trades, rng, start, end, pairs) for _ in range(variants)]
     names = [f"v{i:02d}" for i in range(variants)]
     daily = pd.DataFrame({n: _daily(d, index) for n, d in zip(names, draws, strict=True)}, index)
     best = max(range(variants), key=lambda i: _sharpe(daily[names[i]].to_numpy()))
-    holdout = _draw(0.0, n_trades // 5, rng, end, end + timedelta(days=HOLDOUT_DAYS), pairs)
+    n_holdout = _holdout_trades(trades_per_year, holdout_days)
+    holdout = _draw(0.0, n_holdout, rng, end, end + timedelta(days=holdout_days), pairs)
     return _inputs(
         draws[best],
         holdout,
@@ -327,22 +334,23 @@ def clustered_null_inputs(
     rng: np.random.Generator,
     *,
     window_months: int,
+    trades_per_year: int,
+    holdout_days: int,
     pairs: int = 8,
-    years: float = 3.0,
     risk_fraction: float = 0.0025,
     confidence: float = 0.95,
     n_boot: int = 10_000,
     boot_seed: int = 0,
 ) -> GateInputs:
     """One zero-edge strategy (family of 1) from ``_draw_clustered``: bursty weeks sharing a
-    win-rate shock; the holdout (``n_trades // 5`` trades over the next 182 days) comes from
-    the same process. Otherwise as ``synthetic_inputs``."""
+    win-rate shock; the holdout comes from the same process. Otherwise as ``synthetic_inputs``."""
     if n_trades < 1:
         raise ValueError(f"n_trades must be at least 1, got {n_trades}")
-    start, end = _period(years)
+    start, end = _period(n_trades / trades_per_year)
     draw = _draw_clustered(n_trades, rng, start, end, pairs=pairs)
-    holdout_end = end + timedelta(days=HOLDOUT_DAYS)
-    holdout = _draw_clustered(n_trades // 5, rng, end, holdout_end, pairs=pairs)
+    holdout_end = end + timedelta(days=holdout_days)
+    n_holdout = _holdout_trades(trades_per_year, holdout_days)
+    holdout = _draw_clustered(n_holdout, rng, end, holdout_end, pairs=pairs)
     index = _day_index(start, end)
     daily = pd.DataFrame({CANDIDATE: _daily(draw, index)}, index=index)
     return _inputs(
@@ -402,6 +410,8 @@ def calibrate(
     n_boot, boot_seed = cfg.bootstrap.samples, cfg.bootstrap.seed
     common: dict[str, Any] = {
         "window_months": cfg.robustness.window_months,
+        "trades_per_year": cal.trades_per_year,
+        "holdout_days": cfg.holdout.span_days,
         "risk_fraction": float(risk_per_trade),
         "confidence": confidence,
         "n_boot": n_boot,
@@ -457,6 +467,7 @@ def write_reports(
             "null_best_of": cal.null_best_of,
             "power_edge_r": str(cal.power_edge_r),
             "power_trades": cal.power_trades,
+            "trades_per_year": cal.trades_per_year,
             "min_power_passes": cal.min_power_passes,
         },
         "failed": failed_targets(cfg, result),
@@ -474,7 +485,7 @@ def write_reports(
         f"- Risk: max_drawdown {result.risk_max_drawdown}, risk_per_trade "
         f"{result.risk_per_trade} (config/risk/provisional.yaml)",
         f"- Seed: {seed}; runs: {result.runs} (targets are per {cal.runs} runs); "
-        f"{cal.power_trades} in-sample trades in every scenario",
+        f"{cal.power_trades} in-sample trades at {cal.trades_per_year} a year in every scenario",
         "",
         "| Scenario | Gate passes | Target |",
         "|---|---|---|",

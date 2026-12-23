@@ -160,7 +160,7 @@ def test_screen_bench_prints_rate(
     url = f"sqlite:///{tmp_path / 'ledger.db'}"
     run_migrations(url)
     engine = make_engine(url)
-    now = datetime(2025, 9, 1, 12, tzinfo=UTC)  # holdout window starts 2025-03-03
+    now = datetime(2026, 3, 2, 12, tzinfo=UTC)  # holdout window starts 2025-03-03
     anchor_end(Ledger(engine), now)
     engine.dispose()
     monkeypatch.setenv("DATABASE_URL", url)

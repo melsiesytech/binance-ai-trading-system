@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ CFG = load_gate(GATE_YAML)
 RISK_DD = Decimal("0.05")
 RISK_RPT = Decimal("0.0025")
 WM = 3  # window months
+PERIOD: dict[str, int] = {"window_months": WM, "trades_per_year": 133, "holdout_days": 364}
 
 
 def _cfg(**sections: dict[str, Any]) -> GateConfig:
@@ -52,36 +54,36 @@ LOOSE = {
         "min_dsr_probability_small_family": "0.0001",
         "max_pbo": "1",
     },
-    "holdout": {"min_expectancy_r": "-100", "min_lower_bound_r": "-100"},
+    "holdout": {"min_expectancy_r": "-100"},
     "robustness": {
         "min_positive_window_share": "0",
         "min_perturbed_lower_bound_r": "-100",
         "max_trade_share": "1",
-        "max_pair_share": "1",
+        "min_best_pair_out_bound_r": "-100",
     },
     "one_slot": {"max_drawdown_share_of_risk_limit": "1", "lower_bound_confidence": "0.5"},
 }
 
 
 def test_synthetic_inputs_shape() -> None:
-    inputs = synthetic_inputs(0.2, 400, np.random.default_rng(1), window_months=WM)
+    inputs = synthetic_inputs(0.2, 600, np.random.default_rng(1), **PERIOD)
     assert inputs.candidate == "candidate"
-    assert len(inputs.in_sample) == 400
+    assert len(inputs.in_sample) == 600
     assert inputs.in_sample_stressed == inputs.in_sample
-    assert inputs.holdout_stressed is not None and len(inputs.holdout_stressed) == 80
+    assert inputs.holdout_stressed is not None and len(inputs.holdout_stressed) == 133
     assert {t.r for t in inputs.in_sample} <= {2.0, -1.0}
     assert len({t.pair for t in inputs.in_sample}) == 8
     assert all(t.closed < REFERENCE_END for t in inputs.in_sample)
     assert all(t.closed >= REFERENCE_END for t in inputs.holdout_stressed)
     closes = [t.closed for t in inputs.in_sample]
     assert closes == sorted(closes)
-    assert len(inputs.windows_r) == 12  # three years of calendar quarters
+    assert len(inputs.windows_r) == 18  # 4.5 years; the last days join the last quarter
     assert len(inputs.perturbation_bounds) == 1
     assert inputs.baseline is None and inputs.missing_r_share == 0.0
     assert inputs.family_size == 1
     assert list(inputs.all_selecting_daily.columns) == ["candidate"]
     assert inputs.one_slot.trades == inputs.in_sample
-    assert 0.0 < inputs.one_slot.max_drawdown < 1.0
+    assert 0.0 < inputs.one_slot.typical_year_drawdown <= inputs.one_slot.max_drawdown < 1.0
     start = min(closes)
     expected = daily_r(inputs.in_sample, start, REFERENCE_END)
     got = inputs.family_daily["candidate"]
@@ -90,31 +92,61 @@ def test_synthetic_inputs_shape() -> None:
     assert got.sum() == pytest.approx(sum(t.r for t in inputs.in_sample))
 
 
+@pytest.mark.parametrize("name", ["single", "best", "clustered"])
+def test_every_scenario_has_the_same_period_and_counts(name: str) -> None:
+    rng = np.random.default_rng(9)
+    inputs = {
+        "single": lambda: synthetic_inputs(0.0, 600, rng, **PERIOD),
+        "best": lambda: best_of_null_inputs(600, rng, variants=3, **PERIOD),
+        "clustered": lambda: clustered_null_inputs(600, rng, **PERIOD),
+    }[name]()
+    holdout = inputs.holdout_stressed
+    assert holdout is not None
+    assert (len(inputs.in_sample), len(holdout)) == (600, 133)  # 364 days at 133 a year
+    first = REFERENCE_END - timedelta(days=365.25 * 600 / 133)
+    assert all(first <= t.closed < REFERENCE_END for t in inputs.in_sample)
+    assert min(t.closed for t in inputs.in_sample) < first + timedelta(days=60)
+    assert all(REFERENCE_END <= t.closed < REFERENCE_END + timedelta(days=364) for t in holdout)
+
+
+def test_calibrate_uses_the_configured_rate_and_holdout_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict[str, Any]] = []
+    real = calibration.synthetic_inputs
+
+    def spy(*a: Any, **kw: Any) -> Any:
+        seen.append(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(calibration, "synthetic_inputs", spy)
+    calibrate(_cfg(calibration={"trades_per_year": 200}), RISK_DD, RISK_RPT, runs=1, seed=0)
+    assert {(kw["trades_per_year"], kw["holdout_days"]) for kw in seen} == {(200, 364)}
+
+
 def test_zero_edge_has_zero_mean_and_planted_edge_shows() -> None:
     rng = np.random.default_rng(3)
-    null = synthetic_inputs(0.0, 20_000, rng, window_months=WM)
-    edge = synthetic_inputs(0.2, 20_000, rng, window_months=WM)
+    null = synthetic_inputs(0.0, 20_000, rng, **PERIOD)
+    edge = synthetic_inputs(0.2, 20_000, rng, **PERIOD)
     assert np.mean([t.r for t in null.in_sample]) == pytest.approx(0.0, abs=0.04)
     assert np.mean([t.r for t in edge.in_sample]) == pytest.approx(0.2, abs=0.04)
 
 
 def test_one_slot_drawdown_compounds_risk_fraction() -> None:
-    small = synthetic_inputs(
-        0.0, 400, np.random.default_rng(5), risk_fraction=0.001, window_months=WM
-    )
-    big = synthetic_inputs(0.0, 400, np.random.default_rng(5), risk_fraction=0.01, window_months=WM)
+    small = synthetic_inputs(0.0, 600, np.random.default_rng(5), risk_fraction=0.001, **PERIOD)
+    big = synthetic_inputs(0.0, 600, np.random.default_rng(5), risk_fraction=0.01, **PERIOD)
     assert big.one_slot.max_drawdown > small.one_slot.max_drawdown
 
 
 def test_null_best_of_50_selects_max_sharpe_variant() -> None:
-    inputs = best_of_null_inputs(400, np.random.default_rng(7), variants=50, window_months=WM)
+    inputs = best_of_null_inputs(600, np.random.default_rng(7), variants=50, **PERIOD)
     daily = inputs.all_selecting_daily
     assert daily.shape[1] == 50 and inputs.family_size == 50
     assert inputs.family_daily.equals(daily)
     sharpes = daily.mean() / daily.std(ddof=1)
     assert inputs.candidate == sharpes.idxmax()
     assert daily[inputs.candidate].sum() == pytest.approx(sum(t.r for t in inputs.in_sample))
-    assert inputs.holdout_stressed is not None and len(inputs.holdout_stressed) == 80
+    assert inputs.holdout_stressed is not None and len(inputs.holdout_stressed) == 133
     assert not daily.isna().any().any()
 
 
@@ -167,9 +199,9 @@ def _write_result(
     path: Path,
     cfg: GateConfig,
     *,
-    counts: tuple[int, int, int, int] = (0, 0, 0, 100),
+    counts: tuple[int, int, int, int] = (0, 0, 0, 1000),
     passed: bool | None = None,
-    runs: int = 100,
+    runs: int = 1000,
     risk: tuple[Decimal, Decimal] = (RISK_DD, RISK_RPT),
 ) -> Path:
     """A calibration JSON as ``write_reports`` writes it; ``passed`` defaults to the truth."""
@@ -261,18 +293,18 @@ def test_calibrate_uses_risk_per_trade_and_cfg_windows(monkeypatch: pytest.Monke
 
 
 def test_windows_follow_window_months() -> None:
-    six = synthetic_inputs(0.0, 400, np.random.default_rng(1), window_months=6)
-    assert len(six.windows_r) == 6
+    six = synthetic_inputs(0.0, 600, np.random.default_rng(1), **(PERIOD | {"window_months": 6}))
+    assert len(six.windows_r) == 9
     assert not hasattr(calibration, "WINDOW_MONTHS")
 
 
 def test_clustered_null_is_bursty_with_week_shocks_and_zero_edge() -> None:
     rng = np.random.default_rng(4)
-    inputs = clustered_null_inputs(400, rng, window_months=WM)
+    inputs = clustered_null_inputs(600, rng, **PERIOD)
     assert inputs.candidate == "candidate" and inputs.family_size == 1
     assert list(inputs.all_selecting_daily.columns) == ["candidate"]
-    assert len(inputs.in_sample) == 400
-    assert inputs.holdout_stressed is not None and len(inputs.holdout_stressed) == 80
+    assert len(inputs.in_sample) == 600
+    assert inputs.holdout_stressed is not None and len(inputs.holdout_stressed) == 133
     assert {t.r for t in inputs.in_sample} <= {2.0, -1.0}
     weeks = pd.Series(
         1,
@@ -311,7 +343,7 @@ def test_clustered_week_shock_moves_win_rate_by_a_tenth() -> None:
 def test_failed_targets_include_null_clustered() -> None:
     cfg = _cfg()
     result = CalibrationResult(
-        0, 0, 6, 100, 100, cfg.thresholds_sha256(), "0.05", "0.0025", "", False
+        0, 0, 60, 1000, 1000, cfg.thresholds_sha256(), "0.05", "0.0025", "", False
     )
     failed = failed_targets(cfg, result)
     assert [f.split(":")[0] for f in failed] == ["null_clustered"]
@@ -362,7 +394,9 @@ def test_sign_refused_for_failed_result(tmp_path: Path) -> None:
     assert load_gate(gate).approved_sha256 is None
 
 
-@pytest.mark.parametrize("counts", [(6, 0, 0, 100), (0, 6, 0, 100), (0, 0, 6, 100), (0, 0, 0, 79)])
+@pytest.mark.parametrize(
+    "counts", [(51, 0, 0, 1000), (0, 51, 0, 1000), (0, 0, 51, 1000), (0, 0, 0, 799)]
+)
 def test_sign_refused_for_forged_passed_flag(
     tmp_path: Path, counts: tuple[int, int, int, int]
 ) -> None:
@@ -376,7 +410,7 @@ def test_sign_refused_for_forged_passed_flag(
 
 def test_sign_refused_for_forged_run_count(tmp_path: Path) -> None:
     gate = _calibrated_copy(tmp_path)
-    forged = _write_result(tmp_path, load_gate(gate), counts=(0, 0, 0, 10), runs=10, passed=True)
+    forged = _write_result(tmp_path, load_gate(gate), counts=(0, 0, 0, 100), runs=100, passed=True)
     with pytest.raises(SignRefused, match="counts"):
         sign_gate(gate, forged, RISK_DD, RISK_RPT)
 
@@ -411,7 +445,7 @@ def test_edit_after_signing_voids_signature_and_calibration(tmp_path: Path) -> N
 def _result_for(cfg: GateConfig) -> CalibrationResult:
     key = calibration_key(cfg, RISK_DD, RISK_RPT)
     return CalibrationResult(
-        0, 0, 0, 100, 100, cfg.thresholds_sha256(), "0.05", "0.0025", key, True
+        0, 0, 0, 1000, 1000, cfg.thresholds_sha256(), "0.05", "0.0025", key, True
     )
 
 
@@ -441,7 +475,7 @@ def test_record_calibration_refuses_a_failed_result(tmp_path: Path) -> None:
 
 
 def test_synthetic_daily_frame_has_no_gaps() -> None:
-    inputs = synthetic_inputs(0.0, 400, np.random.default_rng(2), window_months=WM)
+    inputs = synthetic_inputs(0.0, 600, np.random.default_rng(2), **PERIOD)
     idx = inputs.family_daily.index
     assert isinstance(idx, pd.DatetimeIndex)
     assert (idx[1:] - idx[:-1] == pd.Timedelta(days=1)).all()
@@ -451,9 +485,9 @@ def test_calibration_inputs_carry_passing_parity() -> None:
     from trading_system.evidence.parity import ParityResult
 
     for build in (
-        lambda: synthetic_inputs(0.2, 400, np.random.default_rng(1), window_months=WM),
-        lambda: best_of_null_inputs(400, np.random.default_rng(7), variants=4, window_months=WM),
-        lambda: clustered_null_inputs(400, np.random.default_rng(3), window_months=WM),
+        lambda: synthetic_inputs(0.2, 600, np.random.default_rng(1), **PERIOD),
+        lambda: best_of_null_inputs(600, np.random.default_rng(7), variants=4, **PERIOD),
+        lambda: clustered_null_inputs(600, np.random.default_rng(3), **PERIOD),
     ):
         inputs = build()
         n = len(inputs.in_sample)

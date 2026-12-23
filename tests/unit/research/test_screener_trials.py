@@ -126,7 +126,7 @@ def _screen(
 
 @pytest.fixture
 def anchored(ledger: Ledger) -> Ledger:
-    anchor_end(ledger, NOW)  # in-sample ends 182 days earlier: 2026-01-01 is well after END
+    anchor_end(ledger, NOW)  # in-sample ends 364 days earlier: 2025-07-02 is well after END
     return ledger
 
 

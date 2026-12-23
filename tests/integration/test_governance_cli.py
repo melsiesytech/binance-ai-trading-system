@@ -125,18 +125,18 @@ def test_adoption_cli_writes_reports(
     args = ["governance", "adoption-calibration", "--out", str(out_dir)]
     code = main(args)
     out = json.loads(capsys.readouterr().out)
-    # the shipped values miss the null target (tests/unit/governance/test_adoption.py)
-    assert (code, out["passed"], out["runs"], out["seed"]) == (1, False, 100, 0)
+    # the shipped values pass (tests/unit/governance/test_adoption.py)
+    assert (code, out["passed"], out["runs"], out["seed"]) == (0, True, 100, 0)
     stem = f"adoption-{out['rules_sha256'][:8]}"
     assert json.loads((out_dir / f"{stem}.json").read_text()) == out
-    assert "- Result: FAIL" in (out_dir / f"{stem}.md").read_text()
+    assert "- Result: PASS" in (out_dir / f"{stem}.md").read_text()
 
-    path = config_dir / "intelligence/governance.yaml"  # the tmp copy: an easy target
+    path = config_dir / "intelligence/governance.yaml"  # the tmp copy: an impossible target
     text = path.read_text()
-    assert "max_null_adoptions: 5" in text
-    path.write_text(text.replace("max_null_adoptions: 5", "max_null_adoptions: 100"))
-    assert main(args) == 0
-    assert json.loads(capsys.readouterr().out)["passed"] is True
+    assert "min_power_adoptions: 80" in text
+    path.write_text(text.replace("min_power_adoptions: 80", "min_power_adoptions: 101"))
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["passed"] is False
 
 
 def test_adoption_cli_unusable_rules(
@@ -182,7 +182,7 @@ def test_replay_cli_one_seed(
 def test_replay_cli_exits_zero_on_pass(
     config_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    path = config_dir / "intelligence/governance.yaml"  # the tmp copy: an easy target
+    path = config_dir / "intelligence/governance.yaml"  # the tmp copy: an impossible target
     text = path.read_text()
     assert "min_detections: 80" in text and "max_false_suspensions: 10" in text
     text = text.replace("min_detections: 80", "min_detections: 1")
@@ -251,7 +251,7 @@ def test_committed_rulebook_current(
     assert out["evidence"] == {
         "gate_calibration": "missing",
         "governance_replay": "passing",  # D-82: mean 81.46 / 9.42 over 100 replays
-        "model_adoption_calibration": "failing",
+        "model_adoption_calibration": "passing",
     }
 
 

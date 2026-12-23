@@ -168,7 +168,7 @@ def _parity(
 
 
 def _gate_verdict(directory: Path, key: str, spec: str, notes: list[str]) -> str | None:
-    """``gate_v2.verdict`` of the newest (by name) schema-2 report of ``spec``. An
+    """``gate_v2.verdict`` of the newest (by name) schema-3 report of ``spec``. An
     unreadable report of this strategy that is newer leaves the verdict unknown. Only names
     ``<key>-<version>-<YYYYmmddTHHMMSS>.json`` (as ``validate`` writes them) are this
     strategy's: ``<key>-*`` would also match a longer key."""

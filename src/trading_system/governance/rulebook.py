@@ -90,7 +90,7 @@ RULES: tuple[RuleText, ...] = (
     _e(
         "sample.min_in_sample_trades",
         "at least {value} in-sample trades, otherwise the verdict is INSUFFICIENT",
-        "6.4 item 1: a short sample cannot show an edge",
+        "owner decision D-42 (2026-12-22): a 0.2 R edge cannot be told from luck on fewer",
     ),
     _e(
         "sample.min_holdout_trades",
@@ -167,17 +167,8 @@ RULES: tuple[RuleText, ...] = (
     _e(
         "holdout.min_expectancy_r",
         "the holdout mean at stressed costs is above {value} R",
-        "6.4 item 4: unseen data must agree in sign",
-    ),
-    _e(
-        "holdout.lower_bound_confidence",
-        "the holdout lower bound is one-sided at confidence {value}",
-        "6.4 item 4: a smaller sample gets a lower confidence, not no bound",
-    ),
-    _e(
-        "holdout.min_lower_bound_r",
-        "that bound is above {value} R",
-        "6.4 item 4: the holdout edge after costs must be positive",
+        "owner decision D-42 (2026-12-22): unseen data must agree in sign; a lower bound on so "
+        "few trades refused most real edges",
     ),
     _e(
         "holdout.max_accesses_per_spec",
@@ -201,7 +192,8 @@ RULES: tuple[RuleText, ...] = (
     ),
     _e(
         "robustness.window_months",
-        "walk-forward windows are {value} months long",
+        "walk-forward windows are {value} months long; a leftover shorter than that joins the "
+        "window before it",
         "6.4 item 5: the edge is checked period by period",
     ),
     _e(
@@ -226,14 +218,22 @@ RULES: tuple[RuleText, ...] = (
         "6.4 item 5: one outlier is not an edge",
     ),
     _e(
-        "robustness.max_pair_share",
-        "no single pair is more than a share of {value} of net in-sample R",
-        "6.4 item 5: one pair's history is not an edge",
+        "robustness.best_pair_out_confidence",
+        "without the pair that earned the most, the in-sample lower bound at stressed costs is "
+        "one-sided at confidence {value}",
+        "owner decision D-42 (2026-12-22): one pair's history is not an edge",
+    ),
+    _e(
+        "robustness.min_best_pair_out_bound_r",
+        "that bound is above {value} R; a strategy that trades one pair fails",
+        "owner decision D-42 (2026-12-22): the other pairs must earn on their own",
     ),
     _e(
         "one_slot.max_drawdown_share_of_risk_limit",
-        "the one-slot system run's drawdown is at most {value} times the risk drawdown limit",
-        "6.4 item 7: the system needs margin to its drawdown breaker",
+        "in the one-slot system run, the drawdown of a typical 12 months (median of the rolling "
+        "12-month windows) is at most {value} times the risk drawdown limit",
+        "owner decision D-42 (2026-12-22): the system needs margin to its drawdown breaker; the "
+        "drawdown of a whole history grows with its length",
     ),
     _e(
         "one_slot.lower_bound_confidence",
@@ -274,6 +274,12 @@ RULES: tuple[RuleText, ...] = (
         "calibration.power_trades",
         "every calibration scenario has {value} in-sample trades",
         "6.4: the power claim holds for this sample size",
+    ),
+    _e(
+        "calibration.trades_per_year",
+        "the simulated strategies close {value} trades a year, in-sample and in the holdout",
+        "owner decision D-42 (2026-12-22): the rate sets the length of the history and the "
+        "size of the holdout; a slower strategy needs a longer history",
     ),
     _e(
         "calibration.min_power_passes",
@@ -438,8 +444,14 @@ RULES: tuple[RuleText, ...] = (
     ),
     _g(
         "models.lower_bound_confidence",
-        "the out-of-sample lower bound is one-sided at confidence {value}",
-        "6.6: as the gate's holdout bound",
+        "the out-of-sample lower bound of a fold is one-sided at confidence {value}",
+        "6.6: a fold is a small sample, so the claim per fold is modest",
+    ),
+    _g(
+        "models.pooled_confidence",
+        "over all folds together, the kept trades also beat the trades they are compared with "
+        "at one-sided confidence {value}",
+        "6.6, owner decision D-92: folds alone adopted 20 of 100 models without skill",
     ),
     _g(
         "models.bootstrap_samples",

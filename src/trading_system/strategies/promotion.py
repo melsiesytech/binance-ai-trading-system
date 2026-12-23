@@ -5,7 +5,7 @@ Nothing here runs by itself: every change is an owner command with a reason, wri
 ledger transaction of a new strategy row, its ``StrategyTransition`` and a ``strategy.*``
 system event (``governance.states``). Promotion is CONFIRMED -> PAPER and is refused unless
 the evidence gate (config/intelligence/gate.yaml) is signed by the owner and calibrated for
-the current risk settings, the report (schema 2) belongs to exactly the current strategy
+the current risk settings, the report (schema 3) belongs to exactly the current strategy
 version, config and code, its stressed in-sample trades carry the regime and volatility of
 each trade (the regime cells), the ledger holds a granted holdout access for that spec whose
 window is the report's holdout (every holdout trade inside it) and a one-slot reference for

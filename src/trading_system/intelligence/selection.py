@@ -7,8 +7,9 @@ other strategy was excluded. ``rank`` scores the selected candidates:
     score = expected_edge × regime_confidence × liquidity_factor − cost_penalty
 
 With promotion evidence (``basis`` ``CELLS_BASIS``) ``expected_edge`` is the lower-bound
-expectancy of the candidate's regime cell (trend x volatility); research evidence keeps the
-shrunk point estimate.
+expectancy of the candidate's regime cell (trend x volatility), already at stressed costs, so
+``cost_penalty`` is 0 (D-90); research evidence keeps the shrunk point estimate and the
+penalty. Equal promoted scores go to the candidate with the lower round-trip cost in R.
 
 ``top`` returns the single candidate that may become a proposal (one open trade at a time),
 or None for NO_TRADE. Nothing here sizes, approves or places a trade: the risk engine
@@ -214,32 +215,53 @@ def _score(c: Candidate, ev: Evidence, research: bool) -> Ranked:
     distance = (c.entry_price - c.stop) / c.entry_price if c.entry_price > 0 else math.nan
     cost = 2 * COST_PER_SIDE / distance if distance > 0 else math.inf
     edge = ev.edge(c.strategy_key, c.regime, c.volatility)
+    # an invalid stop has an infinite cost and keeps it: such a candidate never trades
+    penalty = 0.0 if ev.basis == CELLS_BASIS and math.isfinite(cost) else cost
     components = {
         "expected_edge": edge,
         "regime_confidence": conf,
         "liquidity_factor": liq,
-        "cost_penalty": cost,
+        "cost_penalty": penalty,
+        "cost_r": cost,
     }
     if research and ev.lookup(c.strategy_key, c.regime) is None:
         return Ranked(c, conf * liq, "research-no-evidence", components)
-    return Ranked(c, edge * conf * liq - cost, "evidence", components)
+    return Ranked(c, edge * conf * liq - penalty, "evidence", components)
+
+
+def _waived_cost(r: Ranked) -> float:
+    """The cost in R that the score leaves out (promotion evidence), 0 when it is subtracted."""
+    cost = r.components["cost_r"]
+    return 0.0 if r.components["cost_penalty"] == cost else cost
+
+
+def _order(r: Ranked) -> tuple[float, float, str, str]:
+    # rounded so that floating-point noise does not hide a tie from the cost comparison
+    score = round(r.score, 12) if math.isfinite(r.score) else r.score
+    return -score, _waived_cost(r), r.candidate.pair, r.candidate.strategy_key
+
+
+def _close(a: float, b: float) -> bool:
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
 
 
 def rank(candidates: Iterable[Candidate], evidence: Evidence, research: bool) -> list[Ranked]:
-    """Best first; equal scores ordered by pair then strategy key, so runs are repeatable."""
+    """Best first; equal scores ordered by the cost they leave out, then pair and strategy key,
+    so runs are repeatable."""
     scored = [_score(c, evidence, research) for c in candidates]
-    return sorted(scored, key=lambda r: (-r.score, r.candidate.pair, r.candidate.strategy_key))
+    return sorted(scored, key=_order)
 
 
 def top(ranked: list[Ranked], research: bool) -> Ranked | None:
     """The one candidate allowed to become a proposal, or None (NO_TRADE): nothing ranked,
-    a best score ≤ 0, or — outside research — a tie for first place."""
+    a best score ≤ 0, or — outside research — a tie for first place in both score and cost."""
     if not ranked or not ranked[0].score > 0:
         return None
-    if (
-        not research
-        and len(ranked) > 1
-        and math.isclose(ranked[0].score, ranked[1].score, rel_tol=1e-9, abs_tol=1e-12)
-    ):
+    if research:
+        return ranked[0]
+    # every score equal to the best one, not only the neighbours: noise may order them either way
+    best = max(r.score for r in ranked)
+    level = sorted((r for r in ranked if _close(r.score, best)), key=_waived_cost)
+    if len(level) > 1 and _close(_waived_cost(level[0]), _waived_cost(level[1])):
         return None
-    return ranked[0]
+    return level[0]

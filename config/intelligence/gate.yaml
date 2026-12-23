@@ -2,10 +2,10 @@
 # 2026-12-12-autonomous-research-design.md section 6.4). Replaces promotion.yaml (D-31).
 # ALL VALUES ARE PROVISIONAL. Nobody may sign them until a calibration run (Task 6,
 # `python -m trading_system evidence calibrate`) has passed for exactly these values:
-# zero-edge strategies pass in at most 5 of 100 runs (single trial, best-of-50, and a
+# zero-edge strategies pass in at most 50 of 1,000 runs (single trial, best-of-50, and a
 # clustered null whose trades come in bursts and share a week-level shock), and a planted
-# 0.2 R edge over 400 in-sample trades passes in at least 80 of 100. The null scenarios use
-# the power trade count (calibration.power_trades, 400 in-sample trades) too.
+# 0.2 R edge over 600 in-sample trades passes in at least 800 of 1,000. The null scenarios use
+# the power trade count (calibration.power_trades, 600 in-sample trades) too.
 # The calibration runs with config/risk/provisional.yaml risk_per_trade (one-slot drawdown)
 # and max_drawdown (one-slot limit). calibration_sha256 is written only by a passing
 # calibration and is sha256 over the thresholds hash plus both risk values, so a change of
@@ -19,7 +19,7 @@
 approved_sha256: null
 calibration_sha256: null
 sample:                            # short on any of these -> INSUFFICIENT
-  min_in_sample_trades: 300
+  min_in_sample_trades: 600        # D-42: fewer cannot tell a 0.2 R edge from luck
   min_holdout_trades: 30
   max_missing_r_share: "0.05"      # trades without risk_usdt (no R), share of all trades
 bootstrap:                         # whole UTC calendar weeks (Monday start), all pairs
@@ -39,11 +39,9 @@ deflation:
   cluster_cut: "0.5"               # effective trials: average-linkage cut on sqrt((1 - rho) / 2)
 holdout:
   min_expectancy_r: "0"            # point mean R at stressed costs must be above this
-  lower_bound_confidence: "0.80"
-  min_lower_bound_r: "0"           # bound must be above this
   max_accesses_per_spec: 1
   max_accesses_per_window: 10      # across all families
-  span_days: 182                   # most recent six months
+  span_days: 364                   # most recent 12 months (four rolls); equals holdout.SPAN
   roll_days: 91                    # window rolls forward each quarter
 robustness:
   window_months: 3
@@ -51,19 +49,21 @@ robustness:
   perturbation: "0.20"             # +/- single and pairwise parameter perturbations
   min_perturbed_lower_bound_r: "0" # every perturbed bound must be at least this
   max_trade_share: "0.10"          # of net in-sample R
-  max_pair_share: "0.30"           # of net in-sample R
+  best_pair_out_confidence: "0.80" # one-sided bound at stressed costs without the best pair
+  min_best_pair_out_bound_r: "0"   # that bound must be above this
 one_slot:
-  max_drawdown_share_of_risk_limit: "0.8"
+  max_drawdown_share_of_risk_limit: "0.8" # of a typical 12 months (median rolling window)
   lower_bound_confidence: "0.80"
   min_lower_bound_r: "0"           # bound must be above this
 calibration:
-  runs: 100
-  max_null_passes: 5               # single trial and best-of-N, each
-  max_null_clustered_passes: 5     # zero edge, bursty weeks with a +/-0.1 win-rate shock
+  runs: 1000                       # D-42: 100 runs left too much to chance; same rates (5%, 80%)
+  max_null_passes: 50              # single trial and best-of-N, each
+  max_null_clustered_passes: 50    # zero edge, bursty weeks with a +/-0.1 win-rate shock
   null_best_of: 50
   power_edge_r: "0.2"
-  power_trades: 400
-  min_power_passes: 80
+  power_trades: 600
+  trades_per_year: 133             # sets the history length (about 4.5 years) and the holdout size
+  min_power_passes: 800
 parity:                            # spec 6.3 / 6.4 item 6; provisional like every value here
   min_trade_match: "0.95"          # share of trades matching on entry and exit candle
   max_expectancy_diff_r: "0.05"    # |screener - Freqtrade| expectancy must be below this

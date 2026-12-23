@@ -31,7 +31,7 @@ from trading_system.strategies import registry as registry_module
 from trading_system.strategies.registry import load_registry
 
 START = datetime(2025, 1, 6, tzinfo=UTC)
-NOW = datetime(2025, 9, 1, 12, tzinfo=UTC)  # holdout window starts 2025-03-03
+NOW = datetime(2026, 3, 2, 12, tzinfo=UTC)  # holdout window starts 2025-03-03
 END = datetime(2025, 3, 3, tzinfo=UTC)  # where the stored candles end (8 weeks)
 KEY = "trend-pullback"
 EVER = datetime(1970, 1, 1, tzinfo=UTC)

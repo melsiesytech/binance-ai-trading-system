@@ -22,9 +22,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from scipy import stats
 
+from trading_system.evidence.holdout import ROLL, SPAN
 from trading_system.evidence.overfit import deflated_sharpe_probability, effective_trials, pbo_cscv
 from trading_system.evidence.parity import ParityResult, passes
 from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
@@ -32,7 +33,8 @@ from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower
 # Version of the gate's code: evaluate_gate, the calibration scenarios and the clustered-null
 # constants. Bump it whenever any of them changes: it is inside the thresholds hash, so a
 # code change voids both calibration_sha256 and approved_sha256 (recalibrate, re-sign).
-GATE_CODE_VERSION = "10.0"  # 10.0: item 6 (parity) evaluated; voids anything made with 8.0
+# 13.0 (D-42): typical-year drawdown, best pair out, mean-only holdout, longer calibration.
+GATE_CODE_VERSION = "13.0"
 PARITY_NOT_RUN = "not run"
 VS_CASH = "vs cash"
 _HASHES = {"approved_sha256", "calibration_sha256"}
@@ -71,8 +73,6 @@ class DeflationGate(_Strict):
 
 class HoldoutGate(_Strict):
     min_expectancy_r: Decimal
-    lower_bound_confidence: Decimal = Field(gt=0, lt=1)
-    min_lower_bound_r: Decimal
     max_accesses_per_spec: int
     max_accesses_per_window: int = Field(ge=1)
     span_days: int = Field(ge=1)
@@ -85,6 +85,16 @@ class HoldoutGate(_Strict):
             raise ValueError("max_accesses_per_spec must be 1: once per spec is fixed by design")
         return value
 
+    @model_validator(mode="after")
+    def _one_length_everywhere(self) -> HoldoutGate:
+        if (self.span_days, self.roll_days) != (SPAN.days, ROLL.days):
+            raise ValueError(
+                f"span_days and roll_days must be {SPAN.days} and {ROLL.days} (holdout.SPAN and "
+                "holdout.ROLL): the research tools use those constants, and another length here "
+                "would let them read holdout data"
+            )
+        return self
+
 
 class RobustnessGate(_Strict):
     window_months: int = Field(ge=1)
@@ -92,7 +102,8 @@ class RobustnessGate(_Strict):
     perturbation: Decimal = Field(gt=0, lt=1)
     min_perturbed_lower_bound_r: Decimal
     max_trade_share: Decimal = Field(gt=0, le=1)
-    max_pair_share: Decimal = Field(gt=0, le=1)
+    best_pair_out_confidence: Decimal = Field(gt=0, lt=1)
+    min_best_pair_out_bound_r: Decimal
 
 
 class OneSlotGate(_Strict):
@@ -108,6 +119,7 @@ class CalibrationTargets(_Strict):
     null_best_of: int = Field(ge=2)
     power_edge_r: Decimal = Field(gt=0)
     power_trades: int = Field(ge=1)
+    trades_per_year: int = Field(ge=1)
     min_power_passes: int = Field(ge=0)
 
 
@@ -174,10 +186,12 @@ def load_gate(path: Path) -> GateConfig:
 
 @dataclass
 class OneSlotResult:
-    """The one-slot system run (max_open_trades 1, real risk engine); drawdown as a share."""
+    """The one-slot system run (max_open_trades 1, real risk engine); drawdowns as shares:
+    over the whole run, and the median 12-month one (``stats.typical_year_drawdown``)."""
 
     trades: list[TradeR]
     max_drawdown: float
+    typical_year_drawdown: float
 
 
 @dataclass
@@ -262,16 +276,28 @@ class _Checks:
             {"check": check, "threshold": threshold, "measured": measured, "passed": passed}
         )
 
-    def bound(self, trades: Sequence[TradeR], confidence: Decimal) -> float | None:
-        """Bootstrap lower bound; a bootstrap without enough weeks marks the sample short."""
+    def bound(
+        self, trades: Sequence[TradeR], confidence: Decimal, *, marks_short: bool = True
+    ) -> float | None:
+        """Bootstrap lower bound; a bootstrap without enough weeks marks the sample short
+        (unless told not to) and gives None."""
         boot = self.cfg.bootstrap
         try:
             return expectancy_lower_bound(
                 trades, float(confidence), n_boot=boot.samples, seed=boot.seed
             )
         except Insufficient:
-            self.short = True
+            self.short = self.short or marks_short
             return None
+
+
+def _without_best_pair(trades: Sequence[TradeR]) -> list[TradeR]:
+    """The trades of every pair except the one with the highest net R (a tie: first name)."""
+    net: dict[str, float] = defaultdict(float)
+    for t in trades:
+        net[t.pair] += t.r
+    best = min(net, key=lambda pair: (-net[pair], pair), default=None)
+    return [t for t in trades if t.pair != best]
 
 
 def _above(value: float | None, limit: Decimal) -> bool:
@@ -295,10 +321,10 @@ def _validate(inputs: GateInputs) -> None:
     for label, result in (("one_slot", inputs.one_slot), ("baseline", inputs.baseline)):
         if result is None:
             continue
-        if not _is_share(result.max_drawdown):
-            raise ValueError(
-                f"{label}.max_drawdown must be finite in [0, 1], got {result.max_drawdown}"
-            )
+        for name in ("max_drawdown", "typical_year_drawdown"):
+            value = getattr(result, name)
+            if not _is_share(value):
+                raise ValueError(f"{label}.{name} must be finite in [0, 1], got {value}")
         _require_finite(f"{label}.trades", result.trades)
     _require_finite("in_sample", inputs.in_sample)
     _require_finite("in_sample_stressed", inputs.in_sample_stressed)
@@ -395,13 +421,6 @@ def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decima
         ho_mean,
         _above(ho_mean, ho.min_expectancy_r),
     )
-    ho_lb = None if holdout is None else c.bound(holdout, ho.lower_bound_confidence)
-    c.add(
-        "holdout_lower_bound",
-        f"{ho.lower_bound_confidence} one-sided bound > {ho.min_lower_bound_r} R",
-        ho_lb,
-        _above(ho_lb, ho.min_lower_bound_r),
-    )
 
     # Robustness.
     windows = inputs.windows_r
@@ -431,15 +450,18 @@ def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decima
         trade_share,
         trade_share is not None and trade_share <= float(rob.max_trade_share),
     )
-    per_pair: dict[str, float] = defaultdict(float)
-    for t in inputs.in_sample:
-        per_pair[t.pair] += t.r
-    pair_share = max(per_pair.values()) / net if net > 0 else None
+    # Nothing left without the best pair is a one-pair strategy: a FAIL, not a short sample.
+    rest_lb = c.bound(
+        _without_best_pair(inputs.in_sample_stressed),
+        rob.best_pair_out_confidence,
+        marks_short=False,
+    )
     c.add(
-        "pair_share",
-        f"<= {rob.max_pair_share} of net R",
-        pair_share,
-        pair_share is not None and pair_share <= float(rob.max_pair_share),
+        "best_pair_out",
+        f"{rob.best_pair_out_confidence} one-sided bound without the best pair "
+        f"> {rob.min_best_pair_out_bound_r} R",
+        rest_lb,
+        _above(rest_lb, rob.min_best_pair_out_bound_r),
     )
 
     # One-slot system run.
@@ -447,9 +469,9 @@ def evaluate_gate(inputs: GateInputs, cfg: GateConfig, risk_max_drawdown: Decima
     dd_limit = one.max_drawdown_share_of_risk_limit * risk_max_drawdown
     c.add(
         "one_slot_drawdown",
-        f"<= {dd_limit}",
-        slot.max_drawdown,
-        Decimal(str(slot.max_drawdown)) <= dd_limit,
+        f"median 12-month drawdown <= {dd_limit}",
+        slot.typical_year_drawdown,
+        Decimal(str(slot.typical_year_drawdown)) <= dd_limit,
     )
     slot_lb = c.bound(slot.trades, one.lower_bound_confidence)
     c.add(

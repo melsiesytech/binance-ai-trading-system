@@ -28,10 +28,10 @@ If a step does not show the "Success looks like" result, stop and send the outpu
 ## 2. Download market data
 
 ```powershell
-docker compose run --rm --no-deps freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100 --prepend
-docker compose run --rm --no-deps freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 1100
+docker compose run --rm --no-deps freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 2200 --prepend
+docker compose run --rm --no-deps freqtrade download-data --config /freqtrade/config/freqtrade/config.json --timeframes 1h --days 2200
 ```
-**Success looks like:** one line per pair for each command, ending without errors. The data is kept in the Docker volume `ftdata`, not in the project folder. Only 1h candles are needed: the system builds 4h candles from them. 1100 days covers the 1000-candle warm-up, about two years of in-sample history and the six-month holdout.
+**Success looks like:** one line per pair for each command, ending without errors. The data is kept in the Docker volume `ftdata`, not in the project folder. Only 1h candles are needed: the system builds 4h candles from them. 2200 days covers the 1000-candle warm-up, about 4.5 years of in-sample history and the 12-month holdout, which can end up to a quarter ago. That is what 600 in-sample trades need at about 133 trades a year (assumption, D-42); with less history the gate says `INSUFFICIENT`.
 
 - **Why two commands (verified fact, Freqtrade 2026.11):** when a pair already has data, `download-data` only adds candles **after** the last one it has; it does not fetch older history and only logs "Requested start date ... earlier than local data start date". `--prepend` fetches the history **before** your first candle (and adds nothing newer); the second command then adds the newest candles. Both merge with the existing file and drop duplicates, so no candle you already have is deleted. On a first download the first command simply downloads everything. Never use `--erase` (it deletes the existing data).
 - `--no-deps` keeps the database and the other services from starting for a data command.
@@ -40,7 +40,7 @@ Check what you have (first and last candle per pair and timeframe; `list-data` h
 ```powershell
 docker compose run --rm --no-deps freqtrade list-data --config /freqtrade/config/freqtrade/config.json --show-timerange
 ```
-**Success looks like:** every pair's `1h` row starts at least 1100 days before today.
+**Success looks like:** every pair's `1h` row starts at least 2200 days before today (a pair listed later starts at its listing).
 
 Check the data quality:
 ```powershell
@@ -89,17 +89,17 @@ One backtest took 30 to 50 seconds on 240 days of 8 pairs in a sandbox benchmark
 **What `verdict` means (gate v2; `gate_passed` is only the old point-estimate check and no longer decides anything):**
 - `PASS`: every gate check passed. It is evidence under the provisional rules, not a forecast of profit, and nothing is promoted automatically.
 - `FAIL`: at least one check failed; the report lists each check and its value.
-- `INSUFFICIENT`: too little data to judge (fewer than 300 in-sample trades, fewer than 2 calendar weeks, or more than 5% of trades without R), or a strategy is already `PAPER` (or legacy `VALIDATED`) and the comparison with it is not built (the report's `gate_v2.reason` says so; D-44). This is not a pass.
+- `INSUFFICIENT`: too little data to judge (fewer than 600 in-sample trades, fewer than 2 calendar weeks, or more than 5% of trades without R), or a strategy is already `PAPER` (or legacy `VALIDATED`) and the comparison with it is not built (the report's `gate_v2.reason` says so; D-44). This is not a pass.
 - `ERROR`: the gate could not be evaluated. It is written into the report's `gate_v2` (with the error text) and the report files are still written, but the command then stops with an error instead of the JSON line. Send the output back.
 
 **Errors the command can print instead (one JSON line, exit code 1):**
 - `ledger unavailable: ...`: the database is not reachable. Check `docker compose ps` (`db` healthy, `migrate` `Exited (0)`) and that you did not use `--no-deps`.
-- `holdout refused: spec ... already used the holdout ...; one access per spec`, or `... already has N granted accesses (max 10)`: only with `--holdout`. The refusal is recorded in the ledger and no backtest runs.
+- `holdout refused: spec ... already used the holdout ...; one access per spec`, `... already used data inside the holdout window`, `another version of ... already looked at this holdout window` (one look per strategy, D-97), or `... already has N granted accesses (max 10)`: only with `--holdout`. The refusal is recorded in the ledger and no backtest runs.
 - `system comparison with PAPER strategies is not built (D-44)`: only with `--holdout`, while a strategy is `PAPER` or legacy `VALIDATED`. Nothing runs and no holdout look is spent (fail closed). Without `--holdout` the command runs and reports `INSUFFICIENT` instead.
 - `data ends before the holdout window ends` or `not enough history before the holdout`: download more or newer data (§2).
 
 - These are research backtests: the strategies are still DRAFT, so they may trade only here, never in dry-run. A good result is not evidence of future profit, and nothing is promoted automatically.
-- Do **not** add `--holdout` until the gate is signed (workflow step 5; recommendation, because a look cannot be repeated). The most recent six months are kept back. The holdout guard (D-32) allows one look per strategy spec and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. A granted look is requested only after the in-sample backtests have all finished, so a crash before then spends nothing. A look spends the holdout for that spec for good, so we decide together when to use it.
+- Do **not** add `--holdout` until the gate is signed (workflow step 5; recommendation, because a look cannot be repeated). The most recent 12 months are kept back. The three baseline strategies already used part of that window, so the guard refuses their look for about six months (`already used data inside the holdout window`; D-42). The holdout guard (D-32) allows one look per strategy, whatever its version (D-97), and at most 10 granted looks per overlapping window; a refused look is recorded and no backtest runs. A granted look is requested only after the in-sample backtests have all finished, so a crash before then spends nothing. A look spends the holdout for that spec for good, and for its later versions until the window has rolled past it, so we decide together when to use it.
 - Every backtest `validate` runs is recorded as a research trial in the ledger (table `research_trials`); only the base in-sample run counts as a selecting trial. Every holdout request, granted or refused, is a row in `holdout_accesses`.
 
 ## 4. Start paper trading (dry-run)
@@ -155,11 +155,11 @@ docker compose exec ops python -m trading_system strategy retire trend-pullback 
 **Success looks like:** `status` prints each strategy with its `status`, `version` and `enabled`; the others print `{"strategy": ..., "version": ..., "status": ...}`, or `{"refused": [...]}` with every reason (exit 1).
 
 - **Verified fact.** These run inside the `ops` container. It reads `config\intelligence\` from this computer (mounted read-only) and everything else from the configuration built into the image. After you edit anything under `config\` other than `config\fundamentals\`, rebuild and restart first: `docker compose build` then `docker compose up -d` (the `research` and `freqtrade` images still hold their own copy of `config\intelligence\`).
-- **Verified fact.** `promote` works only on a `CONFIRMED` strategy. No command sets `SCREENED` or `CONFIRMED`: only the governance job does, and only while promotion is open (§11). It recomputes the evidence gate from the report's raw per-trade R, the trial registry and the newest parity check over the full pair allowlist (it does not trust the report's own verdict). It refuses when the gate (`config/intelligence/gate.yaml`) is not signed or not calibrated for the current risk settings, when the governance rules are not signed ("governance rules are not signed (governance sign)", §11), when the report is an old schema-1 report without per-trade R, when the report is for another version, config or code, when there is no granted holdout look or no usable one-slot reference (computed by the current research engine over the current allowlist, §11), when another strategy is already `PAPER`, when the kill switch is on, or when any gate check fails. It prints every reason.
+- **Verified fact.** `promote` works only on a `CONFIRMED` strategy. No command sets `SCREENED` or `CONFIRMED`: only the governance job does, and only while promotion is open (§11). It recomputes the evidence gate from the report's raw per-trade R, the trial registry and the newest parity check over the full pair allowlist (it does not trust the report's own verdict). It refuses when the gate (`config/intelligence/gate.yaml`) is not signed or not calibrated for the current risk settings, when the governance rules are not signed ("governance rules are not signed (governance sign)", §11), when the report was made for an earlier gate (before schema 3: run `validate` again), when the report is for another version, config or code, when there is no granted holdout look or no usable one-slot reference (computed by the current research engine over the current allowlist, §11), when another strategy is already `PAPER`, when the kill switch is on, or when any gate check fails. It prints every reason.
 - **Verified fact (D-75, changed in the final review).** `promote` needs the governance signature too, like every move into `PAPER`: without signed rules an unsigned edit could loosen the suspension rules for the strategy you promote.
 - **Verified fact.** `suspend` and `retire` are the same forced demotion as `governance demote` (§11); an error prints `{"error": "not written: <type>"}` (exit 1). `retire` is permanent for that spec. The manual step to `BACKTESTED` of earlier versions no longer exists, and `promotion.yaml` and `strategy thresholds-hash` were removed in Phase 8 (D-31 is replaced by the gate, D-40).
 
-**Evidence gate (owner only).** The gate must be calibrated and then signed by you before any strategy can be promoted (D-40, D-41). Status (verified fact, D-42): the calibration with the provisional values currently fails the power target, so the gate cannot be signed and promotion stays closed. The steps below are what you do once D-42 is decided and the gate values are changed to pass. Run them in this order; the stack must be up (§8). Steps 2 to 4 write `gate.yaml`, so they run in a one-off `ops` container with `config\intelligence\` and `docs\` mounted read-write (D-84): the running `ops` service mounts the rules read-only, and these commands fail there.
+**Evidence gate (owner only).** The gate must be calibrated and then signed by you before any strategy can be promoted (D-40, D-41). Status (verified fact, D-42 decided 2026-12-22): the calibration passes in the build environment, but nothing is recorded or signed until you run these steps, so promotion stays closed. For the first signing follow §11, which includes steps 2 to 4 in the order the rulebook needs. Run them in this order; the stack must be up (§8). Steps 2 to 4 write `gate.yaml`, so they run in a one-off `ops` container with `config\intelligence\` and `docs\` mounted read-write (D-84): the running `ops` service mounts the rules read-only, and these commands fail there.
 
 1. **Import earlier runs, once, before the first `validate`** (needs the ledger):
    ```powershell
@@ -170,15 +170,15 @@ docker compose exec ops python -m trading_system strategy retire trend-pullback 
    ```powershell
    docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops evidence calibrate --out /freqtrade/reports/evidence
    ```
-   It runs the null and power tests on your `config\intelligence\gate.yaml` (100 runs by default; `--runs` and `--seed` are optional) and writes `calibration-YYYYMMDDTHHMMSSZ.json` and `.md` into `reports\evidence` (also on a failure). It prints which targets failed; the exit code is 0 only on a pass.
-3. **Check the calibration line.** **Success looks like:** `"passed": true`, and `config\intelligence\gate.yaml` on this computer now has `calibration_sha256: <value from the report>`. Today it prints `"passed": false` (D-42) and writes no line.
+   It runs the null and power tests on your `config\intelligence\gate.yaml` (1,000 runs per scenario by default, about 7 minutes in the build environment; `--seed` is optional, and fewer `--runs` never pass) and writes `calibration-YYYYMMDDTHHMMSSZ.json` and `.md` into `reports\evidence` (also on a failure). It prints which targets failed; the exit code is 0 only on a pass.
+3. **Check the calibration line.** **Success looks like:** `"passed": true`, and `config\intelligence\gate.yaml` on this computer now has `calibration_sha256: <value from the report>`. If it prints `"passed": false`, no line is written: do not try other seeds until one passes; send the report to Claude Code.
 4. **Sign** (owner only). Precondition: the `calibration_sha256` line from step 2 is in place, for the current thresholds and risk values:
    ```powershell
    docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops evidence sign --result /freqtrade/reports/evidence/calibration-YYYYMMDDTHHMMSSZ.json
    ```
    It refuses, with every reason, unless that line matches the current thresholds and risk values and the result passed. **Success looks like:** `{"approved_sha256": "<value>"}`, and the same value in `gate.yaml`. Signing authorises autonomous promotion under these thresholds.
 5. **Rebuild**, so that the `research` and `freqtrade` images see the signed file: `docker compose build` and `docker compose up -d`. Then tell Claude Code so that the change to `gate.yaml` is committed. Editing any value in `gate.yaml` afterwards, however small, voids both the calibration and the signature (the two hash lines are not part of what is hashed).
-6. **Holdout look, then promotion** (below): `validate --holdout` (§3 command with `--holdout` added; one look per spec), then promotion (§11, or `strategy promote` once `CONFIRMED`).
+6. **Holdout look, then promotion** (below): `validate --holdout` (§3 command with `--holdout` added; one look per strategy), then promotion (§11, or `strategy promote` once `CONFIRMED`).
 
 `evidence trials` prints the selecting trials in the registry as JSON; `--family NAME` (a family or a strategy key) narrows it:
 ```powershell
@@ -413,7 +413,7 @@ docker compose exec research python -m trading_system research inbox check /freq
 
 Governance changes strategy statuses by written rules: `DRAFT` → `SCREENED` → `CONFIRMED` → `PAPER`, plus `SUSPENDED` and `RETIRED`. There is no live status. The rules are in `config\intelligence\governance.yaml` and explained in `docs\GOVERNANCE_RULEBOOK.md`. It never creates, sizes or approves a trade and never changes a risk limit, the allowlist or `dry_run`.
 
-**Today nothing is promoted (verified fact).** The gate cannot be signed, because its calibration fails (D-42), and the governance rules cannot be signed either, because the model adoption calibration misses a target (D-92, §12). The suspension rule was redesigned (owner decision 2026-12-22, D-82: a CUSUM shortfall tally, see below) and its replay passes as the owner decided it is judged: on the mean over 100 replays (D-82). Until the gate and the rules are signed every strategy stays `DRAFT` and the bot makes no trades.
+**Today nothing is promoted (verified fact).** The gate and the governance rules are not signed yet. Since the owner decisions of 2026-12-22 (D-42, D-92) their calibrations pass, so you can sign them with the signing path below. The suspension rule was redesigned (owner decision 2026-12-22, D-82: a CUSUM shortfall tally, see below) and its replay passes as the owner decided it is judged: on the mean over 100 replays (D-82). Until the gate and the rules are signed every strategy stays `DRAFT` and the bot makes no trades.
 
 **Before the upgrade (owner decision 2026-12-22, D-85: suspension and retirement may run while the rules are unsigned; promotion stays frozen).** Run `strategy status` first. Because they run unsigned, a legacy `VALIDATED` row (treated as `PAPER`) would be suspended, and a legacy `SUSPENDED` row could be retired, by the first hourly run after the upgrade. With every strategy `DRAFT` (as shipped) nothing changes. If any other status shows, tell Claude Code before you start the new `ops` service.
 
@@ -466,19 +466,19 @@ docker compose exec ops python -m trading_system governance release trend-pullba
 
 ### The signing path (owner only, in this order)
 
-**It cannot be completed today:** step 1 fails (D-42) and the model adoption calibration fails (D-92, §12 step 3), which step 5 also refuses. Step 2 passes (D-82: judged on the mean over 100 replays). Do not work around a failing step. The stack must be up (§8). Commands that write rule files or the rulebook run one-off with `config\intelligence\` and `docs\` mounted read-write (D-84).
+**It can be completed since the decisions D-42, D-82 and D-92:** steps 1 and 2 and the adoption calibration (§12 step 3) pass in the build environment. Do not work around a failing step. The stack must be up (§8). Commands that write rule files or the rulebook run one-off with `config\intelligence\` and `docs\` mounted read-write (D-84).
 
 1. **Calibrate the gate** (§7 step 2):
    ```powershell
    docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops evidence calibrate --out /freqtrade/reports/evidence
    ```
-   **Success looks like:** `"passed": true` and a `calibration-...json` in `reports\evidence`. Today: `"passed": false`.
+   **Success looks like:** `"passed": true` and a `calibration-...json` in `reports\evidence`. It takes about 7 minutes or more.
 2. **Replay the suspension and retirement rules:** the `governance replay` command above. **Success looks like:** `"passed": true`, exit 0. Today: `"passed": true` (D-82, mean over 100 replays).
 3. **Generate the rulebook** (replace `<file>` with the calibration file name from step 1):
    ```powershell
    docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --calibration /freqtrade/reports/evidence/<file>.json
    ```
-   **Success looks like:** JSON with `"evidence_complete": true` and `gate_calibration`, `governance_replay` and `model_adoption_calibration` all `"passing"` (verified fact: the last one is `"failing"` today, D-92). The command also succeeds with incomplete evidence, so check these values.
+   **Success looks like:** JSON with `"evidence_complete": true` and `gate_calibration`, `governance_replay` and `model_adoption_calibration` all `"passing"`. The command also succeeds with incomplete evidence, so check these values.
 4. **Read `docs\GOVERNANCE_RULEBOOK.md`.** **Success looks like:** you agree with every rule and value, and the Evidence section shows no missing or failing item.
 5. **Sign the governance rules:**
    ```powershell
@@ -507,7 +507,7 @@ docker compose run --rm -v "${PWD}\docs:/freqtrade/docs:ro" ops governance ruleb
 
 Phase 12 adds a volatility label beside the trend label (`LOW_VOLATILITY` / `HIGH_VOLATILITY`), per-cell evidence for ranking, and a model track whose only use is to **veto** a candidate trade in dry-run. Nothing here places or sizes an order, changes a risk limit, the allowlist or `dry_run`, or shows that anything is profitable.
 
-**Dormant today (verified fact, code and tests).** Until the rules (§11) and the gate are signed, no model leaves `RESEARCH` and no strategy trades, so the filter and the regime cells do nothing. They cannot be signed today (D-42, D-92). Retiring is the exception: it runs signed or unsigned.
+**Dormant today (verified fact, code and tests).** Until the rules (§11) and the gate are signed, no model leaves `RESEARCH` and no strategy trades, so the filter and the regime cells do nothing. Retiring is the exception: it runs signed or unsigned.
 
 **Upgrade first.** Do the `strategy status` check of §11, then:
 ```powershell
@@ -519,7 +519,7 @@ docker compose ps
 
 **1. Do the regime labels separate anything?** Run it in the `research` container. That container has no downloaded Freqtrade data of its own (verified fact from `docker-compose.yml`: it mounts no `ftdata`), so download it there first; public data, no keys. The files are lost when the container is recreated.
 ```powershell
-docker compose exec research freqtrade download-data --config /freqtrade/config/freqtrade/config.json --userdir /freqtrade/user_data --timeframes 1h --days 1100
+docker compose exec research freqtrade download-data --config /freqtrade/config/freqtrade/config.json --userdir /freqtrade/user_data --timeframes 1h --days 2200
 docker compose exec research python -m trading_system evaluate regime --datadir /freqtrade/user_data/data/binance
 ```
 **Success looks like:** the download ends without errors, and the second command prints `{"report": "reports/evaluation/regime-....json"}`. The file holds `by_label` and `separation` for the trend labels and the same under `volatility`. It changes nothing. (Assumption: not run here.)
@@ -534,7 +534,7 @@ docker compose exec ops python -m trading_system evidence cells --report /freqtr
 ```powershell
 docker compose exec ops python -m trading_system governance adoption-calibration --out /freqtrade/reports/governance
 ```
-**Success looks like:** `"passed": true` and exit 0, with a report in `reports\governance\`. Today (verified fact, measured) it prints `"passed": false`, `"null_adoptions": 20` (target at most 5), `"power_adoptions": 100` (target at least 80) and exits 1. This is a known result, not a fault on your computer (D-92).
+**Success looks like:** `"passed": true` and exit 0, with a report in `reports\governance\`. Expected (verified fact, measured): `"null_adoptions": 1` (target at most 5) and `"power_adoptions": 93` (target at least 80); D-92.
 
 **4. Train one model ladder** (needs the archive and universe of §9, and the holdout anchor from `validate`, §3):
 ```powershell

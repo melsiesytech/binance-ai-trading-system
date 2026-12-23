@@ -731,11 +731,11 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
             for i in range(n)
         ]
 
-    base = rows(400, datetime(2023, 1, 2, 9, tzinfo=UTC), 60.0)
+    base = rows(600, datetime(2023, 1, 2, 9, tzinfo=UTC), 40.0)
     report.write_text(
         json.dumps(
             {
-                "schema": 2,
+                "schema": 3,
                 "strategy": "trend-pullback",
                 "version": row.version,
                 "config_hash": cv.config_hash,
@@ -753,7 +753,7 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
                     {"params": p, "bound": 0.3}
                     for p in perturbations(row.parameters["values"], 0.2)
                 ],
-                "one_slot": {"max_drawdown": 0.02, "trades": 400},
+                "one_slot": {"max_drawdown": 0.02, "typical_year_drawdown": 0.02, "trades": 600},
                 "holdout": {
                     "label": "holdout (first use)",
                     "range": "20251001-20260401",
@@ -794,7 +794,7 @@ def test_dry_run_ranking_uses_only_promotion_evidence(ledger: Ledger, tmp_path: 
     ev = src.current_evidence(t + timedelta(seconds=3))
     assert [e.strategy_key for e in ev.entries] == ["trend-pullback"]
     assert ev.basis == "regime-cells"
-    assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 400  # type: ignore[union-attr]
+    assert ev.lookup("trend-pullback", RegimeLabel.TREND_UP).trades == 600  # type: ignore[union-attr]
     assert source(ledger, evidence=file_evidence).current_evidence(t) == file_evidence  # research
     # Status alone decides: a SUSPENDED strategy has no evidence (no entries).
     owner.demote(ledger, "trend-pullback", "SUSPENDED", "test", t + timedelta(seconds=4), STAMP)

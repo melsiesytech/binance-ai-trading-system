@@ -7,7 +7,7 @@ single and pairwise parameter perturbations (gate.yaml size, at the stress fee a
 slippage), and — only with ``--holdout``, after every in-sample backtest succeeded — the
 guarded holdout window (``evidence.holdout``: one access per spec hash, a capped
 number per window, every request recorded in the ledger). Every backtest is registered as a
-research trial. The report (schema 2) carries the raw per-trade R the Phase 8 evidence gate
+research trial. The report (schema 3) carries the raw per-trade R the Phase 8 evidence gate
 is computed from, and that gate's verdict (``gate_v2``); ``strategy promote`` recomputes it
 and never trusts the report's own. The report is not evidence of future profit, and every
 gate threshold is provisional until the owner signs it. It never changes a strategy's
@@ -55,7 +55,12 @@ from trading_system.evidence.inputs import (
     perturbations,
     window_bounds,
 )
-from trading_system.evidence.stats import Insufficient, TradeR, expectancy_lower_bound
+from trading_system.evidence.stats import (
+    Insufficient,
+    TradeR,
+    expectancy_lower_bound,
+    typical_year_drawdown,
+)
 from trading_system.evidence.trials import family_of, register_trial, spec_hash
 from trading_system.intelligence.selection import Evidence, EvidenceEntry
 from trading_system.persistence.ledger import Ledger
@@ -78,9 +83,7 @@ DISCLAIMER = (
 )
 PROVISIONAL = "provisional, owner to approve"
 # gate_v2 checks that need the holdout; every other check is an in-sample check
-HOLDOUT_CHECKS = frozenset(
-    {"holdout_trades", "holdout_present", "holdout_expectancy", "holdout_lower_bound"}
-)
+HOLDOUT_CHECKS = frozenset({"holdout_trades", "holdout_present", "holdout_expectancy"})
 BASELINE_CHECK = "one_slot_vs_baseline"
 SYSTEM_COMPARISON_PENDING = (
     f"{PHASE_11}: a strategy is PAPER or VALIDATED and is not compared with this one, "
@@ -149,6 +152,15 @@ def _max_drawdown(profits: Sequence[float], start_equity: float) -> float:
     equity = start_equity + np.cumsum(np.asarray(profits, dtype=float))
     peaks = np.maximum.accumulate(np.concatenate([[start_equity], equity]))[1:]
     return float(np.max((peaks - equity) / peaks)) if len(equity) else 0.0
+
+
+def _typical_year_drawdown(
+    trades: Sequence[TradeResult], start_equity: float, start: datetime, end: datetime
+) -> float:
+    ordered = sorted(trades, key=lambda t: t.closed)
+    equity = start_equity + np.cumsum([t.profit_abs for t in ordered])
+    closes = [t.closed for t in ordered]
+    return typical_year_drawdown(closes, equity.tolist(), start_equity, start, end)
 
 
 def _ratio(mean: float, spread: float) -> float | None:
@@ -813,7 +825,7 @@ def run_validation(
     The perturbations run at the stress fee with stressed slippage (spec 6.4 item 5: the
     item-2 stress level). Every backtest (base, stressed, each perturbation, holdout) is
     registered as a research trial; only the base in-sample run is selecting. The report
-    (schema 2) carries the raw per-trade R the evidence gate is computed from, that gate's
+    (schema 3) carries the raw per-trade R the evidence gate is computed from, that gate's
     verdict (``gate_v2``) and ``in_sample_checks`` (which non-holdout checks passed).
     ``risk_max_drawdown`` defaults to config/risk/provisional.yaml. The rolling windows are
     gate.yaml ``robustness.window_months`` long, the same windows promotion recomputes. The
@@ -846,8 +858,8 @@ def run_validation(
     if pending and holdout:
         raise NotImplementedError(PHASE_11)  # before the holdout is spent or anything runs
     max_per_window = gate.holdout.max_accesses_per_window
-    if holdout and refusal_reason(ledger, spec, window, max_per_window):
-        request_access(ledger, spec, window, at, max_per_window)  # records it, raises
+    if holdout and refusal_reason(ledger, spec, window, max_per_window, strategy_key):
+        request_access(ledger, spec, window, at, max_per_window, strategy_key)  # records, raises
 
     fee_stress = float(gate.in_sample.stress_fee_multiplier)
     slip_stress = float(gate.in_sample.stress_slippage_multiplier)
@@ -870,7 +882,7 @@ def run_validation(
     hold_runs: list[RunOutput] = []
     if holdout:
         # only after every in-sample backtest succeeded: a crash above spends no look
-        request_access(ledger, spec, window, at, max_per_window)
+        request_access(ledger, spec, window, at, max_per_window, strategy_key)
         hold_specs = [BacktestSpec(holdout_range), BacktestSpec(holdout_range, fee=stress_fee)]
         hold_runs = run_backtests(base_config, strategy_key, hold_specs, jobs)
     base_run, stress_run = runs[0], runs[1]
@@ -943,7 +955,13 @@ def run_validation(
         },
         "missing_r_share": rows_without_r / len(base_run.trades) if base_run.trades else 0.0,
         "perturbations": perturbation_rows,
-        "one_slot": {"max_drawdown": stressed["max_drawdown"], "trades": stressed["trades"]},
+        "one_slot": {
+            "max_drawdown": stressed["max_drawdown"],
+            "typical_year_drawdown": _typical_year_drawdown(
+                stressed_trades, start_equity, start, split
+            ),
+            "trades": stressed["trades"],
+        },
     }
     evidence_trades = base_trades
     basis = "in-sample"

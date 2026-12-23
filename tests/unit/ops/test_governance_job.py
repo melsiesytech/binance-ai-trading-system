@@ -20,7 +20,7 @@ NOW = datetime(2026, 12, 22, 12, tzinfo=UTC)
 
 def _report(**over: Any) -> dict[str, Any]:
     return {
-        "schema": 2,
+        "schema": 3,
         "strategy": "trend-pullback",
         "version": "1.0.0",
         "config_hash": "a" * 64,
@@ -42,9 +42,9 @@ def test_find_promotion_report_newest_first_use(tmp_path: Path) -> None:
     _write(tmp_path, "trend-pullback-1.0.0-20261211.json", _report(holdout={"label": "reuse"}))
     _write(tmp_path, "trend-pullback-1.0.0-20261212.json", "{not json")
     _write(tmp_path, "trend-pullback-1.0.0-20261213.json", _report(version="1.1.0"))
-    _write(tmp_path, "trend-pullback-1.0.0-20261214.json", _report(schema=1))
+    _write(tmp_path, "trend-pullback-1.0.0-20261214.json", _report(schema=2))
     _write(tmp_path, "trend-pullback-1.0.0-20261215.json", [1, 2])
-    _write(tmp_path, "trend-pullback-1.0.0-20261216.json", {"schema": 2})
+    _write(tmp_path, "trend-pullback-1.0.0-20261216.json", {"schema": 3})
     _write(tmp_path, "trend-pullback-1.0.0-20261217.json", _report(holdout=None))
     (tmp_path / "trend-pullback-1.0.0-20261218.json").mkdir()
     _write(tmp_path, "trend-pullback-1.0.0-20261219.md", _report())
