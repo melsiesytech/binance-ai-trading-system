@@ -12,6 +12,7 @@ import pandas as pd
 
 from trading_system.research.data.archive import interval_seconds
 from trading_system.research.data.store import ResearchStore
+from trading_system.research.data.sync import Manifest
 
 DELISTED_AFTER = timedelta(days=7)
 LAST_YEAR = timedelta(days=365)
@@ -91,8 +92,11 @@ def data_report(
     """Per symbol: first/last candle, delisted flag, gaps over the whole history and the last
     365 days. A delisted symbol's windows end at its last candle, so delisting is not a gap.
     A live symbol's windows end at 00:00 UTC today: sync ingests complete UTC days only, so the
-    open day is not a gap. ``stale`` flags a live symbol whose last candle is before that day."""
+    open day is not a gap. ``odd_candles`` lists, per archive file, the candles an exchange outage
+    left odd: kept, or left out (then also a gap). ``stale`` flags a live symbol whose last candle
+    is before that day."""
     step = interval_seconds(interval)
+    manifest = Manifest(store.root)
     out: list[dict[str, Any]] = []
     for symbol in symbols if symbols is not None else store.symbols(interval):
         if not store.months(interval, symbol):
@@ -116,6 +120,7 @@ def data_report(
                 "delisted": delisted,
                 "stale": stale,
                 "rows": int(len(df)),
+                "odd_candles": manifest.odd_candles(symbol, interval),
                 "history": gap_report(opens, interval, first, end).to_json(),
                 "last_365d": gap_report(opens, interval, year_start, end).to_json(),
             }

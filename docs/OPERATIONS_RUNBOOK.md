@@ -301,7 +301,7 @@ docker compose exec research python -m trading_system research data verify --int
 ```powershell
 docker compose exec research python -m trading_system research data report --interval 1h --out /freqtrade/reports/data
 ```
-**Success looks like:** `reports\data\data-report-1h.json` exists, with one entry per symbol listing its gaps (every gap is reported per pair, none hidden).
+**Success looks like:** `reports\data\data-report-1h.json` exists, with one entry per symbol listing its gaps (every gap is reported per pair, none hidden) and its `odd_candles` (candles an exchange outage left odd, and whether each was kept or left out).
 
 **4. Past universes (weekly, from 2023-01-02).** Needs step 1 finished first. Stored weeks are never changed; running it again skips them.
 ```powershell

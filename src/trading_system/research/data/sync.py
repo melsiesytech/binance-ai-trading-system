@@ -84,6 +84,20 @@ class Manifest:
     def entries(self) -> list[ManifestEntry]:
         return list(self._load())
 
+    def odd_candles(self, symbol: str, interval: str) -> list[dict[str, str]]:
+        """The notes on odd candles (``parse_klines``) of the symbol's ingested files, by
+        period; a daily file's note is dropped once the month's monthly file is ingested."""
+        self._load()
+        entries = [
+            e for e in self._ingested.values() if (e.symbol, e.interval) == (symbol, interval)
+        ]
+        months = {e.period for e in entries if e.kind == "monthly"}
+        return [
+            {"period": e.period, "detail": e.detail}
+            for e in sorted(entries, key=lambda e: e.period)
+            if e.detail and (e.kind == "monthly" or e.period[:7] not in months)
+        ]
+
     def ingested(self, url: str) -> ManifestEntry | None:
         self._load()
         return self._ingested.get(url)
@@ -166,27 +180,27 @@ def sync_symbol(
         if f.kind == "daily" and f.period[:7] not in listed_months and f.period < today
     ]
 
-    def fetch_one(f: ArchiveFile) -> tuple[bytes, str, pd.DataFrame] | None:
+    def fetch_one(f: ArchiveFile) -> tuple[str, pd.DataFrame, str] | None:
         if manifest.ingested(f.url) is not None:
             result.skipped += 1
             return None
         try:
             data, sha = download_verified(fetch, f)
-            df = parse_klines(data, f.interval)
+            df, note = parse_klines(data, f.interval)
         except (ChecksumError, NotFound, ValueError) as exc:
             manifest.append(_entry(f, "refused", None, None, str(exc), now))
             result.refused.append(f.url)
             return None
         room(len(data) * 2)
-        return data, sha, df
+        return sha, df, note
 
     for f in monthly:
         got = fetch_one(f)
         if got is None:
             continue
-        _, sha, df = got
+        sha, df, note = got
         write(f.period, df)
-        manifest.append(_entry(f, "ingested", sha, df, "", now))
+        manifest.append(_entry(f, "ingested", sha, df, note, now))
         result.downloaded += 1
 
     by_month: dict[str, list[ArchiveFile]] = defaultdict(list)
@@ -197,12 +211,12 @@ def sync_symbol(
             got = fetch_one(f)
             if got is None:
                 continue
-            _, sha, df = got
+            sha, df, note = got
             existing = store.read_month(interval, symbol, month)
             merged = df if existing is None else pd.concat([existing, df], ignore_index=True)
             merged = merged.drop_duplicates(subset="open_time", keep="last")
             write(month, merged)
-            manifest.append(_entry(f, "ingested", sha, df, "", now))
+            manifest.append(_entry(f, "ingested", sha, df, note, now))
             result.downloaded += 1
     return result
 

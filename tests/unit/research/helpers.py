@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -25,7 +25,12 @@ def kline_zip(
     quote_volume: float = 1e6,
     header: bool = False,
     close_offset: int = 0,
+    odd_close: Mapping[int, int] | None = None,
+    late_open: Mapping[int, int] | None = None,
+    no_trades: Collection[int] = (),
 ) -> bytes:
+    """``odd_close``: row -> seconds its close is moved; ``late_open``: row -> seconds the whole
+    candle is moved; ``no_trades``: rows without volume or trades."""
     start = start or datetime(2024, 1, 1, tzinfo=UTC)
     per = 1000 if unit == "ms" else 1_000_000
     step = _SECONDS[interval] * per
@@ -34,11 +39,13 @@ def kline_zip(
     if header:
         lines.append("open_time,open,high,low,close,volume,close_time,qv,n,tb,tq,ignore")
     for i in range(rows):
-        o = first + i * step
+        o = first + i * step + (late_open or {}).get(i, 0) * per
+        shift = close_offset + (odd_close or {}).get(i, 0) * per
+        volume, trades = (0.0, 0) if i in no_trades else (10.0, 100)
         px = 100.0 + i
         lines.append(
-            f"{o},{px},{px + 1},{px - 1},{px + 0.5},10.0,{o + step - 1 + close_offset},"
-            f"{quote_volume},100,5.0,{quote_volume / 2},0"
+            f"{o},{px},{px + 1},{px - 1},{px + 0.5},{volume},{o + step - 1 + shift},"
+            f"{quote_volume},{trades},5.0,{quote_volume / 2},0"
         )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:

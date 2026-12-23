@@ -52,7 +52,7 @@ def _stored(tmp_path, rows: int):  # type: ignore[no-untyped-def]
     from trading_system.research.data.store import ResearchStore
 
     store = ResearchStore(tmp_path)
-    df = parse_klines(
+    df, _ = parse_klines(
         kline_zip("BTCUSDT", "1h", "2024-03", rows, start=datetime(2024, 3, 1, tzinfo=UTC)), "1h"
     )
     store.write_klines("1h", "BTCUSDT", "2024-03", df)

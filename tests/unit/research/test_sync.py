@@ -251,3 +251,34 @@ def test_sync_reports_bytes_written_net_of_replaced_files(tmp_path: Path) -> Non
     sync_symbol(w, store, manifest, "BTCUSDT", "1h", "2024-01", NOW, _noroom, written.append)
     march = store.kline_path("1h", "BTCUSDT", "2024-03")
     assert sum(written[1:]) == march.stat().st_size and len(written) == 3
+
+
+def test_month_with_an_outage_candle_is_stored_and_reported(tmp_path: Path) -> None:
+    w = ArchiveWorld()
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    data = kline_zip("BTCUSDT", "1h", "2024-01", 48, start=start, odd_close={5: -1200, 9: 60})
+    url = w.add("BTCUSDT", "1h", "monthly", "2024-01", data)
+    store, manifest, res = _sync(w, tmp_path)
+    assert (res.downloaded, res.refused) == (1, [])
+    entry = manifest.ingested(url)
+    note = "closed early, kept: 2024-01-01T05:00; closed late, left out: 2024-01-01T09:00"
+    assert entry is not None and entry.rows == 47 and entry.detail == note
+    [row] = data_report(store, "1h", datetime(2024, 1, 3, tzinfo=UTC))
+    assert row["odd_candles"] == [{"period": "2024-01", "detail": note}]
+    assert row["history"]["gaps"] == [["2024-01-01T09:00:00+00:00", "2024-01-01T10:00:00+00:00"]]
+
+
+def test_report_names_a_months_odd_candles_once_after_the_monthly_file(tmp_path: Path) -> None:
+    w = ArchiveWorld()
+    start = datetime(2024, 3, 1, tzinfo=UTC)
+    odd = {5: -1200}
+    day = kline_zip("BTCUSDT", "1h", "2024-03-01", 24, start=start, odd_close=odd)
+    w.add("BTCUSDT", "1h", "daily", "2024-03-01", day)
+    store, manifest, _ = _sync(w, tmp_path)
+    [row] = data_report(store, "1h", NOW)
+    assert [o["period"] for o in row["odd_candles"]] == ["2024-03-01"]
+    month = kline_zip("BTCUSDT", "1h", "2024-03", 48, start=start, odd_close=odd)
+    w.add("BTCUSDT", "1h", "monthly", "2024-03", month)
+    sync_symbol(w, store, manifest, "BTCUSDT", "1h", "2024-01", NOW, _noroom)
+    [row] = data_report(store, "1h", NOW)
+    assert [o["period"] for o in row["odd_candles"]] == ["2024-03"]
