@@ -7,7 +7,7 @@ Track each item with owner, evidence, decision and date. Claude Code may recomme
 | D-01 | Backend language | Python 3.12 (Freqtrade requires ≥ 3.12) | Recommended |
 | D-02 | Database | PostgreSQL runtime, SQLite for tests; could start SQLite-only | Recommended, open |
 | D-03 | Deployment target | Phase 2: owner's Windows computer with Docker Desktop (owner decision 2026-12-11). Phase 7 (owner decision 2026-12-11): stay on the PC now, move to a small Linux server later; the stack is portable (same compose file, `.env` and backups) | Decided for now; server move and its Binance-access check open |
-| D-04 | Dashboard | FreqUI for now; read-only ledger API later | Recommended |
+| D-04 | Dashboard | **Owner request (2026-12-23):** a page that shows trades, profit and loss, starting with historical data. **Recommendation, implemented:** our own local, read-only page (`trading_system.dashboard`, http://127.0.0.1:8090). FreqUI stays for operating the dry-run bot: it shows only that bot's own trades, so no replay and no strategy comparison | Implemented |
 | D-05 | Market data source | Binance public endpoints via Freqtrade/ccxt | Recommended; verify limits in Phase 2 |
 | D-06 | Strategy set | Three long-only baselines (`docs/STRATEGY_BASELINES.md`) as research candidates; implemented in Phase 5 as DRAFT | **Owner decision 2026-12-11: accepted** ("Ok, proceed"); research only until validated |
 | D-07 | AI model/provider | Rule-based regime first; ML only if walk-forward beats it; LLM for reports only. **Phase 12 (verified fact, code):** the ML track is built as a trade filter only (D-91 to D-95); no model is `ACTIVE`, and none can leave `RESEARCH` until the rules and the gate are signed. LLM use is unchanged (reports only). | Recommended |

@@ -554,6 +554,39 @@ def _governance_run_once() -> int:
     return 1 if result.failed else 0
 
 
+def _dashboard(args: argparse.Namespace) -> int:
+    """``dashboard serve`` and ``dashboard snapshot``. Both only read. Without a usable ledger
+    the page still opens and says that the ledger could not be read."""
+    from trading_system.config.risk import load_risk_config
+    from trading_system.dashboard.server import serve, snapshot_page
+    from trading_system.dashboard.sources import ledger_reader
+    from trading_system.dashboard.state import Dashboard
+    from trading_system.integrations.freqtrade.launch import _config_dir
+
+    env = Path(".env")
+    try:
+        url = load_app_settings(env_file=env if env.is_file() else None).database_url
+        ledger = ledger_reader(url.get_secret_value())
+    except Exception as exc:  # type name only: never the URL
+        print(json.dumps({"warning": f"no ledger: {type(exc).__name__}"}), file=sys.stderr)
+        ledger = None
+    wallet = load_risk_config(_config_dir() / "risk" / "provisional.yaml").paper_wallet_usdt
+    dash = Dashboard(
+        reports=args.reports,
+        paper_db=args.user_data_dir / "db" / "tradesv3.dryrun.sqlite",
+        start_equity=float(wallet),
+        ledger=ledger,
+    )
+    if args.dashboard_command == "snapshot":
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(snapshot_page(dash), encoding="utf-8")
+        print(json.dumps({"file": str(args.out)}))
+        return 0
+    configure_logging("INFO", stream=sys.stderr)
+    serve(dash, args.host, args.port).serve_forever()  # pragma: no cover - runs until stopped
+    return 0  # pragma: no cover
+
+
 def _governance_library() -> int:
     """``governance library``: the strategy library as a JSON list. Read only."""
     from trading_system.integrations.freqtrade.launch import _config_dir
@@ -1700,6 +1733,7 @@ def _research_screen_run(args: argparse.Namespace, store: Any, config_dir: Path)
             settings=settings,
             regime_cfg=regime_cfg,
             reports_dir=args.out,
+            runs_dir=args.out / "runs",
             now=now,
             jobs=args.jobs,
         )
@@ -2607,6 +2641,30 @@ def main(argv: list[str] | None = None) -> int:
         default=1,
         help="backtests to run side by side (CPU cores to use); results do not change",
     )
+    replay = sub.add_parser(
+        "replay", help="replay past prices and write the trades for the dashboard"
+    )
+    replay.add_argument(
+        "--strategy", default="each", help="a strategy key, all (the whole bot) or each"
+    )
+    replay.add_argument("--datadir", required=True, help="downloaded Binance 1h data (feather)")
+    replay.add_argument("--from", dest="start", type=_yyyymmdd, default=None, help="YYYYMMDD")
+    replay.add_argument(
+        "--to", dest="end", type=_yyyymmdd, default=None, help="YYYYMMDD (exclusive)"
+    )
+    replay.add_argument("--user-data-dir", default="user_data")
+    replay.add_argument("--config", default="config/freqtrade/config.json")
+    replay.add_argument("--reports", type=Path, default=Path("reports"))
+    dash = sub.add_parser("dashboard", help="the local page with trades, profit and loss")
+    dash_sub = dash.add_subparsers(dest="dashboard_command", required=True)
+    dserve = dash_sub.add_parser("serve", help="serve the page (the dashboard service)")
+    dserve.add_argument("--host", default="127.0.0.1")
+    dserve.add_argument("--port", type=int, default=8090)
+    dsnap = dash_sub.add_parser("snapshot", help="write the page with its data as one file")
+    dsnap.add_argument("--out", type=Path, required=True)
+    for cmd in (dserve, dsnap):
+        cmd.add_argument("--reports", type=Path, default=Path("reports"))
+        cmd.add_argument("--user-data-dir", type=Path, default=Path("user_data"))
     strat = sub.add_parser("strategy", help="strategy status changes (owner only)")
     strat_sub = strat.add_subparsers(dest="strategy_command", required=True)
     strat_sub.add_parser("status", help="each strategy's current status in the ledger")
@@ -2921,6 +2979,12 @@ def main(argv: list[str] | None = None) -> int:
         from trading_system.integrations.freqtrade import validation
 
         return validation.main(args)
+    if args.command == "replay":
+        from trading_system.integrations.freqtrade import replay as history_replay
+
+        return history_replay.main(args)
+    if args.command == "dashboard":
+        return _dashboard(args)
     if args.command == "health":
         return _health()
     if args.command == "data-quality":

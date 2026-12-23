@@ -778,6 +778,7 @@ class InboxScreener:
                 settings=setup.settings,
                 regime_cfg=setup.regime_cfg,
                 reports_dir=self._reports_dir,
+                runs_dir=self._reports_dir.parent / "runs",  # <reports>/runs: the dashboard
                 now=setup.now,
                 jobs=self._jobs,
             )

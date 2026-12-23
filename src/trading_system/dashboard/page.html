@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trading dashboard</title>
+<style>
+:root{color-scheme:light;--page:#f5f6f7;--card:#fff;--ink:#191919;--dim:#5f6368;--line:#e3e5e8;--axis:#c4c8cd;
+--gain:#257de0;--loss:#dc3c3d;--main:#257de0;--btc:#f47230;--pick:#e9f1fc;--note:#fff4d6;--note-ink:#4d3a00}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--page:#111315;--card:#191919;--ink:#efefef;--dim:#a3a7ab;--line:#2e3134;--axis:#4a4e52;
+--gain:#338ced;--loss:#eb6263;--main:#338ced;--btc:#e76624;--pick:#1c2c40;--note:#3a2f12;--note-ink:#f7e3ad}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:20px 20px 60px}
+header{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:baseline;justify-content:space-between}
+h1{font-size:1.45rem;margin:0}h2{font-size:1.02rem;margin:0}p{margin:0}
+.dim{color:var(--dim)}.small{font-size:.86rem}
+.tabs{display:flex;gap:4px;margin:16px 0 0;border-bottom:1px solid var(--axis)}
+.tabs button{font:inherit;font-weight:600;color:var(--dim);background:none;border:0;border-bottom:3px solid transparent;padding:8px 16px;cursor:pointer}
+.tabs button[aria-selected=true]{color:var(--ink);border-color:var(--main)}
+.label{background:var(--note);color:var(--note-ink);padding:10px 14px;border-radius:0 0 8px 8px}
+.bad{background:var(--loss);color:#fff;padding:10px 14px;border-radius:8px;margin-top:12px;font-weight:600}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin-top:16px;min-width:0}
+.head{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:baseline;justify-content:space-between;margin-bottom:10px}
+.kpis{display:grid;grid-template-columns:1.5fr repeat(5,1fr);gap:14px 22px;align-items:end}
+.kpis div{min-width:0}.kpis b{display:block;font-size:1.3rem;font-weight:600;line-height:1.25}.kpis .hero b{font-size:3rem;line-height:1.05;white-space:nowrap}
+.stop{border-left:4px solid var(--loss);padding:2px 0 2px 12px;margin-bottom:12px}.rows{max-width:620px}.wide{min-width:640px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:860px){.two{grid-template-columns:1fr}.kpis{grid-template-columns:1fr 1fr}.kpis .hero{grid-column:1/-1}main{padding:14px 12px 40px}}
+.filters{display:flex;flex-wrap:wrap;gap:10px 18px;margin-top:22px;align-items:center}
+select,.btn{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--axis);border-radius:6px;padding:5px 9px}
+.btn{cursor:pointer}.btn:disabled{opacity:.45;cursor:default}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.9rem}
+th,td{text-align:left;padding:7px 14px 7px 0;border-top:1px solid var(--line);white-space:nowrap}
+thead th{border:0;color:var(--dim);font-weight:600;vertical-align:bottom}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+th button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+tr.go{cursor:pointer}tr.go:hover{background:var(--page)}tr.on,tr.on:hover{background:var(--pick)}
+td .link{font:inherit;color:inherit;font-weight:600;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+td:first-child,th:first-child{padding-left:8px}
+.up::before,.down::before{font-size:.72em;margin-right:.35em;vertical-align:.12em}.up::before{content:"▲";color:var(--gain)}.down::before{content:"▼";color:var(--loss)}
+.legend{display:flex;gap:16px;font-size:.86rem;color:var(--dim)}.legend i{display:inline-block;width:18px;height:0;border-top:2px solid;margin-right:6px;vertical-align:middle}
+svg{display:block;width:100%;overflow:visible}svg text{fill:var(--dim);font-size:12px}svg .val{fill:var(--ink);font-weight:600}
+details{margin-top:10px}summary{cursor:pointer;color:var(--dim);font-size:.86rem}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--card);border:1px solid var(--axis);border-radius:8px;box-shadow:0 4px 16px #0003;padding:8px 11px;font-size:.86rem;max-width:280px}
+#tip b{font-variant-numeric:tabular-nums}.pager{display:flex;gap:10px;align-items:center;justify-content:flex-end;margin-top:12px}
+.empty{padding:24px 20px;max-width:62ch}.empty h2{margin-bottom:6px}
+:focus-visible{outline:2px solid var(--main);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Trading dashboard</h1><span class="dim small" id="stamp"></span></header>
+<div id="alerts"></div>
+<div class="tabs" role="tablist" id="tabs"></div>
+<div class="label" id="label"></div>
+<div id="view"></div>
+</main>
+<div id="tip" hidden></div>
+<script>
+"use strict";
+const SNAP=/*SNAPSHOT*/null;
+const $=id=>document.getElementById(id);
+const DAY=864e5;
+const REASON={stop_loss:"Stop hit",trailing_stop_loss:"Stop hit",stop:"Stop hit",stoploss_on_exchange:"Stop hit",
+ force_exit:"Still open at the end",end_of_range:"Still open at the end",target:"Target reached",time_stop:"Held too long",max_hours:"Held too long",
+ donchian_exit:"Fell below its recent low",middle_band:"Back to its average price",opposite_signal:"Signal reversed",trend_break:"Trend ended"};
+const STATUS={DRAFT:"Not approved",SCREENED:"Passed first test",CONFIRMED:"Passed second test",PAPER:"Paper trading",VALIDATED:"Paper trading",SUSPENDED:"Suspended",RETIRED:"Retired"};
+let S=null,mode="historical",runId=null,failed=0,loading=null;
+const cache=new Map();
+let filt={period:"all",coin:"all",btc:false},sort={key:"closed",dir:-1},pageNo=0;
+
+// --- helpers. Every name from data goes through textContent, never into markup.
+function el(tag,props,...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(props||{})){
+ if(k==="class")e.className=v;else if(k.startsWith("on"))e.addEventListener(k.slice(2),v);else if(v!==null&&v!==undefined&&v!==false)e.setAttribute(k,v===true?"":v)}
+ for(const c of kids.flat())if(c!==null&&c!==undefined&&c!==false)e.append(c);return e}
+function sv(tag,at,...kids){const e=document.createElementNS("http://www.w3.org/2000/svg",tag);for(const[k,v]of Object.entries(at||{}))e.setAttribute(k,v);e.append(...kids);return e}
+const num=(x,d=2)=>x.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
+const flat=(x,d)=>Math.abs(x)<.5*10**-d?0:x;
+const signed=(x,d=2)=>{x=flat(x,d);return(x>0?"+":x<0?"−":"")+num(Math.abs(x),d)};
+const pct=(x,d=1)=>signed(x*100,d)+"%";
+const delta=(x,text)=>el("span",{class:flat(x,2)>0?"up":flat(x,2)<0?"down":""},text);
+const price=x=>x===null?"":x.toLocaleString("en-US",{maximumSignificantDigits:x>=1000?7:5});
+const date=t=>new Date(t).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"});
+const when=t=>new Date(t).toLocaleString("en-GB",{day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"});
+const name=k=>{if(k==="all")return"Whole bot (all strategies)";const s=k.replace(/[-_]/g," ");return s[0].toUpperCase()+s.slice(1)};
+const reason=r=>r?REASON[r]||name(r):"";
+const held=t=>{const h=(Date.parse(t.closed)-Date.parse(t.opened))/36e5;return h<48?num(h,0)+" h":num(h/24,1)+" days"};
+function stats(trades,start){let b=start,peak=start,dd=0,fees=0,wins=0;for(const t of trades){b+=t.profit;peak=Math.max(peak,b);dd=Math.max(dd,(peak-b)/peak);fees+=(t.fees||0)+(t.slippage||0);wins+=t.profit>0}
+ return{start,end:b,net:b-start,dd,fees,wins,n:trades.length}}
+function tip(ev,rows){const t=$("tip");t.replaceChildren(...rows);t.hidden=false;const r=t.getBoundingClientRect();
+ let x=ev.clientX+14,y=ev.clientY+14;if(x+r.width>innerWidth-8)x=ev.clientX-r.width-14;if(y+r.height>innerHeight-8)y=ev.clientY-r.height-14;t.style.left=Math.max(4,x)+"px";t.style.top=Math.max(4,y)+"px"}
+const hide=()=>{$("tip").hidden=true};
+function ticks(lo,hi,n){const raw=(hi-lo)/n,p=10**Math.floor(Math.log10(raw)),s=[1,2,2.5,5,10].map(m=>m*p).find(v=>v>=raw)||raw,out=[];
+ for(let v=Math.ceil(lo/s-1e-9)*s;v<=hi+1e-9*s;v+=s)out.push(+v.toFixed(10));return out}
+function table(cols,rows){return el("div",{class:"scroll"},el("table",{},el("thead",{},el("tr",{},cols.map(c=>el("th",{class:c[1]?"n":"",scope:"col"},c[0])))),
+ el("tbody",{},rows.map(r=>el("tr",{},r.map((v,i)=>el("td",{class:cols[i][1]?"n":""},v)))))))}
+const asTable=(cols,rows)=>el("details",{},el("summary",{},"Show as a table"),table(cols,rows));
+const card=(title,note,...kids)=>el("section",{},el("div",{class:"head"},el("h2",{},title),note?el("span",{class:"dim small"},note):null),kids);
+
+// --- charts
+function balanceChart(trades,start,from,to,btc){
+ const W=1100,H=300,L=52,R=78,T=14,B=28,pts=[[from,start,null]];let b=start;
+ for(const t of trades){b+=t.profit;pts.push([Date.parse(t.closed),b,t])}
+ const line=pts.map(p=>[p[0],p[1]]);line.push([Math.max(to,line[line.length-1][0]),b]);
+ let ref=null;if(btc&&btc.length>1){const k=start/btc[0][1];ref=btc.map(p=>[Date.parse(p[0]),p[1]*k])}
+ const ys=[start,...line.map(p=>p[1]),...(ref||[]).map(p=>p[1])];let lo=Math.min(...ys),hi=Math.max(...ys);const pad=(hi-lo||1)*.08;lo-=pad;hi+=pad;
+ const x1=line[line.length-1][0],X=t=>L+(t-from)/((x1-from)||1)*(W-L-R),Y=v=>T+(hi-v)/(hi-lo)*(H-T-B);
+ const g=sv("svg",{viewBox:`0 0 ${W} ${H}`,role:"img",tabindex:"0","aria-label":`Balance from ${num(start)} to ${num(b)} USDT after ${trades.length} trades. Left and right arrow keys step through the trades.`});
+ const yt=ticks(lo,hi,5),dec=yt.length>1&&yt[1]-yt[0]<1?1:0;
+ for(const v of yt)g.append(sv("line",{x1:L,x2:W-R,y1:Y(v),y2:Y(v),stroke:"var(--line)"}),sv("text",{x:L-8,y:Y(v)+4,"text-anchor":"end"},num(v,dec)));
+ const months=(x1-from)/DAY/30.4,step=[1,2,3,6,12,24].find(s=>months/s<=9)||24,d=new Date(from);d.setDate(1);d.setHours(0,0,0,0);d.setMonth(d.getMonth()+1);
+ while(d.getMonth()%Math.min(step,12))d.setMonth(d.getMonth()+1);
+ for(;d<x1;d.setMonth(d.getMonth()+step))g.append(sv("text",{x:X(+d),y:H-6,"text-anchor":"middle"},d.toLocaleDateString("en-GB",{month:"short",year:"2-digit"})));
+ g.append(sv("line",{x1:L,x2:W-R,y1:Y(start),y2:Y(start),stroke:"var(--dim)","stroke-width":1.5,"stroke-dasharray":"6 4"}));
+ if(ref)g.append(sv("path",{d:"M"+ref.map(p=>X(p[0]).toFixed(1)+","+Y(p[1]).toFixed(1)).join("L"),fill:"none",stroke:"var(--btc)","stroke-width":2,"stroke-linejoin":"round"}));
+ let path="";line.forEach((p,i)=>{const x=X(p[0]).toFixed(1),y=Y(p[1]).toFixed(1);path+=i?`H${x}V${y}`:`M${x},${y}`});
+ g.append(sv("path",{d:path,fill:"none",stroke:"var(--main)","stroke-width":2,"stroke-linejoin":"round"}),
+  sv("circle",{cx:X(x1),cy:Y(b),r:4.5,fill:"var(--main)",stroke:"var(--card)","stroke-width":2}),sv("text",{class:"val",x:W-R+10,y:Y(b)+4},num(b)));
+ if(Math.abs(Y(b)-Y(start))>16)g.append(sv("text",{x:W-R+10,y:Y(start)+4},"Start "+num(start,0)));
+ const hair=sv("line",{y1:T,y2:H-B,stroke:"var(--dim)",visibility:"hidden"}),dot=sv("circle",{r:4.5,fill:"var(--main)",stroke:"var(--card)","stroke-width":2,visibility:"hidden"});g.append(hair,dot);
+ const off=()=>{hair.setAttribute("visibility","hidden");dot.setAttribute("visibility","hidden");hide()};let at=pts.length-1;
+ const show=(i,ev)=>{at=i;const p=pts[i],x=X(p[0]);hair.setAttribute("x1",x);hair.setAttribute("x2",x);dot.setAttribute("cx",x);dot.setAttribute("cy",Y(p[1]));
+  for(const e of[hair,dot])e.setAttribute("visibility","visible");const t=p[2],rows=[el("div",{},el("b",{},num(p[1])+" USDT")),el("div",{class:"dim"},when(p[0]))];
+  if(t)rows.push(el("div",{},delta(t.profit,signed(t.profit)+" USDT")," on "+t.pair));
+  if(ref){let r=ref[0];for(const q of ref)if(q[0]<=p[0])r=q;rows.push(el("div",{},"Holding Bitcoin: ",el("b",{},num(r[1]))))}tip(ev,rows)};
+ g.addEventListener("pointermove",ev=>{const r=g.getBoundingClientRect(),mx=(ev.clientX-r.left)/r.width*W;let best=0;pts.forEach((p,i)=>{if(Math.abs(X(p[0])-mx)<=Math.abs(X(pts[best][0])-mx))best=i});show(best,ev)});
+ g.addEventListener("pointerleave",off);g.addEventListener("blur",off);
+ g.addEventListener("keydown",ev=>{const s={ArrowLeft:-1,ArrowRight:1}[ev.key];if(!s)return;ev.preventDefault();const i=Math.min(pts.length-1,Math.max(0,at+s)),r=g.getBoundingClientRect();show(i,{clientX:r.left+X(pts[i][0])/W*r.width,clientY:r.top+Y(pts[i][1])/H*r.height})});
+ return g}
+function barPath(x,y0,y1,w){const up=y1<y0,h=Math.abs(y1-y0),r=Math.min(4,h,w/2),s=up?1:-1;
+ return`M${x},${y0}V${y1+s*r}Q${x},${y1} ${x+r},${y1}H${x+w-r}Q${x+w},${y1} ${x+w},${y1+s*r}V${y0}Z`}
+const barTip=(r)=>[el("div",{},delta(r.v,signed(r.v)+" USDT")),el("div",{class:"dim"},r.name),el("div",{class:"dim"},`${r.n} trade${r.n===1?"":"s"}, ${r.w} won`)];
+function hover(mark,rows){mark.setAttribute("tabindex","0");mark.addEventListener("pointermove",ev=>tip(ev,rows()));mark.addEventListener("pointerleave",hide);mark.addEventListener("blur",hide);
+ mark.addEventListener("focus",()=>{const r=mark.getBoundingClientRect();tip({clientX:r.left+r.width/2,clientY:r.top},rows())})}
+function columns(rows){const W=540,H=230,L=40,T=12,B=26,vs=rows.map(r=>r.v),hi=Math.max(0,...vs)||.1,lo=Math.min(0,...vs),pad=(hi-lo)*.06,Y=v=>T+(hi+pad-v)/(hi-lo+2*pad)*(H-T-B);
+ const g=sv("svg",{viewBox:`0 0 ${W} ${H}`,role:"group","aria-label":"Profit and loss per month in USDT"}),band=(W-L)/rows.length,w=Math.min(24,Math.max(2,band-2)),every=Math.ceil(rows.length/7);
+ const yt=ticks(lo-pad,hi+pad,4),dec=yt.length>1&&yt[1]-yt[0]<1?1:0;for(const v of yt)g.append(sv("line",{x1:L,x2:W,y1:Y(v),y2:Y(v),stroke:v===0?"var(--axis)":"var(--line)"}),sv("text",{x:L-6,y:Y(v)+4,"text-anchor":"end"},signed(v,dec)));
+ rows.forEach((r,i)=>{const x=L+i*band+(band-w)/2;if(r.v)g.append(sv("path",{d:barPath(x,Y(0),Y(r.v),w),fill:r.v>0?"var(--gain)":"var(--loss)"}));
+  const hit=sv("rect",{x:L+i*band,y:T,width:band,height:H-T-B,fill:"transparent",role:"img","aria-label":`${r.name}: ${signed(r.v)} USDT`});hover(hit,()=>barTip(r));g.append(hit);
+  if(i%every===0)g.append(sv("text",{x:x+w/2,y:H-6,"text-anchor":"middle"},r.short))});return g}
+function rowsChart(rows){const W=540,rh=30,H=rows.length*rh+6,L=172,P=56,m=Math.max(...rows.map(r=>Math.abs(r.v)))||1,neg=rows.some(r=>r.v<0),pos=rows.some(r=>r.v>0),
+ a=L+(neg?P:6),z=W-(pos?P:6),x0=neg&&pos?(a+z)/2:neg?z:a,k=(neg&&pos?(z-a)/2:z-a)/m;const g=sv("svg",{viewBox:`0 0 ${W} ${H}`,role:"group","aria-label":"Profit and loss in USDT"});
+ rows.forEach((r,i)=>{const y=i*rh+7,h=16,x1=x0+r.v*k,q=Math.min(4,Math.abs(x1-x0)),s=r.v>0?1:-1;g.append(sv("text",{x:0,y:y+12},r.name));
+  if(r.v)g.append(sv("path",{d:`M${x0},${y}H${x1-s*q}Q${x1},${y} ${x1},${y+q}V${y+h-q}Q${x1},${y+h} ${x1-s*q},${y+h}H${x0}Z`,fill:r.v>0?"var(--gain)":"var(--loss)"}));
+  g.append(sv("text",{class:"val",x:x1+(r.v<0?-6:6),y:y+12,"text-anchor":r.v<0?"end":"start"},signed(r.v)));
+  const hit=sv("rect",{x:0,y:i*rh,width:W,height:rh,fill:"transparent",role:"img","aria-label":`${r.name}: ${signed(r.v)} USDT`});hover(hit,()=>barTip(r));g.append(hit)});
+ g.append(sv("line",{x1:x0,x2:x0,y1:0,y2:H,stroke:"var(--axis)"}));return g}
+function group(trades,key,label){const m=new Map();for(const t of trades){const k=key(t),r=m.get(k)||{name:label(k),v:0,n:0,w:0};r.v+=t.profit;r.n++;r.w+=t.profit>0;m.set(k,r)}return[...m.values()].sort((a,b)=>b.v-a.v)}
+function byMonth(trades,from,to){const out=[],m=new Map(),d=new Date(from);d.setDate(1);d.setHours(0,0,0,0);const k=t=>{const x=new Date(t);return x.getFullYear()+"-"+x.getMonth()};
+ for(;d<=to;d.setMonth(d.getMonth()+1)){const r={name:d.toLocaleDateString("en-GB",{month:"long",year:"numeric"}),short:d.toLocaleDateString("en-GB",{month:"short",year:"2-digit"}),v:0,n:0,w:0};m.set(k(d),r);out.push(r)}
+ for(const t of trades){const r=m.get(k(t.closed));if(r){r.v+=t.profit;r.n++;r.w+=t.profit>0}}return out}
+
+// --- trades table
+const COLS=[["Closed","closed",t=>when(t.closed)],["Coin","pair",t=>t.pair],["Strategy","strategy",t=>name(t.strategy)],["Profit / loss (USDT)","profit",t=>delta(t.profit,signed(t.profit)),1],["%","_pct",t=>pct(t.profit/t.stake),1],
+ ["Bought at","entry",t=>price(t.entry),1],["Sold at","exit",t=>price(t.exit),1],["Size (USDT)","stake",t=>num(t.stake),1],["Why it closed","reason",t=>reason(t.reason)],["Held","_held",held,1],["Costs","_cost",t=>num((t.fees||0)+(t.slippage||0)),1],["Opened","opened",t=>when(t.opened)]];
+const sortValue=(t,k)=>k==="_held"?Date.parse(t.closed)-Date.parse(t.opened):k==="_cost"?(t.fees||0)+(t.slippage||0):k==="_pct"?t.profit/t.stake:t[k];
+function tradesCard(trades,note,file){const box=el("section",{}),PER=50;
+ const draw=()=>{const rows=[...trades].sort((a,b)=>{const x=sortValue(a,sort.key),y=sortValue(b,sort.key);return(x<y?-1:x>y?1:0)*sort.dir}),pages=Math.max(1,Math.ceil(rows.length/PER));pageNo=Math.min(pageNo,pages-1);
+  const go=n=>()=>{pageNo=n;draw()};
+  box.replaceChildren(el("div",{class:"head"},el("h2",{},`All trades (${rows.length})`),el("span",{class:"dim small"},note)),
+  rows.length?el("div",{class:"scroll"},el("table",{},el("thead",{},el("tr",{},COLS.map(c=>el("th",{class:c[3]?"n":"",scope:"col","aria-sort":sort.key===c[1]?(sort.dir>0?"ascending":"descending"):null},
+   el("button",{onclick:()=>{sort={key:c[1],dir:sort.key===c[1]?-sort.dir:-1};pageNo=0;draw()}},c[0]+(sort.key===c[1]?(sort.dir>0?" ↑":" ↓"):"")))))),
+   el("tbody",{},rows.slice(pageNo*PER,pageNo*PER+PER).map(t=>el("tr",{},COLS.map(c=>el("td",{class:c[3]?"n":""},c[2](t)))))))):el("p",{class:"dim"},"No trades in this selection."),
+  el("div",{class:"pager"},rows.length?el("button",{class:"btn",onclick:()=>csv(rows,file)},"Download as CSV"):null,pages>1?[el("button",{class:"btn",disabled:pageNo===0,onclick:go(pageNo-1)},"Previous"),
+   el("span",{class:"small"},`Page ${pageNo+1} of ${pages}`),el("button",{class:"btn",disabled:pageNo>=pages-1,onclick:go(pageNo+1)},"Next")]:null))};draw();return box}
+function csv(rows,file){const f=["closed","opened","pair","strategy","entry","exit","amount","stake","fees","slippage","profit","r","reason"],
+ q=v=>{let s=v===null||v===undefined?"":String(v);if(typeof v==="string"&&/^[=+\-@]/.test(s))s="'"+s;return/[",\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s};
+ const u=URL.createObjectURL(new Blob([[f.join(","),...rows.map(r=>f.map(k=>q(r[k])).join(","))].join("\r\n")],{type:"text/csv"})),a=el("a",{href:u,download:file+".csv"});a.click();setTimeout(()=>URL.revokeObjectURL(u),1e3)}
+
+// A run that goes quiet because the loss brake tripped must not look like a calm balance.
+function brake(run,to){const last=run.trades[run.trades.length-1];if(!((run.refused||{}).DRAWDOWN_BREAKER>0)||!last||to-Date.parse(last.closed)<30*DAY)return null;
+ return el("p",{class:"stop"},`The last trade closed on ${date(last.closed)}. After that the loss brake refused new trades, because the balance had fallen about 5% from its high. The brake stays on until the owner resets it, so the flat line is not a result.`)}
+
+// --- the shared part: figures, charts and trades of one run or of the paper account
+function details(run,from,to,label){
+ const coins=[...new Set(run.trades.map(t=>t.pair))].sort();if(filt.coin!=="all"&&!coins.includes(filt.coin))filt.coin="all";
+ const lo=filt.period==="all"?from:Math.max(from,to-filt.period*DAY),before=run.trades.filter(t=>Date.parse(t.closed)<lo),
+  start=filt.coin==="all"?stats(before,run.start_equity).end:run.start_equity,trades=run.trades.filter(t=>Date.parse(t.closed)>=lo&&(filt.coin==="all"||t.pair===filt.coin)),s=stats(trades,start);
+ const pick=(k,title,opts)=>el("label",{},title+" ",el("select",{id:"f-"+k,onchange:e=>{filt[k]=e.target.value;pageNo=0;render("f-"+k)}},opts.map(o=>el("option",{value:o[0],selected:String(filt[k])===o[0]},o[1]))));
+ const btc=(run.btc||[]).filter(p=>Date.parse(p[0])>=lo),hold=btc.length>1?btc[btc.length-1][1]/btc[0][1]-1:null;
+ const kpi=(l,v,n,c)=>el("div",{class:c||""},el("span",{class:"dim small"},l),el("b",{},v),el("span",{class:"dim small"},n||" "));
+ const only=filt.coin==="all"?"":` Counts only ${filt.coin} trades.`,strategies=group(trades,t=>t.strategy,name),coinRows=group(trades,t=>t.pair,k=>k),reasons=group(trades,t=>reason(t.reason),k=>k),months=byMonth(trades,lo,to-1);
+ const gcols=[["Name"],["Profit / loss (USDT)",1],["Trades",1],["Won",1]],grow=r=>[r.name,signed(r.v),r.n,r.w];
+ return[el("div",{class:"filters"},pick("period","Period",[["all","All"],["365","Last 12 months"],["90","Last 90 days"],["30","Last 30 days"]]),pick("coin","Coin",[["all","All coins"],...coins.map(c=>[c,c])]),
+   el("span",{class:"dim small"},`${label}, ${date(lo)} to ${date(to)}`)),
+  el("section",{class:"kpis"},kpi("Profit / loss",delta(s.net,signed(s.net)),`USDT, ${pct(s.net/start,2)} on ${num(start)} USDT`,"hero"),kpi(run.mode==="paper"?"Balance now":"Balance at the end",num(s.end),"USDT, simulated"),kpi("Trades",s.n,`${s.wins} won, ${s.n-s.wins} lost`),
+   kpi("Trades won",s.n?num(s.wins/s.n*100,0)+"%":"none"),kpi("Biggest fall",num(s.dd*100,1)+"%","from a high point"),kpi("Trading costs",num(s.fees),"USDT, already included")),
+  card("Balance over time","USDT, after each closed trade."+only,brake(run,to),hold!==null?el("div",{class:"head"},el("label",{class:"small"},el("input",{id:"f-btc",type:"checkbox",checked:filt.btc,onchange:e=>{filt.btc=e.target.checked;render("f-btc")}})," Compare with holding Bitcoin ("+pct(hold)+")"),
+    filt.btc?el("div",{class:"legend"},el("span",{},el("i",{style:"color:var(--main)"}),"This run"),el("span",{},el("i",{style:"color:var(--btc)"}),"Holding Bitcoin")):null):null,el("div",{class:"scroll"},el("div",{class:"wide"},balanceChart(trades,start,lo,to,filt.btc?btc:null)))),
+  el("div",{class:"two"},card("Profit and loss by month","USDT",columns(months),asTable(gcols,months.map(grow))),
+   card("Profit and loss by coin","USDT",coinRows.length?el("div",{class:"rows"},rowsChart(coinRows)):el("p",{class:"dim"},"No trades in this selection."),asTable(gcols,coinRows.map(grow)))),
+  el("div",{class:"two"},strategies.length>1?card("Profit and loss by strategy","USDT, inside this run",el("div",{class:"rows"},rowsChart(strategies)),asTable(gcols,strategies.map(grow))):null,
+   reasons.length?card("Why trades closed","USDT",el("div",{class:"rows"},rowsChart(reasons)),asTable(gcols,reasons.map(grow))):null),
+  tradesCard(trades,"Times are in this computer's time zone.",run.id||"paper-trades")]}
+
+// --- tabs
+function newest(){const seen=new Set(),out=[];for(const kind of["replay","validation"])for(const r of S.runs)if(r.kind===kind&&!seen.has(r.strategy)){seen.add(r.strategy);out.push(r)}
+ return out.sort((a,b)=>(b.strategy==="all")-(a.strategy==="all")||b.summary.net_return-a.summary.net_return)}
+function choose(id){runId=id;pageNo=0;filt.coin="all";history.replaceState(null,"","#"+encodeURIComponent(id));render()}
+function runRow(r,cells){return el("tr",{class:"go"+(r.id===runId?" on":""),onclick:()=>choose(r.id)},cells.map((c,i)=>el("td",{class:c[1]?"n":""},i?c[0]:el("button",{class:"link",id:"r-"+r.id,"aria-pressed":String(r.id===runId)},c[0]))))}
+const figures=r=>{const s=r.summary;return[[delta(s.net,signed(s.net)),1],[pct(s.net_return),1],[s.trades,1],[s.trades?num(s.wins/s.trades*100,0)+"%":"",1],[num(s.max_drawdown*100,1)+"%",1]]};
+const heads=["Profit / loss (USDT)","%","Trades","Won","Biggest fall"];
+function runTable(first,extra,rows){return el("div",{class:"scroll"},el("table",{},el("thead",{},el("tr",{},[[first],...heads.map(h=>[h,1]),...extra.map(h=>[h])].map(c=>el("th",{class:c[1]?"n":"",scope:"col"},c[0])))),el("tbody",{},rows)))}
+function historical(){const list=newest(),ideas=S.runs.filter(r=>r.kind==="screener").slice(0,60),st=(S.ledger||{}).statuses||{};
+ if(!S.runs.length)return[el("section",{class:"empty"},el("h2",{},"No historical runs yet"),el("p",{},"A run appears here as soon as a history replay or a strategy test finishes."))];
+ if(!S.runs.some(r=>r.id===runId))runId=(list[0]||ideas[0]||S.runs[0]).id;
+ const verdict=k=>{const v=S.validation[k];return k==="all"?"":v?`${v.passed} of ${v.passed+v.failed} checks passed`:"Not tested"};
+ const out=[];if(list.length)out.push(card("Results by strategy","Each one started with "+num(list[0].start_equity,0)+" USDT. Click a row to see its trades below.",
+  runTable("Strategy",["Last full test",...(S.ledger?["Status"]:[]),"Prices from"],list.map(r=>runRow(r,[[name(r.strategy)],...figures(r),[verdict(r.strategy)],...(S.ledger?[[r.strategy==="all"?"":STATUS[st[r.strategy]]||st[r.strategy]||"Not registered"]]:[]),[`${date(r.start)} to ${date(r.end)}`]])))));
+ if(ideas.length)out.push(card("New ideas tested","Quick tests, newest first. Trying many versions makes a good-looking one likely by luck alone.",
+  runTable("Idea",["Settings","Tested"],ideas.map(r=>runRow(r,[[name(r.strategy)],...figures(r),[Object.entries(r.params).map(([k,v])=>`${k.replace(/_/g," ")} ${v}`).join(", ")],[date(r.generated_at)]])))));
+ const run=cache.get(runId);if(!run){load(runId);out.push(el("section",{},el("p",{class:"dim"},"Loading the trades…")));return out}
+ return[...out,...details(run,Date.parse(run.start),Date.parse(run.end),name(run.strategy)),
+  run.sizing!=="risk engine"?el("p",{class:"dim small",style:"margin-top:12px"},"Trade sizes in this run: "+run.sizing+"."):null]}
+function paper(){const p=S.paper;if(!p)return[el("section",{class:"empty"},el("h2",{},"Paper trades could not be read"),el("p",{},"The page tries again every minute."))];
+ const out=[];if(p.open.length)out.push(card("Open now","",table([["Coin"],["Strategy"],["Opened"],["Bought at",1],["Size (USDT)",1]],p.open.map(t=>[t.pair,name(t.strategy),when(t.opened),price(t.entry),num(t.stake)]))));
+ if(!p.trades.length){if(!p.open.length)out.push(el("section",{class:"empty"},el("h2",{},"No paper trades yet"),
+  el("p",{},"The bot trades here only after a strategy passes your signed tests."+(S.ledger&&!Object.values(S.ledger.statuses).some(x=>x==="PAPER"||x==="VALIDATED")?" None has passed yet.":"")+" Its first trade will show up on this tab by itself.")));return out}
+ const from=Math.min(...p.trades.map(t=>Date.parse(t.opened)));return[...out,...details(p,from,Date.parse(S.now),"Paper account")]}
+const live=()=>[el("section",{class:"empty"},el("h2",{},"Live trading is off"),el("p",{},"It isn't built and isn't approved, so there is no real money here. This tab stays empty until you decide otherwise."))];
+const LABEL={historical:"Historical: simulated trades on past prices, no real money. Past results do not predict future profit.",paper:"Paper: simulated trades at today's live prices, no real money.",live:"Live: real money. Not in use."};
+
+function render(focus){const keep=focus||(document.activeElement&&document.activeElement.id);hide();
+ const alerts=[];if(!SNAP&&failed>2)alerts.push("The dashboard service is not answering, so this page is not updating. Check that Docker is running.");if(S)alerts.push(...S.problems.map(p=>p+"."));
+ $("alerts").replaceChildren(...alerts.map(a=>el("div",{class:"bad",role:"alert"},a)));
+ $("tabs").replaceChildren(...[["historical","Historical"],["paper","Paper"],["live","Live"]].map(([k,t])=>el("button",{role:"tab",id:"t-"+k,"aria-selected":String(mode===k),onclick:()=>{mode=k;pageNo=0;filt.coin="all";render("t-"+k)}},t)));
+ $("label").textContent=LABEL[mode];if(!S){$("view").textContent="Loading…";return}
+ $("stamp").textContent=SNAP?`Snapshot made ${when(SNAP.made)}. It does not update.`:`Updated ${when(S.now)}. Refreshes every minute.`;
+ $("view").replaceChildren(...{historical,paper,live}[mode]().filter(Boolean));const f=keep&&$(keep);if(f)f.focus({preventScroll:true})}
+async function load(id){if(SNAP){cache.set(id,SNAP.runs[id]);queueMicrotask(()=>render());return}if(loading===id)return;loading=id;
+ try{const r=await fetch("/api/run?id="+encodeURIComponent(id));if(r.ok){cache.set(id,await r.json());loading=null;render()}}catch{}finally{if(loading===id)loading=null}}
+async function refresh(){let old=JSON.stringify(S&&{...S,now:0});try{const r=await fetch("/api/state");if(!r.ok)throw 0;S=await r.json();failed=0}catch{failed++}
+ // redraw only on a change, so a refresh never disturbs someone reading
+ if(failed||JSON.stringify({...S,now:0})!==old)render();else $("stamp").textContent=`Updated ${when(S.now)}. Refreshes every minute.`}
+runId=decodeURIComponent(location.hash.slice(1))||null;
+if(SNAP){S=SNAP.state;render()}else{render();refresh();setInterval(refresh,60000)}
+</script>
+</body>
+</html>
