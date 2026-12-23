@@ -8,6 +8,7 @@ import re
 import zipfile
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import quote
 from xml.etree import ElementTree as ET  # noqa: S405 - see _parse_listing
@@ -38,6 +39,9 @@ _LEVERAGED = re.compile(r"^[A-Z0-9]+(UP|DOWN|BULL|BEAR)USDT$")
 _INTERVAL = re.compile(r"^(\d+)([mhd])$")
 _UNIT_SECONDS = {"m": 60, "h": 3600, "d": 86400}
 _MICROSECOND_THRESHOLD = 10**15
+MAX_ODD_CLOSES = 2
+"""Candles per file whose recorded close is not open + interval. An exchange outage leaves one
+(verified on archive files of 2017 to 2026); more means the file is not what it says it is."""
 _RAW = (
     "open_time",
     "open",
@@ -187,8 +191,24 @@ def interval_seconds(interval: str) -> int:
     return int(m.group(1)) * _UNIT_SECONDS[m.group(2)]
 
 
-def parse_klines(zip_bytes: bytes, interval: str) -> pd.DataFrame:
-    """Parse an archive zip to candles; ms and µs timestamps give identical output."""
+def _times(open_raw: pd.Series, per_second: int) -> str:
+    """The open times as ``first to last (n candles)``, or the one time."""
+    iso = [
+        datetime.fromtimestamp(int(t) // per_second, UTC).strftime("%Y-%m-%dT%H:%M")
+        for t in (open_raw.iloc[0], open_raw.iloc[-1])
+    ]
+    return iso[0] if len(open_raw) == 1 else f"{iso[0]} to {iso[1]} ({len(open_raw)} candles)"
+
+
+def parse_klines(zip_bytes: bytes, interval: str) -> tuple[pd.DataFrame, str]:
+    """Parse an archive zip to candles and a note on its odd ones ("" when there are none);
+    ms and µs timestamps give identical output.
+
+    Exchange outages leave odd candles in the archive. One that closed early is kept: its
+    prices are real and it still counts as known only at the end of its period. One that closed
+    late (its prices may be from after ``known_at``) or before its open, or that does not open
+    on the interval grid, is left out, so it shows as a gap. More than ``MAX_ODD_CLOSES`` odd
+    closes, or no candle left, is a ``ValueError``: the file is refused."""
     seconds = interval_seconds(interval)
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         names = [n for n in zf.namelist() if n.endswith(".csv")]
@@ -201,19 +221,38 @@ def parse_klines(zip_bytes: bytes, interval: str) -> pd.DataFrame:
     if len(raw) and not str(raw.iloc[0]["open_time"]).strip().isdigit():
         raw = raw.iloc[1:]  # header row
     if raw.empty:
-        return pd.DataFrame({c: [] for c in KLINE_COLUMNS})
+        return pd.DataFrame({c: [] for c in KLINE_COLUMNS}), ""
     open_raw = raw["open_time"].astype("int64")
     close_raw = raw["raw_close_time"].astype("int64")
     micro = int(open_raw.iloc[0]) >= _MICROSECOND_THRESHOLD
     per_second = 10**6 if micro else 10**3
-    expected_close = open_raw + seconds * per_second - 1
-    bad = close_raw != expected_close
-    if bad.any():
-        row = raw[bad].iloc[0]
+    period = seconds * per_second
+    expected_close = open_raw + period - 1
+    odd_close = close_raw != expected_close
+    if int(odd_close.sum()) > MAX_ODD_CLOSES:
+        row = raw[odd_close].iloc[0]
         raise ValueError(
-            f"bad close_time {row['raw_close_time']} for open_time {row['open_time']} "
-            f"(interval {interval})"
+            f"{int(odd_close.sum())} of {len(raw)} candles have a bad close_time, first "
+            f"{row['raw_close_time']} for open_time {row['open_time']} (interval {interval})"
         )
+    off_grid = open_raw % period != 0
+    late = ~off_grid & (close_raw > expected_close)
+    inverted = ~off_grid & (close_raw < open_raw)
+    early = ~off_grid & odd_close & ~late & ~inverted
+    note = "; ".join(
+        f"{label}: {_times(open_raw[mask], per_second)}"
+        for label, mask in (
+            ("closed early, kept", early),
+            ("closed late, left out", late),
+            ("closed before its open, left out", inverted),
+            (f"off the {interval} grid, left out", off_grid),
+        )
+        if mask.any()
+    )
+    usable = ~(off_grid | late | inverted)
+    if not usable.any():
+        raise ValueError(f"no usable candle: {note}")
+    raw, open_raw = raw[usable], open_raw[usable]
     unit: Literal["ms", "us"] = "us" if micro else "ms"
     open_time = pd.to_datetime(open_raw, unit=unit, utc=True).astype("datetime64[ns, UTC]")
     out = pd.DataFrame({"open_time": open_time.reset_index(drop=True)})
@@ -225,4 +264,4 @@ def parse_klines(zip_bytes: bytes, interval: str) -> pd.DataFrame:
     out["trades"] = raw["trades"].astype("int64")
     for col in ("taker_buy_base", "taker_buy_quote"):
         out[col] = raw[col].astype("float64")
-    return out[list(KLINE_COLUMNS)]
+    return out[list(KLINE_COLUMNS)], note

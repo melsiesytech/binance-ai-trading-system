@@ -18,7 +18,7 @@ T0 = datetime(2024, 1, 1, tzinfo=UTC)
 
 
 def _frame(symbol: str = "BTCUSDT", interval: str = "1h", rows: int = 24, start=T0):
-    return parse_klines(kline_zip(symbol, interval, "2024-01", rows, start=start), interval)
+    return parse_klines(kline_zip(symbol, interval, "2024-01", rows, start=start), interval)[0]
 
 
 def _macro(path: Path) -> Path:

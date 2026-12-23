@@ -7,6 +7,12 @@
 - Verified fact (listed 2026-12-23): the first 1h pass is 732 symbols and about 39,300 files (27,716 monthly, 11,633 daily).
 - No change to the archive scope, the budget, schedules, risk limits, strategy statuses or `dry_run`.
 
+## 2026-12-23 — Months with an outage candle are stored (branch `fix/odd-close-times`, not merged)
+- **Verified fact (archive files, 2026-12-23).** 14 months of BTC and ETH 1h files between 2017-09 and 2023-03 hold a candle whose close time is not open + interval, and so did 116 of 117 files of 60 other random symbols in those months. The whole file was refused, so March 2023 and the others were missing for nearly every pair. Each file has one or two such candles; February 2018 also has 43 candles off the hourly grid.
+- **Owner decision (2026-12-23, D-98), implemented in code and tests.** Such a file is now stored. A candle that closed early is kept, known at the end of its period; one that closed late, closed before its open, or does not open on the interval grid is left out and is a gap. A file with more than 2 odd closes, or with no usable candle, is still refused.
+- **Nothing is hidden:** every odd candle is named in the file's `detail` in `manifest.jsonl` and in the new `odd_candles` list of `research data report`; the left-out ones are also in its gaps.
+- Files refused before this change are fetched again by the next archive pass; nothing has to be deleted. No change to risk limits, universe rules, gate thresholds, strategy statuses or `dry_run`.
+
 ## 2026-12-23 — Signed gate and governance rules (branch `feat/signed-rules`)
 - **Owner action:** `gate.yaml` and `governance.yaml` carry the owner's calibration and signature hashes; no value changed. `GOVERNANCE_RULEBOOK.md` is the version the owner signed. The calibration result it names is kept in `docs/evidence/` (`reports/` is not in the repository).
 - **Runbook fix (D-84):** the commands that write the rule files or the rulebook run in a one-off `app` container with `config\intelligence`, `docs` and `reports` mounted. In `ops` the read-only mount won over `-v` on Docker Desktop for Windows, so `evidence calibrate` failed when it wrote `gate.yaml`.

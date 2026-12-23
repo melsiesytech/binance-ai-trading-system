@@ -99,6 +99,20 @@ class Manifest:
     def entries(self) -> list[ManifestEntry]:
         return list(self._load())
 
+    def odd_candles(self, symbol: str, interval: str) -> list[dict[str, str]]:
+        """The notes on odd candles (``parse_klines``) of the symbol's ingested files, by
+        period; a daily file's note is dropped once the month's monthly file is ingested."""
+        self._load()
+        entries = [
+            e for e in self._ingested.values() if (e.symbol, e.interval) == (symbol, interval)
+        ]
+        months = {e.period for e in entries if e.kind == "monthly"}
+        return [
+            {"period": e.period, "detail": e.detail}
+            for e in sorted(entries, key=lambda e: e.period)
+            if e.detail and (e.kind == "monthly" or e.period[:7] not in months)
+        ]
+
     def ingested(self, url: str) -> ManifestEntry | None:
         self._load()
         return self._ingested.get(url)
@@ -286,7 +300,7 @@ def sync_symbols(
     def store_file(f: ArchiveFile, got: Future[tuple[bytes, str]]) -> None:
         try:
             data, sha = got.result()
-            df = parse_klines(data, f.interval)
+            df, note = parse_klines(data, f.interval)
         except (ChecksumError, NotFound, ValueError) as exc:
             manifest.append(_entry(f, "refused", None, None, str(exc), now))
             result.refused.append(f.url)
@@ -303,7 +317,7 @@ def sync_symbols(
         store.write_klines(interval, f.symbol, month, rows)
         if wrote is not None:
             wrote(path.stat().st_size - before)
-        manifest.append(_entry(f, "ingested", sha, df, "", now))
+        manifest.append(_entry(f, "ingested", sha, df, note, now))
         result.downloaded += 1
 
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="archive")
