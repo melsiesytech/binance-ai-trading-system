@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import time
 import urllib.error
 import urllib.request
@@ -18,9 +19,10 @@ class NotFound(FetchError):
     """The server answered HTTP 404."""
 
 
-def http_fetch(
-    url: str, *, timeout: float = 60.0, attempts: int = 3
-) -> bytes:  # pragma: no cover - network
+def http_fetch(url: str, *, timeout: float = 10.0, attempts: int = 6) -> bytes:
+    """The body of ``url``. A connection that sends nothing for ``timeout`` seconds is given up
+    and tried again: on a home connection some requests stall, while a healthy one answers in
+    one to three seconds. A 404 is final; ``FetchError`` after ``attempts`` failures."""
     if not url.startswith("https://"):
         raise FetchError(f"refusing non-https URL: {url}")
     request = urllib.request.Request(url, headers={"User-Agent": "trading-system/1.0"})  # noqa: S310
@@ -33,7 +35,7 @@ def http_fetch(
             if exc.code == 404:
                 raise NotFound(url) from exc
             last = exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             last = exc
         if attempt + 1 < attempts:
             time.sleep(2**attempt)
