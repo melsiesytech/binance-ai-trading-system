@@ -17,6 +17,12 @@
 - **Verified fact (code and tests).** The job logs `archive_listing_started` before that request and `archive_listing_failed` with the reason if it fails. It then runs again after 30 minutes (`JobResult.retry_soon`, the scheduler's `retry_after`). The critical alert for a failed listing is repeated only every `alert_repeat_hours` until a listing works.
 - No change to other jobs, risk limits, strategy statuses or `dry_run`.
 
+## 2026-12-23 — Two new entry triggers (branch `feat/retest-and-sweep-triggers`, not merged)
+- **Owner decision (2026-12-23):** add two ideas to the first research batch, "breakout and retest" and "liquidity sweep reclaim", on 1h candles.
+- **Verified fact (code and tests).** No existing block could express them, so there are two new ones. `breakout_retest`: a rising candle dips back to a level broken on volume up to `within` candles ago and closes above it, with no close at or below the level since. `liquidity_sweep_reclaim`: the candle trades below the lowest low of the previous `lookback` candles and closes back above it. Both read closed candles only.
+- **Owner awareness (D-59):** a block change gives all three strategies a new code hash. They become new DRAFT versions, and earlier `validate` reports and block-based trial identities no longer match.
+- No change to the three strategies' signals, risk limits, gate thresholds, universe rules or `dry_run`. Neither idea has been tested on real prices.
+
 ## 2026-12-23 — Faster archive download (branch `feat/parallel-archive-sync`, not merged)
 - **Verified fact (code and tests).** The archive sync (service job and `research data sync`) lists and downloads up to 8 files at once (`DOWNLOAD_WORKERS`, `sync_symbols`). Checksum verification, the disk budget check, Parquet writes and the manifest are unchanged and still run one file at a time, in the same order as before; finished files are skipped, refused files are still recorded and reported, and the store lock is held for the whole pass.
 - **Verified fact (code and tests).** Progress in the log: `archive_sync_started`, `archive_sync_progress` at most once a minute, `archive_sync_finished`, each with symbols done, files stored, refused and errors. The manual command writes them to stderr; its JSON summary on stdout is unchanged.

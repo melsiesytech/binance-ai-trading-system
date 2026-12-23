@@ -24,6 +24,7 @@ from trading_system.strategies.blocks import (
     ExitContext,
     _block_files,
     _code_hash,
+    run_signal,
 )
 from trading_system.strategies.registry import load_registry
 
@@ -37,6 +38,8 @@ ARGS: dict[str, dict[str, float]] = {
     "rsi_cross_up": {"level": 40.0},
     "close_below_lower_band": {"period": 20, "std": 2.0},
     "donchian_breakout": {"lookback": 20},
+    "breakout_retest": {"lookback": 20, "within": 24, "tolerance": 0.25, "vol_mult": 1.5},
+    "liquidity_sweep_reclaim": {"lookback": 20},
     "rsi_below": {"level": 30.0},
     "volume_above_sma": {"mult": 1.5},
     "h4_uptrend": {},
@@ -214,3 +217,65 @@ def test_frozen_dataclasses() -> None:
     block = BLOCKS["time_stop"]
     with pytest.raises(dataclasses.FrozenInstanceError):
         block.reason = "other"  # type: ignore[misc]
+
+
+def _candles(rows: list[tuple[float, float, float, float, float]]) -> pd.DataFrame:
+    """Ten flat candles (high 101, low 99, volume 100, ATR 1), then ``rows`` of
+    (open, high, low, close, volume)."""
+    flat = [(100.0, 101.0, 99.0, 100.0, 100.0)] * 10
+    df = pd.DataFrame(flat + rows, columns=["open", "high", "low", "close", "volume"])
+    return df.assign(atr14=1.0)
+
+
+def _fired(name: str, f: pd.DataFrame, **args: float) -> list[int]:
+    """Positions, counted from the first candle after the flat ones, where the trigger fires."""
+    signal = run_signal(name, f, **args)
+    assert signal.dtype == bool
+    return [i - 10 for i in np.flatnonzero(signal.to_numpy())]
+
+
+BREAK = (100.0, 103.0, 100.0, 102.5, 400.0)  # closes above 101 on four times the volume
+AWAY = (102.5, 104.0, 102.4, 103.5, 100.0)
+RETEST = (101.3, 102.5, 101.1, 102.2, 100.0)  # dips to the broken 101 and closes up
+RETEST_ARGS = {"lookback": 5, "within": 4, "tolerance": 0.25, "vol_mult": 1.5, "vol_period": 5}
+
+
+def test_breakout_retest_fires_on_the_retest_not_the_breakout() -> None:
+    assert _fired("breakout_retest", _candles([BREAK, AWAY, RETEST]), **RETEST_ARGS) == [2]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param([(*BREAK[:4], 100.0), AWAY, RETEST], id="breakout without volume"),
+        pytest.param([BREAK, AWAY, (102.4, 102.5, 101.1, 102.2, 100.0)], id="retest closes down"),
+        pytest.param([BREAK, AWAY, (102.0, 103.0, 101.5, 102.8, 100.0)], id="level not reached"),
+        pytest.param([BREAK, AWAY, (100.2, 101.2, 100.0, 100.9, 100.0)], id="closes below level"),
+        pytest.param(
+            [BREAK, (102.5, 102.6, 100.0, 100.5, 100.0), RETEST], id="level lost before the retest"
+        ),
+        pytest.param([BREAK, AWAY, AWAY, AWAY, AWAY, RETEST], id="retest too late"),
+    ],
+)
+def test_breakout_retest_refuses(rows: list[tuple[float, float, float, float, float]]) -> None:
+    assert _fired("breakout_retest", _candles(rows), **RETEST_ARGS) == []
+
+
+def test_breakout_retest_window_is_inclusive() -> None:
+    rows = [BREAK, AWAY, AWAY, AWAY, RETEST]
+    assert _fired("breakout_retest", _candles(rows), **RETEST_ARGS) == [4]
+
+
+def test_liquidity_sweep_reclaim_needs_a_break_and_a_close_back_above() -> None:
+    sweep = (100.0, 100.5, 97.0, 99.8, 100.0)
+    lost = (100.0, 100.5, 97.0, 98.5, 100.0)
+    touch = (100.0, 100.5, 99.0, 99.8, 100.0)
+    assert _fired("liquidity_sweep_reclaim", _candles([sweep]), lookback=5) == [0]
+    assert _fired("liquidity_sweep_reclaim", _candles([lost]), lookback=5) == []
+    assert _fired("liquidity_sweep_reclaim", _candles([touch]), lookback=5) == []
+
+
+@pytest.mark.parametrize("name", ["breakout_retest", "liquidity_sweep_reclaim"])
+def test_new_triggers_wait_for_enough_history(name: str) -> None:
+    f = _candles([BREAK, AWAY, RETEST, (100.0, 100.5, 90.0, 102.0, 100.0)])
+    assert _fired(name, f, **{**ARGS[name], "lookback": 50}) == []
