@@ -63,6 +63,7 @@ from trading_system.research.universe.metrics import PairHistory, PairMetrics, S
 UNIVERSE_CODE_VERSION = "9.1"
 EXCHANGE_INFO_URL = "https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT"
 CANDIDATE_WINDOW = timedelta(days=7)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 CAPTURE_WINDOW = timedelta(days=7)
 CAPTURE_MIN_COVERAGE = 0.8
 ARCHIVE_LATE_AFTER = timedelta(hours=24)
@@ -257,13 +258,27 @@ def _captured_spreads(store: ResearchStore, as_of: datetime) -> dict[str, float]
     }
 
 
-def _load(con: duckdb.DuckDBPyConnection, symbol: str) -> pd.DataFrame:
-    df: pd.DataFrame = (
-        con.execute("SELECT * FROM klines_1h WHERE symbol = ? ORDER BY open_time", [symbol])
-        .to_arrow_table()
-        .to_pandas()
-    )
-    return df
+def _load(store: ResearchStore, symbol: str, as_of: datetime) -> pd.DataFrame:
+    """The symbol's whole 1h history known at ``as_of``. Reads only its own files: one view
+    over the full archive (about 40,000 files) needs more memory than a small Docker machine
+    has, and takes seconds for every symbol."""
+    return store.klines("1h", [symbol], _EPOCH, as_of, as_of)
+
+
+def _known_opens(store: ResearchStore, symbol: str, since: datetime, at: datetime) -> pd.Series:
+    """Open times of the symbol's 1h candles with ``since < known_at <= at``, read from the
+    months that can hold them, one file at a time."""
+    lo, hi = _month(since - timedelta(hours=1)), _month(at)
+    frames = [
+        df
+        for m in store.months("1h", symbol)
+        if lo <= m <= hi and (df := store.read_month("1h", symbol, m)) is not None
+    ]
+    if not frames:
+        return pd.Series([], dtype="datetime64[us, UTC]")
+    df = pd.concat(frames, ignore_index=True)
+    known = pd.to_datetime(df["known_at"], utc=True)
+    return pd.to_datetime(df["open_time"], utc=True)[(known > since) & (known <= at)]
 
 
 def _month(moment: datetime) -> str:
@@ -280,19 +295,10 @@ def _maybe_candidates(store: ResearchStore, first: datetime, last: datetime) -> 
 def candidates(store: ResearchStore, as_of: datetime) -> list[str]:
     """Store symbols with a 1h candle known in the 7 days before ``as_of``."""
     at = _utc(as_of)
-    maybe = _maybe_candidates(store, at, at)
-    if not maybe:
-        return []
-    con = store.connect(at, ["klines_1h"])
-    try:
-        rows = con.execute(
-            "SELECT DISTINCT symbol FROM klines_1h WHERE symbol IN (SELECT unnest(?)) "
-            "AND known_at > ? AND known_at <= ?",
-            [maybe, at - CANDIDATE_WINDOW, at],
-        ).fetchall()
-    finally:
-        con.close()
-    return sorted(str(s) for (s,) in rows)
+    since = at - CANDIDATE_WINDOW
+    return [
+        s for s in _maybe_candidates(store, at, at) if len(_known_opens(store, s, since, at)) > 0
+    ]
 
 
 @dataclass(frozen=True)
@@ -324,17 +330,12 @@ def archive_ready(
     names = candidates(store, at)
     if not names:
         return ArchiveReadiness(False, day.date(), 0, [])
-    con = store.connect(at, ["klines_1h"])
-    try:
-        rows = con.execute(
-            "SELECT symbol, count(DISTINCT open_time) FROM klines_1h "
-            "WHERE symbol IN (SELECT unnest(?)) AND open_time >= ? AND open_time < ? "
-            "AND known_at <= ? GROUP BY symbol",
-            [names, day, end, at],
-        ).fetchall()
-    finally:
-        con.close()
-    with_candle = {str(s) for s, n in rows if int(n) >= 1}
+
+    def has_day(symbol: str) -> bool:
+        opens = _known_opens(store, symbol, day, at)
+        return bool(((opens >= day) & (opens < end)).any())
+
+    with_candle = {s for s in names if has_day(s)}
     manifest = Manifest(store.root)
     day_s, month_s = day.date().isoformat(), day.strftime("%Y-%m")
 
@@ -438,15 +439,11 @@ def select_universe(
     notice exclusions of a live week."""
     at = _utc(as_of)
     captured = _captured_spreads(store, at)
-    con = store.connect(at, ["klines_1h"])
-    try:
-        evaluations = []
-        for s in _maybe_candidates(store, at, at):
-            hist = PairHistory(s, _load(con, s))
-            if hist.has_candle_known_in(at - CANDIDATE_WINDOW, at):
-                evaluations.append(_evaluate(hist, at, cfg, stops, captured, live))
-    finally:
-        con.close()
+    evaluations = []
+    for s in _maybe_candidates(store, at, at):
+        hist = PairHistory(s, _load(store, s, at))
+        if hist.has_candle_known_in(at - CANDIDATE_WINDOW, at):
+            evaluations.append(_evaluate(hist, at, cfg, stops, captured, live))
     return _assemble(at, evaluations, cfg, live is not None)
 
 
@@ -476,15 +473,11 @@ def _compute(
         return {}
     captured = {m: _captured_spreads(store, m) for m in moments}
     per_week: dict[datetime, list[_Evaluation]] = {m: [] for m in moments}
-    con = store.connect(moments[-1], ["klines_1h"])
-    try:
-        for s in _maybe_candidates(store, moments[0], moments[-1]):
-            hist = PairHistory(s, _load(con, s))
-            for m in moments:
-                if hist.has_candle_known_in(m - CANDIDATE_WINDOW, m):
-                    per_week[m].append(_evaluate(hist, m, cfg, stops, captured[m], None))
-    finally:
-        con.close()
+    for s in _maybe_candidates(store, moments[0], moments[-1]):
+        hist = PairHistory(s, _load(store, s, moments[-1]))
+        for m in moments:
+            if hist.has_candle_known_in(m - CANDIDATE_WINDOW, m):
+                per_week[m].append(_evaluate(hist, m, cfg, stops, captured[m], None))
     return {m: _assemble(m, per_week[m], cfg, live=False) for m in moments}
 
 
