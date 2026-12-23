@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from unsigned import strip_signatures, unsigned_intelligence
 
 from trading_system.domain.enums import RegimeLabel, StrategyStatus
 from trading_system.domain.events import SystemEvent
@@ -46,7 +47,7 @@ from trading_system.strategies.registry import load_registry
 
 ROOT = Path(__file__).resolve().parents[2]
 ITEM = load_registry(ROOT / "config/strategies")["trend-pullback"]
-CFG = load_gate(ROOT / "config/intelligence/gate.yaml")
+CFG = load_gate(unsigned_intelligence() / "gate.yaml")
 RISK = (Decimal("0.05"), Decimal("0.0025"))  # config/risk/provisional.yaml
 ALLOW = load_allowlist(ROOT / "config/freqtrade/pairs.json")
 APPROVED = CFG.model_copy(
@@ -494,7 +495,12 @@ def test_cli_strategy_commands(
     ledger_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     from trading_system.__main__ import main
+    from trading_system.integrations.freqtrade import launch
 
+    config = tmp_path / "config"
+    shutil.copytree(ROOT / "config", config)
+    strip_signatures(config)
+    monkeypatch.setattr(launch, "CONFIG_DIR", config)
     engine = make_engine(ledger_url)
     seed(Ledger(engine))
     engine.dispose()
@@ -546,6 +552,7 @@ def test_suspend_and_retire_work_with_unusable_files(
 
     config = tmp_path / "config"
     shutil.copytree(ROOT / "config", config)
+    strip_signatures(config)
     path = config / "intelligence" / name
     if content is None:
         path.unlink()

@@ -16,8 +16,8 @@
 # The one-slot drawdown limit is a share of config/risk/provisional.yaml max_drawdown,
 # which is read there and never changed here. Values are quoted strings so they parse as
 # exact decimals.
-approved_sha256: null
-calibration_sha256: null
+approved_sha256: b7b34b862468337f24eb76f9b2b5dff8af74b0d5198bb74add00ba6ab493b54b
+calibration_sha256: 1dcf0316de366d5e30d555f560baf154de269b4ff5e7af4fea818bf9cdbf8622
 sample:                            # short on any of these -> INSUFFICIENT
   min_in_sample_trades: 600        # D-42: fewer cannot tell a 0.2 R edge from luck
   min_holdout_trades: 30

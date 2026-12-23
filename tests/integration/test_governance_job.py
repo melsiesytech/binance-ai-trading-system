@@ -18,6 +18,7 @@ import pytest
 import yaml
 from sqlalchemy import insert
 from test_promotion_flow import CELLS, ITEM, SPEC, STAMP, T0, seed, write_report
+from unsigned import strip_signatures
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.decisions import RiskDecision, TradeProposal
@@ -84,6 +85,7 @@ def ledger(ledger_url: str) -> Iterator[Ledger]:
 def config_dir(tmp_path: Path) -> Path:
     cfg = tmp_path / "config"
     shutil.copytree(ROOT / "config", cfg)
+    strip_signatures(cfg)
     return cfg
 
 

@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from unsigned import unsigned_intelligence
 
 from trading_system.evidence import calibration, daily_r
 from trading_system.evidence.calibration import (
@@ -30,7 +31,7 @@ from trading_system.evidence.calibration import (
 from trading_system.evidence.gate import GateConfig, load_gate
 
 ROOT = Path(__file__).resolve().parents[3]
-GATE_YAML = ROOT / "config/intelligence/gate.yaml"
+GATE_YAML = unsigned_intelligence() / "gate.yaml"
 CFG = load_gate(GATE_YAML)
 RISK_DD = Decimal("0.05")
 RISK_RPT = Decimal("0.0025")

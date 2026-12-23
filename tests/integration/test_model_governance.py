@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from models.modelkit import NOW, RULE, Ladder, anchor, ladder
 from test_governance_job import feed, open_all, paper
+from unsigned import strip_signatures
 
 from trading_system.domain.enums import ModelStatus, StrategyStatus
 from trading_system.domain.intelligence import StrategyDefinition
@@ -43,6 +44,7 @@ def ledger(ledger_url: str) -> Iterator[Ledger]:
 def config_dir(tmp_path: Path) -> Path:
     cfg = tmp_path / "config"
     shutil.copytree(ROOT / "config", cfg)
+    strip_signatures(cfg)
     return cfg
 
 

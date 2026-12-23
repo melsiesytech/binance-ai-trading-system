@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from unsigned import strip_signatures
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.events import SystemEvent
@@ -76,6 +77,7 @@ def config_dir(tmp_path: Path) -> Path:
     (cfg / "risk").mkdir()
     for name in FILES:
         shutil.copy(ROOT / "config" / name, cfg / name)
+    strip_signatures(cfg)
     return cfg
 
 

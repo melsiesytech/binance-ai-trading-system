@@ -10,9 +10,9 @@ governance_code_version: 13.0
 rules_sha256: 167b2efd8a310b1af76625cb3c5daa0d615da6788937ea8ec9f15f9190d7c8b6
 gate_thresholds_sha256: b7b34b862468337f24eb76f9b2b5dff8af74b0d5198bb74add00ba6ab493b54b
 gate_code_version: 13.0
-calibration_file: none
-calibration_sha256_of_file: none
-evidence_complete: false
+calibration_file: calibration-20261223T100549Z.json
+calibration_sha256_of_file: 0ccac320e17bbaccfacb8108b708f0a3089d25f761dde490cd1259a4a9b4bf6a
+evidence_complete: true
 ```
 
 ## DRAFT to SCREENED
@@ -182,9 +182,10 @@ These reduce risk, so they need no signature.
 
 A calibration counts only for risk max_drawdown 0.05 and risk_per_trade 0.0025.
 
-### gate_calibration: missing
+### gate_calibration: passing
 
-- no calibration result file given
+- zero edge passed 10 (single), 0 (best of), 14 (clustered) of 1000
+- planted edge passed 850 of 1000
 
 ### governance_replay: passing
 

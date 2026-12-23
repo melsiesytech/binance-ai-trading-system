@@ -159,7 +159,7 @@ docker compose exec ops python -m trading_system strategy retire trend-pullback 
 - **Verified fact (D-75, changed in the final review).** `promote` needs the governance signature too, like every move into `PAPER`: without signed rules an unsigned edit could loosen the suspension rules for the strategy you promote.
 - **Verified fact.** `suspend` and `retire` are the same forced demotion as `governance demote` (§11); an error prints `{"error": "not written: <type>"}` (exit 1). `retire` is permanent for that spec. The manual step to `BACKTESTED` of earlier versions no longer exists, and `promotion.yaml` and `strategy thresholds-hash` were removed in Phase 8 (D-31 is replaced by the gate, D-40).
 
-**Evidence gate (owner only).** The gate must be calibrated and then signed by you before any strategy can be promoted (D-40, D-41). Status (verified fact, D-42 decided 2026-12-22): the calibration passes in the build environment, but nothing is recorded or signed until you run these steps, so promotion stays closed. For the first signing follow §11, which includes steps 2 to 4 in the order the rulebook needs. Run them in this order; the stack must be up (§8). Steps 2 to 4 write `gate.yaml`, so they run in a one-off `ops` container with `config\intelligence\` and `docs\` mounted read-write (D-84): the running `ops` service mounts the rules read-only, and these commands fail there.
+**Evidence gate (owner only).** The gate must be calibrated and then signed by you before any strategy can be promoted (D-40, D-41). Status (verified fact): calibrated and signed by the owner on 2026-12-23 (seed 0, 1,000 runs: 10 / 0 / 14 false passes, 850 real edges passed). Do these steps again only after a threshold or a risk value changes. To sign everything, follow §11, which includes steps 2 to 4 in the order the rulebook needs. Run them in this order; the stack must be up (§8). Steps 2 to 4 write `gate.yaml`, so they run in a one-off `app` container with `config\intelligence\`, `docs\` and `reports\` mounted read-write (D-84). Do not use `ops` for them, also not one-off with `-v`: its own read-only mount of the rules wins on Docker Desktop for Windows, and `evidence calibrate` then fails with a read-only error after its 7-minute run.
 
 1. **Import earlier runs, once, before the first `validate`** (needs the ledger):
    ```powershell
@@ -168,13 +168,13 @@ docker compose exec ops python -m trading_system strategy retire trend-pullback 
    It registers every pre-Phase-8 report in that folder as one trial, and `holdout-log.jsonl` in the same folder as granted holdout accesses. It prints `{"trials_added": n, "holdout_accesses_added": m}`; running it again adds nothing. Then run `validate` (§3) for each strategy.
 2. **Calibrate** (does not need the ledger):
    ```powershell
-   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops evidence calibrate --out /freqtrade/reports/evidence
+   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" -v "${PWD}\reports:/freqtrade/reports" app evidence calibrate --out /freqtrade/reports/evidence
    ```
    It runs the null and power tests on your `config\intelligence\gate.yaml` (1,000 runs per scenario by default, about 7 minutes in the build environment; `--seed` is optional, and fewer `--runs` never pass) and writes `calibration-YYYYMMDDTHHMMSSZ.json` and `.md` into `reports\evidence` (also on a failure). It prints which targets failed; the exit code is 0 only on a pass.
 3. **Check the calibration line.** **Success looks like:** `"passed": true`, and `config\intelligence\gate.yaml` on this computer now has `calibration_sha256: <value from the report>`. If it prints `"passed": false`, no line is written: do not try other seeds until one passes; send the report to Claude Code.
 4. **Sign** (owner only). Precondition: the `calibration_sha256` line from step 2 is in place, for the current thresholds and risk values:
    ```powershell
-   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops evidence sign --result /freqtrade/reports/evidence/calibration-YYYYMMDDTHHMMSSZ.json
+   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" -v "${PWD}\reports:/freqtrade/reports" app evidence sign --result /freqtrade/reports/evidence/calibration-YYYYMMDDTHHMMSSZ.json
    ```
    It refuses, with every reason, unless that line matches the current thresholds and risk values and the result passed. **Success looks like:** `{"approved_sha256": "<value>"}`, and the same value in `gate.yaml`. Signing authorises autonomous promotion under these thresholds.
 5. **Rebuild**, so that the `research` and `freqtrade` images see the signed file: `docker compose build` and `docker compose up -d`. Then tell Claude Code so that the change to `gate.yaml` is committed. Editing any value in `gate.yaml` afterwards, however small, voids both the calibration and the signature (the two hash lines are not part of what is hashed).
@@ -184,7 +184,7 @@ docker compose exec ops python -m trading_system strategy retire trend-pullback 
 ```powershell
 docker compose exec ops python -m trading_system evidence trials
 ```
-- **Assumption (not tested here; no Docker in the build environment):** the `-v` mounts of the one-off commands replace the service's read-only mount, so the hash lines are written to the files on this computer (D-84, which answers D-45 for `gate.yaml` and `governance.yaml`).
+- **Verified fact (owner's PC, 2026-12-23):** with the same `-v` mount, `config\intelligence` was read-only in a one-off `ops` container and writable in a one-off `app` container, which has no mounts of its own. The hash lines and the rulebook were written to the files on this computer through `app` (D-84, which answers D-45 for `gate.yaml` and `governance.yaml`).
 - The calibration is tied to the risk settings too: `calibration_sha256` is a hash over the gate thresholds plus `max_drawdown` and `risk_per_trade` from `config/risk/provisional.yaml`, so changing either risk value also voids it (the gate only reads those values; it never changes them).
 
 **Evaluation reports (change nothing).**
@@ -392,7 +392,7 @@ docker compose run --rm -v "${PWD}\reports:/freqtrade/reports" --entrypoint pyth
 ```powershell
 docker compose exec ops python -m trading_system strategy promote trend-pullback --report /freqtrade/reports/validation/trend-pullback-1.0.0-YYYYMMDDTHHMMSS.json --reason "phase 10 acceptance: expect refusal"
 ```
-**Success looks like:** `"refused": [...]` including `gate not signed or not calibrated for the current risk settings` (D-42), with other reasons such as `status is DRAFT; only CONFIRMED can be promoted`, no holdout run and no one-slot reference. Nothing is promoted.
+**Success looks like:** `"refused": [...]` with reasons such as `status is DRAFT; only CONFIRMED can be promoted`, no holdout run and no one-slot reference. Nothing is promoted.
 
 **7. The hypothesis inbox (owner steps).**
 1. Create a new, separate repository for hypotheses that holds data only. Copy the content of `docs\research\inbox-template` into it. Only `.md` and `.json` files are allowed: no `.gitignore`, no licence file, no code. The template's example folder is screened like a real hypothesis and counted as trials; delete it if you do not want that.
@@ -413,7 +413,7 @@ docker compose exec research python -m trading_system research inbox check /freq
 
 Governance changes strategy statuses by written rules: `DRAFT` → `SCREENED` → `CONFIRMED` → `PAPER`, plus `SUSPENDED` and `RETIRED`. There is no live status. The rules are in `config\intelligence\governance.yaml` and explained in `docs\GOVERNANCE_RULEBOOK.md`. It never creates, sizes or approves a trade and never changes a risk limit, the allowlist or `dry_run`.
 
-**Today nothing is promoted (verified fact).** The gate and the governance rules are not signed yet. Since the owner decisions of 2026-12-22 (D-42, D-92) their calibrations pass, so you can sign them with the signing path below. The suspension rule was redesigned (owner decision 2026-12-22, D-82: a CUSUM shortfall tally, see below) and its replay passes as the owner decided it is judged: on the mean over 100 replays (D-82). Until the gate and the rules are signed every strategy stays `DRAFT` and the bot makes no trades.
+**Signed by the owner on 2026-12-23 (verified fact).** Both the gate and the governance rules are signed, and `governance status` showed `"frozen": []`: the hourly job may now move strategies forward by the rules, up to `PAPER` (paper trading only). `strategy status` shows where each strategy stands. The suspension rule was redesigned (owner decision 2026-12-22, D-82: a CUSUM shortfall tally, see below) and its replay passes as the owner decided it is judged: on the mean over 100 replays (D-82). The bot makes no trades until a strategy reaches `PAPER`.
 
 **Before the upgrade (owner decision 2026-12-22, D-85: suspension and retirement may run while the rules are unsigned; promotion stays frozen).** Run `strategy status` first. Because they run unsigned, a legacy `VALIDATED` row (treated as `PAPER`) would be suspended, and a legacy `SUSPENDED` row could be retired, by the first hourly run after the upgrade. With every strategy `DRAFT` (as shipped) nothing changes. If any other status shows, tell Claude Code before you start the new `ops` service.
 
@@ -437,7 +437,7 @@ docker compose exec ops python -m trading_system governance library
 docker compose exec ops python -m trading_system governance replay --out /freqtrade/reports/governance
 ```
 **Success looks like:**
-- `status`: one JSON line with `rules_sha256`, `signed`, `snapshot_unusable`, `frozen` (every reason promotion is closed; empty means open), `kill_switch` and `gate_signed`. Today `signed` is `false` and `frozen` lists the missing governance and gate signatures.
+- `status`: one JSON line with `rules_sha256`, `signed`, `snapshot_unusable`, `frozen` (every reason promotion is closed; empty means open), `kill_switch` and `gate_signed`. Since 2026-12-23 `signed` and `gate_signed` are `true` and `frozen` is empty.
 - `library`: a JSON list with one entry per strategy that has a ledger row: status, latest trial, parity, gate verdict, reference, dry-run results and notes. The daily report shows the same library, whether promotion is frozen and the day's status changes.
 - `replay`: `"passed": true` and exit 0, with `reports\governance\replay-*.json` and `.md`. It runs the averaged replay the rules are judged on (owner decision D-82): 100 replays, seeds 0 to 99. Today (verified fact, CUSUM rule) it prints `"passed": true` with `"mean_detections": 81.46`, `"mean_false_suspensions": 9.42` and `"seeds_passing": 43`, and exits 0. `--seed N` runs one replay of that seed only, for diagnosis (seed 0: 82 detections, 10 false suspensions); it is not what signing uses.
 
@@ -466,40 +466,40 @@ docker compose exec ops python -m trading_system governance release trend-pullba
 
 ### The signing path (owner only, in this order)
 
-**It can be completed since the decisions D-42, D-82 and D-92:** steps 1 and 2 and the adoption calibration (§12 step 3) pass in the build environment. Do not work around a failing step. The stack must be up (§8). Commands that write rule files or the rulebook run one-off with `config\intelligence\` and `docs\` mounted read-write (D-84).
+**It can be completed since the decisions D-42, D-82 and D-92:** steps 1 and 2 and the adoption calibration (§12 step 3) pass in the build environment. Do not work around a failing step. The stack must be up (§8). Commands that write rule files or the rulebook run one-off in the `app` service with `config\intelligence\`, `docs\` and `reports\` mounted read-write (D-84; not `ops`, see §7).
 
 1. **Calibrate the gate** (§7 step 2):
    ```powershell
-   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops evidence calibrate --out /freqtrade/reports/evidence
+   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" -v "${PWD}\reports:/freqtrade/reports" app evidence calibrate --out /freqtrade/reports/evidence
    ```
    **Success looks like:** `"passed": true` and a `calibration-...json` in `reports\evidence`. It takes about 7 minutes or more.
 2. **Replay the suspension and retirement rules:** the `governance replay` command above. **Success looks like:** `"passed": true`, exit 0. Today: `"passed": true` (D-82, mean over 100 replays).
 3. **Generate the rulebook** (replace `<file>` with the calibration file name from step 1):
    ```powershell
-   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --calibration /freqtrade/reports/evidence/<file>.json
+   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" -v "${PWD}\reports:/freqtrade/reports" app governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --calibration /freqtrade/reports/evidence/<file>.json
    ```
    **Success looks like:** JSON with `"evidence_complete": true` and `gate_calibration`, `governance_replay` and `model_adoption_calibration` all `"passing"`. The command also succeeds with incomplete evidence, so check these values.
 4. **Read `docs\GOVERNANCE_RULEBOOK.md`.** **Success looks like:** you agree with every rule and value, and the Evidence section shows no missing or failing item.
 5. **Sign the governance rules:**
    ```powershell
-   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops governance sign --rulebook /freqtrade/docs/GOVERNANCE_RULEBOOK.md --calibration /freqtrade/reports/evidence/<file>.json
+   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" -v "${PWD}\reports:/freqtrade/reports" app governance sign --rulebook /freqtrade/docs/GOVERNANCE_RULEBOOK.md --calibration /freqtrade/reports/evidence/<file>.json
    ```
    **Success looks like:** `{"approved_sha256": "<value>"}`; `governance.yaml` holds that value and a `governance.signed` event is in the ledger. `{"refused": [...]}` (rulebook not current, or evidence incomplete or failing) leaves the file unchanged.
 6. **Sign the gate, if not done** (§7 step 4):
    ```powershell
-   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" ops evidence sign --result /freqtrade/reports/evidence/<file>.json
+   docker compose run --rm -v "${PWD}\config\intelligence:/freqtrade/config/intelligence" -v "${PWD}\docs:/freqtrade/docs" -v "${PWD}\reports:/freqtrade/reports" app evidence sign --result /freqtrade/reports/evidence/<file>.json
    ```
    **Success looks like:** `{"approved_sha256": "<value>"}`, and `governance status` shows `"frozen": []`.
 
-Afterwards: `docker compose build` and `docker compose up -d`, and tell Claude Code so that the signed files and the rulebook are committed. Changing any value in `governance.yaml` or any gate threshold freezes promotion until you sign again (suspension and retirement keep running).
+Afterwards: copy the calibration file to `docs\evidence\` (`reports\` is not in the repository, and the rulebook check needs the file), then `docker compose build` and `docker compose up -d`, and tell Claude Code so that the signed files and the rulebook are committed. Changing any value in `governance.yaml` or any gate threshold freezes promotion until you sign again (suspension and retirement keep running).
 
 To check at any time that the committed rulebook matches the rule files (without `--calibration` it matches only a rulebook generated without it):
 ```powershell
 docker compose run --rm -v "${PWD}\docs:/freqtrade/docs:ro" ops governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --check
 ```
-After signing, the committed rulebook was generated with the calibration file, so check it with the same file (step 3):
+After signing, the committed rulebook was generated with the calibration file, so check it with the same file, kept in `docs\evidence\` (now `calibration-20261223T100549Z.json`):
 ```powershell
-docker compose run --rm -v "${PWD}\docs:/freqtrade/docs:ro" ops governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --check --calibration /freqtrade/reports/evidence/<file>.json
+docker compose run --rm -v "${PWD}\docs:/freqtrade/docs:ro" ops governance rulebook --out /freqtrade/docs/GOVERNANCE_RULEBOOK.md --check --calibration /freqtrade/docs/evidence/<file>.json
 ```
 **Success looks like:** `"current": true`, exit 0.
 
@@ -507,7 +507,7 @@ docker compose run --rm -v "${PWD}\docs:/freqtrade/docs:ro" ops governance ruleb
 
 Phase 12 adds a volatility label beside the trend label (`LOW_VOLATILITY` / `HIGH_VOLATILITY`), per-cell evidence for ranking, and a model track whose only use is to **veto** a candidate trade in dry-run. Nothing here places or sizes an order, changes a risk limit, the allowlist or `dry_run`, or shows that anything is profitable.
 
-**Dormant today (verified fact, code and tests).** Until the rules (§11) and the gate are signed, no model leaves `RESEARCH` and no strategy trades, so the filter and the regime cells do nothing. Retiring is the exception: it runs signed or unsigned.
+**Dormant today (verified fact, code and tests).** The rules (§11) and the gate are signed since 2026-12-23, but until a strategy is `PAPER` nothing trades, so the filter and the regime cells do nothing. Retiring is the exception: it runs signed or unsigned.
 
 **Upgrade first.** Do the `strategy status` check of §11, then:
 ```powershell

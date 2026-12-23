@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from unsigned import strip_signatures
 
 from trading_system.__main__ import main
 from trading_system.evidence import calibration
@@ -27,6 +28,7 @@ def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (cfg / "risk").mkdir()
     shutil.copy(ROOT / "config/intelligence/gate.yaml", cfg / "intelligence/gate.yaml")
     shutil.copy(ROOT / "config/risk/provisional.yaml", cfg / "risk/provisional.yaml")
+    strip_signatures(cfg)
     monkeypatch.setattr(launch, "CONFIG_DIR", cfg)
     return cfg
 

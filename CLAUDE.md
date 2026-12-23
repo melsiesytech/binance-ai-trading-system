@@ -19,4 +19,4 @@ Personal Binance **Spot** trading system. Freqtrade is the framework; our packag
 - Record unresolved choices in `docs/OPEN_TECHNICAL_DECISIONS.md`.
 
 ## Owner decisions so far
-ADR-0001 option A · one open trade at a time · paper wallet 100 USDT · goal: slow, steady, capital-preserving growth · promotion happens only under the owner-signed evidence gate (`config/intelligence/gate.yaml`, D-40 to D-42); it is not signed yet.
+ADR-0001 option A · one open trade at a time · paper wallet 100 USDT · goal: slow, steady, capital-preserving growth · promotion happens only under the owner-signed evidence gate (`config/intelligence/gate.yaml`, D-40 to D-42); signed by the owner on 2026-12-23.
