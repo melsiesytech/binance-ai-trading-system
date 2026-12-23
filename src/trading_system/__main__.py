@@ -1127,7 +1127,7 @@ def _research_sync_locked(
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.archive import usdt_symbols
     from trading_system.research.data.fetch import FetchError
-    from trading_system.research.data.sync import Manifest, sync_symbol
+    from trading_system.research.data.sync import Manifest, ProgressLog, SyncResult, sync_symbols
 
     cfg = load_research_data_config(config_dir / "research" / "data.yaml")
     budget = load_ops_config(config_dir / "ops" / "ops.yaml").marketdata.budget_bytes
@@ -1139,7 +1139,6 @@ def _research_sync_locked(
     if spec is None:
         print(json.dumps({"error": f"interval {args.interval} is not configured"}))
         return 1
-    errors: dict[str, str] = {}
     if getattr(args, "universe_members", False):
         from trading_system.research.universe.select import universe_members
 
@@ -1156,37 +1155,39 @@ def _research_sync_locked(
     except FetchError as exc:
         print(json.dumps({"error": f"symbol listing failed: {exc}"}))
         return 1
-    downloaded = skipped = 0
-    refused: list[str] = []
     disk = DiskBudget(root, budget)  # one walk per run, then a running total
-    for symbol in symbols:
-        try:
-            res = sync_symbol(
-                fetch,
-                store,
-                manifest,
-                symbol,
-                args.interval,
-                args.since or spec.since,
-                now,
-                disk.require,
-                disk.add,
-            )
-        except BudgetExceeded as exc:
-            print(json.dumps({"error": str(exc), "budget_stop": True, "downloaded": downloaded}))
-            return 1
-        except (FetchError, ValueError) as exc:  # a symbol that cannot be listed or parsed
-            errors[symbol] = str(exc)
-            continue
-        downloaded += res.downloaded
-        skipped += res.skipped
-        refused += res.refused
+    configure_logging("INFO", stream=sys.stderr)  # progress lines; stdout is the JSON summary
+    res, progress = SyncResult(), ProgressLog(args.interval, len(symbols))
+    try:
+        sync_symbols(
+            fetch,
+            store,
+            manifest,
+            symbols,
+            args.interval,
+            args.since or spec.since,
+            now,
+            disk.require,
+            disk.add,
+            result=res,
+            progress=progress,
+        )
+    except BudgetExceeded as exc:
+        print(json.dumps({"error": str(exc), "budget_stop": True, "downloaded": res.downloaded}))
+        return 1
+    finally:
+        progress.finish(res)
     print(
         json.dumps(
-            {"downloaded": downloaded, "skipped": skipped, "refused": refused, "errors": errors}
+            {
+                "downloaded": res.downloaded,
+                "skipped": res.skipped,
+                "refused": res.refused,
+                "errors": res.errors,
+            }
         )
     )
-    return 1 if refused or errors else 0
+    return 1 if res.refused or res.errors else 0
 
 
 def _announcements_fetch() -> Any:

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -7,15 +10,36 @@ import pytest
 
 from research.helpers import ArchiveWorld, kline_zip
 from trading_system.ops.disk import BudgetExceeded
+from trading_system.research.data.fetch import Fetch, FetchError
 from trading_system.research.data.quality import data_report
 from trading_system.research.data.store import ResearchStore
-from trading_system.research.data.sync import Manifest, sync_symbol, verify_period
+from trading_system.research.data.sync import (
+    Manifest,
+    ProgressLog,
+    SyncResult,
+    sync_symbols,
+    verify_period,
+)
 
 NOW = datetime(2024, 3, 15, 12, tzinfo=UTC)
 
 
 def _noroom(_: int) -> None:
     return None
+
+
+def sync_symbol(
+    fetch: Fetch,
+    store: ResearchStore,
+    manifest: Manifest,
+    symbol: str,
+    interval: str,
+    since: str,
+    now: datetime,
+    room: Callable[[int], None],
+    wrote: Callable[[int], None] | None = None,
+) -> SyncResult:
+    return sync_symbols(fetch, store, manifest, [symbol], interval, since, now, room, wrote)
 
 
 def _sync(w: ArchiveWorld, tmp_path: Path, symbol: str = "BTCUSDT", room=_noroom):  # type: ignore[no-untyped-def]
@@ -251,3 +275,186 @@ def test_sync_reports_bytes_written_net_of_replaced_files(tmp_path: Path) -> Non
     sync_symbol(w, store, manifest, "BTCUSDT", "1h", "2024-01", NOW, _noroom, written.append)
     march = store.kline_path("1h", "BTCUSDT", "2024-03")
     assert sum(written[1:]) == march.stat().st_size and len(written) == 3
+
+
+# --- parallel downloads --------------------------------------------------------------------
+
+
+class SlowWorld(ArchiveWorld):
+    """Counts the requests in flight; ``meet`` makes that many zip downloads wait for each
+    other, so a sync that fetches one file at a time never gets past the first."""
+
+    def __init__(self, meet: int = 0, delay: float = 0.0) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._active = 0
+        self.most = 0
+        self._delay = delay
+        self._barrier = threading.Barrier(meet, timeout=5) if meet else None
+
+    def __call__(self, url: str) -> bytes:
+        with self._lock:
+            self._active += 1
+            self.most = max(self.most, self._active)
+        try:
+            if self._barrier is not None and url.endswith(".zip"):
+                self._barrier.wait()
+            time.sleep(self._delay * (hash(url) % 4))
+            return super().__call__(url)
+        finally:
+            with self._lock:
+                self._active -= 1
+
+
+def _run(
+    w: ArchiveWorld,
+    root: Path,
+    symbols: list[str],
+    room: Callable[[int], None] = _noroom,
+    workers: int = 4,
+    result: SyncResult | None = None,
+) -> tuple[ResearchStore, Manifest, SyncResult]:
+    store, manifest = ResearchStore(root), Manifest(root)
+    res = sync_symbols(
+        w, store, manifest, symbols, "1h", "2024-01", NOW, room, workers=workers, result=result
+    )
+    return store, manifest, res
+
+
+def test_files_of_one_symbol_download_at_the_same_time(tmp_path: Path) -> None:
+    w = SlowWorld(meet=2)
+    _month(w, "2024-01")
+    _month(w, "2024-02")
+    _, _, res = _run(w, tmp_path, ["BTCUSDT"])
+    assert res.downloaded == 2 and res.errors == {}
+
+
+def test_files_of_different_symbols_download_at_the_same_time(tmp_path: Path) -> None:
+    w = SlowWorld(meet=3)
+    symbols = ["AAAUSDT", "BBBUSDT", "CCCUSDT"]
+    for s in symbols:
+        _month(w, "2024-01", symbol=s)
+    store, _, res = _run(w, tmp_path, symbols)
+    assert res.downloaded == 3 and store.symbols("1h") == symbols
+
+
+def test_never_more_requests_at_once_than_workers(tmp_path: Path) -> None:
+    w = SlowWorld(delay=0.002)
+    symbols = [f"S{i}USDT" for i in range(8)]
+    for s in symbols:
+        _month(w, "2024-01", symbol=s)
+        _month(w, "2024-02", symbol=s)
+    _, _, res = _run(w, tmp_path, symbols, workers=3)
+    assert res.downloaded == 16 and w.most == 3
+
+
+def test_manifest_order_does_not_depend_on_which_download_finishes_first(tmp_path: Path) -> None:
+    w = SlowWorld(delay=0.003)
+    symbols = ["AAAUSDT", "BBBUSDT"]
+    for s in symbols:
+        _month(w, "2024-01", symbol=s)
+        _month(w, "2024-02", symbol=s)
+        for d in (1, 2, 3):
+            p = f"2024-03-{d:02d}"
+            start = datetime(2024, 3, d, tzinfo=UTC)
+            w.add(s, "1h", "daily", p, kline_zip(s, "1h", p, 24, start=start))
+    one, m1, _ = _run(w, tmp_path / "one", symbols, workers=1)
+    many, m8, _ = _run(w, tmp_path / "many", symbols, workers=8)
+    assert m1.path.read_bytes() == m8.path.read_bytes() and len(m1.entries()) == 10
+    for s in symbols:
+        a, b = one.read_month("1h", s, "2024-03"), many.read_month("1h", s, "2024-03")
+        assert a is not None and b is not None and a.equals(b) and len(a) == 72
+
+
+def test_failed_download_stops_that_symbol_only_and_is_retried_next_time(tmp_path: Path) -> None:
+    w = ArchiveWorld()
+    bad = _month(w, "2024-01", symbol="AAAUSDT")
+    _month(w, "2024-02", symbol="AAAUSDT")
+    _month(w, "2024-01", symbol="BBBUSDT")
+
+    class Down(ArchiveWorld):
+        def __call__(self, url: str) -> bytes:
+            if url == bad:
+                raise FetchError("503")
+            return w(url)
+
+    store, manifest, res = _run(Down(), tmp_path, ["AAAUSDT", "BBBUSDT"])
+    assert list(res.errors) == ["AAAUSDT"] and "503" in res.errors["AAAUSDT"]
+    assert res.downloaded == 1 and res.refused == []
+    assert [e.symbol for e in manifest.entries()] == ["BBBUSDT"]
+    _, _, again = _run(w, tmp_path, ["AAAUSDT", "BBBUSDT"])
+    assert (again.downloaded, again.skipped, again.errors) == (2, 1, {})
+    assert store.months("1h", "AAAUSDT") == ["2024-01", "2024-02"]
+
+
+def test_budget_stop_keeps_what_was_stored_and_writes_nothing_more(tmp_path: Path) -> None:
+    w = ArchiveWorld()
+    symbols = ["AAAUSDT", "BBBUSDT", "CCCUSDT"]
+    for s in symbols:
+        _month(w, "2024-01", symbol=s)
+    asked: list[int] = []
+
+    def one_only(n: int) -> None:
+        asked.append(n)
+        if len(asked) > 1:
+            raise BudgetExceeded("full")
+
+    res = SyncResult()
+    with pytest.raises(BudgetExceeded):
+        _run(w, tmp_path, symbols, room=one_only, result=res)
+    assert res.downloaded == 1 and len(asked) == 2
+    assert ResearchStore(tmp_path).symbols("1h") == ["AAAUSDT"]
+    assert [e.symbol for e in Manifest(tmp_path).entries()] == ["AAAUSDT"]
+
+
+# --- progress ------------------------------------------------------------------------------
+
+
+def test_progress_is_logged_at_the_start_then_once_per_interval_then_at_the_end() -> None:
+    clock = {"t": 0.0}
+    lines: list[tuple[str, dict[str, object]]] = []
+    log = ProgressLog(
+        "1h", 10, every=60, clock=lambda: clock["t"], emit=lambda e, **kw: lines.append((e, kw))
+    )
+    assert [e for e, _ in lines] == ["archive_sync_started"]
+    res = SyncResult(downloaded=5)
+    clock["t"] = 59
+    log(1, res)
+    assert len(lines) == 1
+    clock["t"] = 60
+    res.downloaded = 100
+    log(2, res)
+    log(2, res)
+    assert [e for e, _ in lines[1:]] == ["archive_sync_progress"]
+    assert lines[1][1] == {
+        "interval": "1h",
+        "symbols_done": 2,
+        "symbols": 10,
+        "downloaded": 100,
+        "already_stored": 0,
+        "refused": 0,
+        "errors": 0,
+        "files_per_minute": 100.0,
+    }
+    clock["t"] = 90
+    log.finish(res)
+    assert lines[-1][0] == "archive_sync_finished" and lines[-1][1]["symbols_done"] == 2
+
+
+def test_sync_reports_progress_for_files_and_finished_symbols(tmp_path: Path) -> None:
+    w = ArchiveWorld()
+    _month(w, "2024-01", symbol="AAAUSDT")
+    _month(w, "2024-01", symbol="BBBUSDT")
+    seen: list[tuple[int, int]] = []
+    sync_symbols(
+        w,
+        ResearchStore(tmp_path),
+        Manifest(tmp_path),
+        ["AAAUSDT", "BBBUSDT"],
+        "1h",
+        "2024-01",
+        NOW,
+        _noroom,
+        progress=lambda done, r: seen.append((done, r.downloaded)),
+    )
+    assert seen == [(0, 1), (1, 1), (1, 2), (2, 2)]

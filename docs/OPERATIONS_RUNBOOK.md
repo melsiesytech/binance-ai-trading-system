@@ -283,7 +283,7 @@ docker compose ps
 ```powershell
 docker compose logs -f research
 ```
-**Success looks like:** after the first pass (estimate, not measured: several hours for about 2,000 symbols, monthly files, a checksum for each) the log shows the archive job's summary, e.g. `... files ingested, 0 refused, 0 errors`. It is safe to stop and restart the service; files already stored are skipped. A file whose checksum is missing or wrong is never stored and raises a critical alert naming it; if it persists over several passes, send the alert. A "budget" alert means the 50 GB budget is reached: stop and tell Claude Code.
+**Success looks like:** an `archive_sync_started` line, then an `archive_sync_progress` line about once a minute while files arrive, with `symbols_done` of `symbols`, `downloaded` and `files_per_minute`, and `archive_sync_finished` at the end of the pass. The first pass is 732 symbols and about 39,300 files (listed on 2026-12-23), up to 8 at once; divide what is left by `files_per_minute` for the time it needs. It is safe to stop and restart the service; files already stored are skipped. A file whose checksum is missing or wrong is never stored and raises a critical alert naming it; if it persists over several passes, send the alert. A "budget" alert means the 50 GB budget is reached: stop and tell Claude Code.
 
 Only if you want a pass right now (the service between passes), run it by hand:
 ```powershell

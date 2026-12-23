@@ -46,7 +46,7 @@ Labels: *owner decision*, *verified fact* (tests or build-time check), *recommen
 - *Verified fact.* Archive files from 2025-01-01 carry microsecond timestamps, older ones milliseconds; both parse to the same candles.
 
 ### Archive scope
-- *Recommendation (D-47).* 1h candles for every USDT spot symbol, delisted ones included, from each symbol's first month; 1m candles from 2023-01 only for symbols ever selected into a universe. Leveraged tokens and stablecoin or fiat bases are excluded (`config/research/data.yaml`). Zip files are not kept; the sha256 of each is in `manifest.jsonl`. Monthly files are authoritative over daily ones.
+- *Recommendation (D-47).* 1h candles for every USDT spot symbol, delisted ones included, from each symbol's first month; 1m candles from 2023-01 only for symbols ever selected into a universe. Leveraged tokens and stablecoin or fiat bases are excluded (`config/research/data.yaml`). Up to 8 listings and downloads run at once; verified files are parsed, budget-checked, written and recorded one at a time in a fixed order (verified fact, code). Zip files are not kept; the sha256 of each is in `manifest.jsonl`. Monthly files are authoritative over daily ones.
 - *Verified fact (fail closed).* A missing or mismatching CHECKSUM file is never written and makes the command exit 1; every gap is reported per pair.
 
 ### Universe (spec sections 4 and 6.1; values provisional)

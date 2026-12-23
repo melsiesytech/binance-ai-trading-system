@@ -8,10 +8,19 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+import structlog
 from sqlalchemy import text
 
 from trading_system.persistence.db import make_engine, run_migrations
 from trading_system.persistence.models import Base
+
+
+@pytest.fixture(autouse=True)
+def _default_logging() -> Iterator[None]:
+    """Commands run in-process bind the logger to pytest's captured stderr, which is closed
+    after the test: later tests must not log to it."""
+    yield
+    structlog.reset_defaults()
 
 
 def checked_test_url(url: str) -> str:

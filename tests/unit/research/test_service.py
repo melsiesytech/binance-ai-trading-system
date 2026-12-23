@@ -457,6 +457,17 @@ def test_archive_update_walks_the_store_once_per_run(
     assert walks == [env.root]
 
 
+def test_archive_update_logs_progress(env: Env) -> None:
+    from structlog.testing import capture_logs
+
+    _month(env.fetch, "AAAUSDT", "1h", "2024-01")
+    with capture_logs() as logs:
+        env.jobs()["archive_update"].run(NOW)
+    events = [(e["event"], e["interval"]) for e in logs]
+    assert events == [("archive_sync_started", "1h"), ("archive_sync_finished", "1h")]
+    assert logs[-1]["downloaded"] == 1 and logs[-1]["symbols"] == 1
+
+
 def test_waiting_text_names_missing_archive_file(env: Env) -> None:
     _history(env.store, end=WEEK - timedelta(hours=3))
     result = env.jobs()["universe"].run(NOW)

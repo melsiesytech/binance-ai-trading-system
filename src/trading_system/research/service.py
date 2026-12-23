@@ -2,7 +2,8 @@
 
 ``archive_update`` syncs the checksum-verified archive every few hours: 1h klines for every
 USDT symbol and 1m klines for every pair ever selected (``config/research/data.yaml``
-``archive.intervals``). Any refused file, unlistable symbol or budget stop makes the run not
+``archive.intervals``), a few files at a time, with a progress line in the log at most once a
+minute. Any refused file, unlistable symbol or budget stop makes the run not
 ok with a critical alert naming them.
 
 ``universe`` selects the current week once, live, at Monday 00:00 UTC:
@@ -75,7 +76,7 @@ from trading_system.research.config import ResearchDataConfig
 from trading_system.research.data.archive import usdt_symbols
 from trading_system.research.data.fetch import Fetch, FetchError
 from trading_system.research.data.store import ResearchStore, StoreBusy
-from trading_system.research.data.sync import Manifest, sync_symbol
+from trading_system.research.data.sync import Manifest, ProgressLog, SyncResult, sync_symbols
 from trading_system.research.governance import EvidenceRefused, suspension_time
 from trading_system.research.inbox import (
     FOLDER_NAME,
@@ -168,27 +169,29 @@ def _archive_update(
             if not symbols:
                 notes.append(f"{interval}: no universe members yet")
                 continue
-        for symbol in symbols:
-            try:
-                res = sync_symbol(
-                    fetch,
-                    store,
-                    manifest,
-                    symbol,
-                    interval,
-                    spec.since,
-                    now,
-                    budget.require,
-                    budget.add,
-                )
-            except BudgetExceeded as exc:
-                text = f"archive update stopped at the disk budget: {exc}"
-                return JobResult(False, text, [Alert("critical", ARCHIVE_KEY, text)])
-            except (FetchError, ValueError) as exc:
-                errors[f"{symbol} {interval}"] = str(exc)
-                continue
-            downloaded += res.downloaded
-            refused += res.refused
+        res, progress = SyncResult(), ProgressLog(interval, len(symbols))
+        try:
+            sync_symbols(
+                fetch,
+                store,
+                manifest,
+                symbols,
+                interval,
+                spec.since,
+                now,
+                budget.require,
+                budget.add,
+                result=res,
+                progress=progress,
+            )
+        except BudgetExceeded as exc:
+            text = f"archive update stopped at the disk budget: {exc}"
+            return JobResult(False, text, [Alert("critical", ARCHIVE_KEY, text)])
+        finally:
+            progress.finish(res)
+        downloaded += res.downloaded
+        refused += res.refused
+        errors.update({f"{symbol} {interval}": text for symbol, text in res.errors.items()})
     summary = f"{downloaded} files ingested, {len(refused)} refused, {len(errors)} errors"
     if notes:
         summary += "; " + "; ".join(notes)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-23 — Faster archive download (branch `feat/parallel-archive-sync`, not merged)
+- **Verified fact (code and tests).** The archive sync (service job and `research data sync`) lists and downloads up to 8 files at once (`DOWNLOAD_WORKERS`, `sync_symbols`). Checksum verification, the disk budget check, Parquet writes and the manifest are unchanged and still run one file at a time, in the same order as before; finished files are skipped, refused files are still recorded and reported, and the store lock is held for the whole pass.
+- **Verified fact (code and tests).** Progress in the log: `archive_sync_started`, `archive_sync_progress` at most once a minute, `archive_sync_finished`, each with symbols done, files stored, refused and errors. The manual command writes them to stderr; its JSON summary on stdout is unchanged.
+- Verified fact (measured 2026-12-23 in a cloud container, real 1h archive files read from the S3 endpoint, two runs of about 35 s each): 31 and 31 files a minute with 1 worker, 295 and 152 with 8. Peak memory of the process: 182 MB with 1 worker, 217 MB with 8 (1h files); 389 MB with 8 (1m files). Not measured on the owner's PC.
+- Verified fact (listed 2026-12-23): the first 1h pass is 732 symbols and about 39,300 files (27,716 monthly, 11,633 daily).
+- No change to the archive scope, the budget, schedules, risk limits, strategy statuses or `dry_run`.
+
 ## 2026-12-23 — Signed gate and governance rules (branch `feat/signed-rules`)
 - **Owner action:** `gate.yaml` and `governance.yaml` carry the owner's calibration and signature hashes; no value changed. `GOVERNANCE_RULEBOOK.md` is the version the owner signed. The calibration result it names is kept in `docs/evidence/` (`reports/` is not in the repository).
 - **Runbook fix (D-84):** the commands that write the rule files or the rulebook run in a one-off `app` container with `config\intelligence`, `docs` and `reports` mounted. In `ops` the read-only mount won over `-v` on Docker Desktop for Windows, so `evidence calibrate` failed when it wrote `gate.yaml`.
