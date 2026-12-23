@@ -34,6 +34,7 @@ services:
     environment:
       MIGRATION_DATABASE_URL: postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/trading
       POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env (run scripts/init_env.ps1)}
+      INBOX_GITHUB_TOKEN: ""  # the inbox token (D-66) reaches only the research service
     depends_on:
       db:
         condition: service_healthy
@@ -45,6 +46,7 @@ services:
     environment:
       DATABASE_URL: *app_database_url
       POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
+      INBOX_GITHUB_TOKEN: ""  # the inbox token (D-66) reaches only the research service
     depends_on:
       db:
         condition: service_healthy
@@ -58,6 +60,7 @@ services:
       FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: 0.0.0.0
       DATABASE_URL: *app_database_url
       POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
+      INBOX_GITHUB_TOKEN: ""  # the inbox token (D-66) reaches only the research service
     depends_on:
       db:
         condition: service_healthy
@@ -94,6 +97,7 @@ services:
     environment:
       DATABASE_URL: *app_database_url
       POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
+      INBOX_GITHUB_TOKEN: ""  # the inbox token (D-66) reaches only the research service
     depends_on:
       db:
         condition: service_healthy
@@ -132,6 +136,8 @@ services:
   # data.binance.vision) and the weekly point-in-time universe, published to current.json
   # for capture. Public market data only: no API keys and no .env (it holds the Freqtrade
   # API secrets); the ledger as the app role; Telegram alerts are send-only. No ports.
+  # The only other secret is the inbox token (D-66): it pulls hypotheses from, and pushes
+  # results to, the one private inbox repository; no other service gets it.
   # Research data only; never the trading allowlist.
   research:
     build:
@@ -143,6 +149,8 @@ services:
       POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      # fine-grained GitHub token for the private inbox repository only (D-66); never logged
+      INBOX_GITHUB_TOKEN: ${INBOX_GITHUB_TOKEN}
     depends_on:
       db:
         condition: service_healthy

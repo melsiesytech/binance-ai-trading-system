@@ -215,7 +215,9 @@ def test_research_service() -> None:
         "POSTGRES_PASSWORD",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
+        "INBOX_GITHUB_TOKEN",
     }
+    assert env["INBOX_GITHUB_TOKEN"] == "${INBOX_GITHUB_TOKEN}"  # from .env, no default (D-66)
     assert env["TELEGRAM_BOT_TOKEN"] == "${TELEGRAM_BOT_TOKEN:-}"
     assert env["TELEGRAM_CHAT_ID"] == "${TELEGRAM_CHAT_ID:-}"
     assert not any(re.search(r"BINANCE|EXCHANGE|API_KEY|SECRET", str(k), re.I) for k in env)
@@ -228,6 +230,31 @@ def test_research_service() -> None:
         "./reports:/freqtrade/reports",
         "models:/freqtrade/user_data/models",
     }
+
+
+def test_inbox_token_reaches_only_the_research_service() -> None:
+    """D-66: the GitHub token for the inbox repository is given to research alone. A service
+    that reads .env (env_file) has it blanked, so .env cannot leak it there; any other
+    service neither reads .env nor names it."""
+    for name, svc in _compose()["services"].items():
+        env = svc.get("environment", {}) or {}
+        assert isinstance(env, dict), name
+        if name == "research":
+            assert env["INBOX_GITHUB_TOKEN"] == "${INBOX_GITHUB_TOKEN}"
+            assert "env_file" not in svc
+        elif "env_file" in svc:
+            assert env.get("INBOX_GITHUB_TOKEN") == "", f"{name} reads .env: blank the token"
+        else:
+            assert "INBOX_GITHUB_TOKEN" not in env, name
+        if name != "research":
+            assert not any("INBOX_GITHUB_TOKEN" in str(v) for v in env.values()), name
+
+
+def test_env_example_leaves_the_inbox_token_empty() -> None:
+    values = dotenv_values(ROOT / ".env.example")
+    assert values["INBOX_GITHUB_TOKEN"] == ""
+    text = (ROOT / ".env.example").read_text()
+    assert "melsiesytech/trading-research-inbox" in text and "Contents" in text
 
 
 def test_every_long_running_service_restarts() -> None:

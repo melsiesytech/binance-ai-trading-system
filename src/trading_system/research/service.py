@@ -26,8 +26,13 @@ the new hypotheses (``trading_system.research.inbox``); with no URL configured i
 ("inbox not configured", no alert). A rejected commit or hypothesis raises a warning naming
 counts and folder names only (the reasons, which are inbox text, go to the results files); a
 failed pull or a refused screen is not ok with a warning and is retried by the next run (the
-results of the folders judged before a refusal are still written). A missing or invalid
-``inbox.yaml`` does not stop the service: only the inbox job reports it.
+results of the folders judged before a refusal are still written). After the pass the results
+(the per-pass reports and the cumulative library) are pushed back to ``results/`` of the
+inbox repository (``inbox_results``, D-66) whenever the branch does not already hold them; a
+failed push is not ok with a warning, undoes nothing and is retried by the next run. A token
+configured (``token_env``) but not set is not ok with a warning naming the variable: no pull,
+no push. A missing or invalid ``inbox.yaml`` does not stop the service: only the inbox job
+reports it.
 
 ``governance`` (Phase 11) produces, once a day and after the inbox, the evidence the governance
 rules are judged on, per registry strategy: a one-slot reference when none of the current
@@ -87,12 +92,14 @@ from trading_system.research.inbox import (
     InboxReport,
     Preflight,
     ScreenFn,
+    authenticated_git,
+    inbox_token,
     load_inbox_config,
     process,
     pull,
-    run_git,
     write_results,
 )
+from trading_system.research.inbox_results import PushRefused, publish
 from trading_system.research.ml.ladder import USE, LadderRefused, LadderResult
 from trading_system.research.screener.trials import ScreenRefused, in_sample_end
 from trading_system.research.universe import select as uni
@@ -385,16 +392,25 @@ def inbox_job(
     screen_fn: ScreenFn,
     results_dir: Path,
     now: datetime,
-    git: Git = run_git,
+    git: Git | None = None,
     preflight: Preflight | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> JobResult:
-    """Pull the inbox, record and screen what is new, write the results. Not configured
-    (``url: null``): ok, nothing done. Holds the store lock (the screener reads the store)."""
+    """Pull the inbox, record and screen what is new, write the results and push them back.
+    Not configured (``url: null``): ok, nothing done. A configured token that is not set:
+    not ok, nothing pulled or pushed. Holds the store lock (the screener reads the store).
+    ``git`` replaces the git runner (tests); by default it carries the token, if any."""
     if cfg.url is None:
         return JobResult(True, "inbox not configured")
     try:
+        token = inbox_token(cfg, environ)
+    except InboxRejected as exc:
+        text = f"Research inbox not pulled: {exc}"
+        return JobResult(False, text, [Alert("warning", INBOX_KEY, text)])
+    runner = git if git is not None else authenticated_git(cfg.url, token)
+    try:
         with store.lock():
-            return _inbox_job(cfg, ledger, screen_fn, results_dir, now, git, preflight)
+            return _inbox_job(cfg, ledger, screen_fn, results_dir, now, runner, preflight)
     except StoreBusy as exc:
         return _busy(exc)
 
@@ -438,14 +454,34 @@ def _inbox_job(
         f"commit {pulled.commit[:12]}: {report.accepted} accepted, {report.rejected} rejected, "
         f"{report.duplicates} duplicate, {len(report.screened)} trials"
     )
+    pushed = _push_results(cfg, ledger, results_dir, now, git)
     if report.refused is not None:
         text = f"Research inbox commit {pulled.commit[:12]} waits: {report.refused} ({summary})"
-        return JobResult(False, text, [Alert("warning", INBOX_KEY, text)])
-    alerts: list[Alert] = []
+        alerts = [Alert("warning", INBOX_KEY, text)]
+        if pushed is not None:
+            alerts.append(Alert("warning", INBOX_KEY, pushed))
+        return JobResult(False, text, alerts)
+    alerts = []
     if report.rejected:
         text = f"Research inbox {summary}; rejected: {_rejected_names(report)}"
         alerts.append(Alert("warning", INBOX_KEY, text))
+    if pushed is not None:
+        alerts.append(Alert("warning", INBOX_KEY, pushed))
+        return JobResult(False, f"{summary}; {pushed}", alerts)
     return JobResult(True, summary, alerts)
+
+
+def _push_results(
+    cfg: InboxConfig, ledger: Ledger, results_dir: Path, now: datetime, git: Git
+) -> str | None:
+    """Push the results back to the inbox; ``None`` when done or nothing to do, else the
+    warning text (the next run retries; nothing recorded is undone)."""
+    try:
+        publish(cfg, ledger, results_dir, now, git)
+    except (GitFailed, InboxRejected, PushRefused, OSError) as exc:
+        detail = " ".join(f"{type(exc).__name__}: {exc}".split())
+        return f"Research inbox results not pushed (retried next run): {detail}"[:500]
+    return None
 
 
 def unusable_inbox_job(path: Path) -> Callable[[datetime], JobResult] | None:

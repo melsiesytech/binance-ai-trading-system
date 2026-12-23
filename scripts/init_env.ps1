@@ -39,6 +39,8 @@ if ([string]::IsNullOrEmpty($Root)) {
 # which is not always PowerShell's current location.
 $Root = (Resolve-Path -LiteralPath $Root).ProviderPath
 
+# INBOX_GITHUB_TOKEN (D-66) is known but not generated: it stays empty until the owner
+# pastes the GitHub token, so it is deliberately absent from this list.
 # Secret variable -> length of the random value. Letters and digits only, because the
 # database passwords are written into connection URLs.
 $Secrets = [ordered]@{

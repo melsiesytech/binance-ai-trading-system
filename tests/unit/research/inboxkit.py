@@ -48,6 +48,14 @@ def hypothesis(root: Path, name: str, data: dict[str, Any] | None = None) -> Non
 def make_repo(path: Path) -> Path:
     path.mkdir(parents=True)
     git(path, "init", "-q", "-b", "main")
+    # the runner pushes its results back: let a push update this working repository
+    git(path, "config", "receive.denyCurrentBranch", "updateInstead")
+    return path
+
+
+def make_bare(path: Path, seed: Path) -> Path:
+    """A bare repository holding the commits of ``seed`` (the remote of the push tests)."""
+    git(path.parent, "clone", "-q", "--bare", str(seed), str(path))
     return path
 
 

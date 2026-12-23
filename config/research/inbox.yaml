@@ -1,10 +1,17 @@
 # config/research/inbox.yaml (Phase 10). Data-only hypothesis inbox; plan's calls in D-65.
+# Owner decision D-66 (2026-12-23): the private repository melsiesytech/trading-research-inbox,
+# reached with a fine-grained GitHub token limited to that repository (Contents: read and
+# write). The token lives only in .env as INBOX_GITHUB_TOKEN, reaches only the research
+# container and git only through environment config; it is never logged. The runner pulls
+# hypotheses/ and pushes its results to results/ only. Empty token: no pull, no push.
 version: 1.0.0
-url: null                      # OWNER STEP: https URL or absolute local path of the inbox repo
+url: https://github.com/melsiesytech/trading-research-inbox.git
+token_env: INBOX_GITHUB_TOKEN  # name of the environment variable, never the token itself
 branch: main
 checkout: user_data/marketdata/inbox   # the runner's clone; never edited by hand
+results_checkout: user_data/marketdata/inbox-results   # separate clone for pushing results/
 max_file_bytes: 262144
-max_files: 500                 # more files than this reject the whole commit
+max_files: 500                 # more files than this reject the whole commit (results/ not counted)
 max_hypotheses_per_pull: 20
 grid_points: 3                 # min, default, max of each parameter
 max_variants: 81

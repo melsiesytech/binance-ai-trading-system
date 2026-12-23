@@ -60,9 +60,14 @@ def records(ledger: Ledger) -> list[HypothesisRecord]:
 # --- config ------------------------------------------------------------------------------
 
 
-def test_shipped_config_loads_unconfigured() -> None:
+def test_shipped_config_is_the_owner_inbox_with_a_token() -> None:
+    """Owner decision D-66 (2026-12-23): the private GitHub inbox, reached with a token."""
     cfg = load_inbox_config(ROOT / "config" / "research" / "inbox.yaml")
-    assert cfg.url is None and cfg.branch == "main" and cfg.max_files == 500
+    assert cfg.url == "https://github.com/melsiesytech/trading-research-inbox.git"
+    assert cfg.token_env == "INBOX_GITHUB_TOKEN"
+    assert cfg.push_checkout == Path("user_data/marketdata/inbox-results")
+    assert cfg.push_checkout != Path(cfg.checkout)
+    assert cfg.branch == "main" and cfg.max_files == 500
     assert (cfg.max_file_bytes, cfg.max_hypotheses_per_pull) == (262144, 20)
     assert (cfg.grid_points, cfg.max_variants) == (3, 81)
 
@@ -900,8 +905,24 @@ def test_not_configured_is_noop(
     monkeypatch.chdir(tmp_path)
     called: list[Any] = []
     monkeypatch.setattr(inbox, "run_git", lambda *a: called.append(a) or "")
+    monkeypatch.setattr(inbox, "load_inbox_config", lambda _p: config(tmp_path, None))
     code, out = run_cli(capsys, "pull", "--root", str(tmp_path / "md"))
     assert code == 0 and out == {"status": "inbox not configured"} and called == []
+
+
+def test_cli_pull_with_unset_token_fails_closed(
+    tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shipped config names INBOX_GITHUB_TOKEN (D-66); unset, nothing is pulled."""
+    url = f"sqlite:///{tmp_path / 'l.db'}"
+    run_migrations(url)
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.delenv("INBOX_GITHUB_TOKEN", raising=False)
+    monkeypatch.chdir(tmp_path)
+    called: list[Any] = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: called.append(a))
+    code, out = run_cli(capsys, "pull", "--root", str(tmp_path / "md"))
+    assert code == 1 and "INBOX_GITHUB_TOKEN" in out["error"] and called == []
 
 
 def test_check_tree_refuses_a_missing_folder(tmp_path: Path) -> None:

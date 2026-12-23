@@ -1569,7 +1569,7 @@ def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path)
     Public data and a git repository only; nothing from the inbox is executed."""
     from sqlalchemy.exc import SQLAlchemyError
 
-    from trading_system.research import inbox
+    from trading_system.research import inbox, inbox_results
     from trading_system.research.config import load_research_data_config
     from trading_system.research.data.store import StoreBusy
 
@@ -1593,11 +1593,17 @@ def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path)
         screener = inbox.build_screen_fn(
             ledger, store, config_dir, args.reports, first, jobs=args.jobs, clock=lambda: now
         )
+        git = inbox.inbox_git(cfg)  # TokenMissing (an InboxRejected) when it is not set
         with store.lock():
-            pulled = inbox.pull(cfg)
+            pulled = inbox.pull(cfg, git)
             report = inbox.process(ledger, pulled, cfg, screener, now, screener.preflight)
             # written also after a refusal: the folders judged before it are in the ledger
             written = inbox.write_results(report, ledger, args.reports / "research")
+        push_error: str | None = None
+        try:
+            pushed = inbox_results.publish(cfg, ledger, args.reports / "research", now, git)
+        except (inbox.GitFailed, inbox.InboxRejected, inbox_results.PushRefused, OSError) as exc:
+            pushed, push_error = None, f"{type(exc).__name__}: {exc}"
     except (
         inbox.InboxRejected,
         inbox.GitFailed,
@@ -1621,10 +1627,13 @@ def _research_inbox_pull(args: argparse.Namespace, store: Any, config_dir: Path)
                 "problems": report.problems,
                 "refused": report.refused,
                 "results": [str(p) for p in written],
+                "results_pushed": None if pushed is None else pushed.commit,
+                "push_error": push_error,
             }
         )
     )
-    return 1 if report.problems or report.refused is not None else 0
+    failed = report.problems or report.refused is not None or push_error is not None
+    return 1 if failed else 0
 
 
 def _research_screen(args: argparse.Namespace, store: Any, config_dir: Path) -> int:

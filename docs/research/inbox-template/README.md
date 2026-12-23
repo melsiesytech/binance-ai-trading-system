@@ -7,7 +7,16 @@ executes or evaluates anything from it.
 ```
 hypotheses/<date>-<short-name>/spec.json      grammar 1.0 (validate against schema.json)
 hypotheses/<date>-<short-name>/rationale.md   mechanism, market state, sources, a label per statement
+results/library.json, results/library.md      written by the runner only (see below)
+results/inbox-<date>[-n].json|md              one report per runner pass
 ```
+
+`results/` belongs to the runner (owner decision D-66): it pushes the reports of each pass
+and a cumulative library of every hypothesis judged, with its status, reasons, family and
+the screener's recorded summary of each variant. Read it; do not write to it. It is never
+read as hypotheses; its files are still checked for type (only `.md` / `.json`, UTF-8, no
+symlinks) but do not count toward `max_files` and may be larger than `max_file_bytes`.
+Screener summaries are research only, not evidence of profit.
 
 A folder name must match `^[a-z0-9][a-z0-9._-]{0,79}$`; another folder is rejected on its
 own. A folder judged before and left unchanged is not judged again, whatever its verdict: to
@@ -18,7 +27,7 @@ Rules (a commit that breaks any of them is rejected as a whole and nothing in it
 - Only `.md` and `.json` files, with exactly those lower-case suffixes. No code, no config,
   no symlinks, nothing else.
 - Each file at most 262144 bytes (`config/research/inbox.yaml` `max_file_bytes`) and valid UTF-8;
-  at most 500 files in the repository (`max_files`).
+  at most 500 files in the repository outside `results/` (`max_files`).
 - `spec.json` follows the rule-block grammar 1.0 and carries `mechanism`, `market_state`,
   at least one source and an `evidence_label` (verified fact, recommendation, assumption or
   open question).
