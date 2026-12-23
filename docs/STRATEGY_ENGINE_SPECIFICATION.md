@@ -54,7 +54,7 @@ All long-only spot. Excluded permanently: martingale, unlimited averaging down, 
 
 | Kind | Blocks |
 |---|---|
-| Entry trigger | `rsi_cross_up`, `close_below_lower_band`, `donchian_breakout` |
+| Entry trigger | `rsi_cross_up`, `close_below_lower_band`, `donchian_breakout`, `breakout_retest` (a dip back to a recently broken high that holds), `liquidity_sweep_reclaim` (a break below the recent low that closes back above it) |
 | Confirmation | `rsi_below`, `volume_above_sma` |
 | Filter | `h4_uptrend`, `atr_pct_rank_between`, `min_quote_volume_24h` |
 | Stop | `atr_stop`, `swing_low_stop`, `percent_stop` |
