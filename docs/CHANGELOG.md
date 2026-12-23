@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-23 — Failed symbol listing is logged and retried (branch `fix/archive-listing-retry`, not merged)
+- **Verified fact (reproduced).** When the request for the symbol list failed, the archive job wrote nothing to the log (the alert went to Telegram only) and ran again after 6 hours.
+- **Verified fact (code and tests).** The job logs `archive_listing_started` before that request and `archive_listing_failed` with the reason if it fails. It then runs again after 30 minutes (`JobResult.retry_soon`, the scheduler's `retry_after`). The critical alert for a failed listing is repeated only every `alert_repeat_hours` until a listing works.
+- No change to other jobs, risk limits, strategy statuses or `dry_run`.
+
 ## 2026-12-23 — Stalled archive downloads (branch `fix/stalled-downloads`, not merged)
 - **Verified fact (measured on the owner's PC, 2026-12-23).** The parallel sync averaged 19 files a minute. Of 9 test downloads, 8 took 2 to 3 s and one 65 s: a connection that sent nothing until the 60 s timeout. Parsing and writing a file took under 0.1 s, so the disk is not the limit. Because files are stored in order, one stalled file left the other workers idle after 8 files.
 - **Verified fact (code and tests).** `http_fetch` gives up on a silent connection after 10 s instead of 60 and makes up to 6 attempts instead of 3; a body cut short is tried again too. The sync starts up to 32 files and listings ahead (`DOWNLOAD_WORKERS * AHEAD`), still with 8 requests at once and the same order of writes and manifest lines.
