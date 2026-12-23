@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 import yaml
+from unsigned import unsigned_intelligence
 
 from trading_system.config.risk import load_risk_config
 from trading_system.evidence.gate import GateConfig, load_gate
@@ -21,7 +22,7 @@ from trading_system.governance.rules import GovernanceRules, load_rules
 
 ROOT = Path(__file__).resolve().parents[3]
 GOVERNANCE = ROOT / "config/intelligence/governance.yaml"
-GATE = ROOT / "config/intelligence/gate.yaml"
+GATE = unsigned_intelligence() / "gate.yaml"
 RISK = load_risk_config(ROOT / "config/risk/provisional.yaml")
 HASHES = {"approved_sha256", "calibration_sha256"}
 
@@ -232,7 +233,7 @@ def test_calibration_for_other_risk_values_fails(gate: GateConfig, tmp_path: Pat
 
 def test_calibration_not_recorded_in_gate_fails(gate: GateConfig, tmp_path: Path) -> None:
     path, _ = _calibration_file(tmp_path, gate)
-    item = _calibration(path, gate)  # the shipped gate has calibration_sha256: null
+    item = _calibration(path, gate)  # this gate has calibration_sha256: null
     assert item.status == "failing"
     assert [line.startswith("gate.yaml calibration_sha256") for line in item.lines] == [True]
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-23 — Signed gate and governance rules (branch `feat/signed-rules`)
+- **Owner action:** `gate.yaml` and `governance.yaml` carry the owner's calibration and signature hashes; no value changed. `GOVERNANCE_RULEBOOK.md` is the version the owner signed. The calibration result it names is kept in `docs/evidence/` (`reports/` is not in the repository).
+- **Runbook fix (D-84):** the commands that write the rule files or the rulebook run in a one-off `app` container with `config\intelligence`, `docs` and `reports` mounted. In `ops` the read-only mount won over `-v` on Docker Desktop for Windows, so `evidence calibrate` failed when it wrote `gate.yaml`.
+- Tests of signing and refusals start from an unsigned copy of the rule files; new tests refuse a shipped hash line that does not match the current values, and the committed rulebook is checked with its calibration result.
+
 ## 2026-12-22 — Pre-signing rules: D-42, D-89, D-90, D-92 (branch `feat/pre-signing-rules`, not merged)
 - **Owner decisions (2026-12-22):** the four choices left before the gate and the governance rules can be signed; details in the decision rows. D-89 is accepted as built, with no code change.
 - **Gate (D-42).** `gate.yaml`: 600 in-sample trades; `holdout.span_days` 364 and no holdout lower bound; `robustness.best_pair_out_confidence` and `min_best_pair_out_bound_r` replace `max_pair_share`; the one-slot drawdown is the median 12-month one (`stats.typical_year_drawdown`); `calibration` runs 1,000 times over 600 trades at `trades_per_year` 133. A leftover shorter than a stability window joins the window before it, in `validate`, `promote` and the calibration, which now share that code. `GATE_CODE_VERSION` 13.0; report schema 3 (older reports are refused: run `validate` again).

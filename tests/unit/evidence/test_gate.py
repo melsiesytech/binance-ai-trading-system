@@ -11,7 +11,9 @@ import numpy as np
 import pandas as pd
 import pytest
 from pydantic import ValidationError
+from unsigned import unsigned_intelligence
 
+from trading_system.config.risk import load_risk_config
 from trading_system.evidence import TradeR, expectancy_lower_bound
 from trading_system.evidence.gate import (
     GATE_CODE_VERSION,
@@ -26,7 +28,7 @@ from trading_system.evidence.gate import (
 from trading_system.evidence.parity import ParityResult
 
 ROOT = Path(__file__).resolve().parents[3]
-CFG = load_gate(ROOT / "config/intelligence/gate.yaml")
+CFG = load_gate(unsigned_intelligence() / "gate.yaml")
 RISK_DD = Decimal("0.05")
 START = datetime(2023, 1, 2, 9, tzinfo=UTC)
 ALL_CHECKS = {
@@ -376,9 +378,18 @@ def test_thresholds_hash_ignores_signatures() -> None:
     assert approved.owner_approved
 
 
-def test_gate_yaml_loads_and_is_unsigned() -> None:
+def test_shipped_signature_is_absent_or_current() -> None:
+    """A changed threshold or risk value never ships under the old hash lines."""
     cfg = load_gate(ROOT / "config/intelligence/gate.yaml")
-    assert cfg.approved_sha256 is None and cfg.calibration_sha256 is None
+    risk = load_risk_config(ROOT / "config/risk/provisional.yaml")
+    key = cfg.calibration_key(risk.max_drawdown, risk.risk_per_trade)
+    assert cfg.approved_sha256 in (None, cfg.thresholds_sha256())
+    assert cfg.calibration_sha256 in (None, key)
+    assert cfg.approved_sha256 is None or cfg.calibration_sha256 == key
+
+
+def test_gate_yaml_loads() -> None:
+    cfg = load_gate(ROOT / "config/intelligence/gate.yaml")
     assert cfg.sample.min_in_sample_trades == 600
     assert cfg.sample.min_holdout_trades == 30
     assert cfg.sample.max_missing_r_share == Decimal("0.05")
@@ -608,12 +619,10 @@ def test_insufficient_still_wins_over_parity_fail() -> None:
     assert _failed(result) == {"missing_r_share", "parity"}
 
 
-def test_gate_yaml_has_parity_and_is_unsigned() -> None:
+def test_gate_yaml_has_parity() -> None:
     assert CFG.parity.min_trade_match == Decimal("0.95")
     assert CFG.parity.max_expectancy_diff_r == Decimal("0.05")
     assert CFG.parity.min_trades == 30
-    assert CFG.approved_sha256 is None and CFG.calibration_sha256 is None
-    assert CFG.owner_approved is False
 
 
 def test_code_version_in_thresholds_hash() -> None:

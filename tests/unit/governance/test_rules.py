@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 import yaml
 from pydantic import ValidationError
+from unsigned import unsigned_intelligence
 
 from trading_system.config.risk import load_risk_config
 from trading_system.domain.events import SystemEvent
@@ -24,8 +25,8 @@ from trading_system.persistence.ledger import Ledger
 from trading_system.strategies import promotion
 
 ROOT = Path(__file__).resolve().parents[3]
-RULES_YAML = ROOT / "config/intelligence/governance.yaml"
-GATE_YAML = ROOT / "config/intelligence/gate.yaml"
+RULES_YAML = unsigned_intelligence() / "governance.yaml"
+GATE_YAML = unsigned_intelligence() / "gate.yaml"
 RISK = load_risk_config(ROOT / "config/risk/provisional.yaml")
 T0 = datetime(2026, 12, 1, 12, tzinfo=UTC)
 
@@ -102,9 +103,14 @@ def _approved(tmp_path: Path) -> tuple[Path, gr.GovernanceRules]:
     return path, gr.load_rules(path)
 
 
-def test_shipped_rules_load_and_are_unsigned() -> None:
-    rules = gr.load_rules(RULES_YAML)
-    assert rules.approved_sha256 is None
+def test_shipped_signature_is_absent_or_current() -> None:
+    """A changed rule never ships under the old signature."""
+    rules = gr.load_rules(ROOT / "config/intelligence/governance.yaml")
+    assert rules.approved_sha256 in (None, rules.rules_sha256())
+
+
+def test_shipped_rules_load() -> None:
+    rules = gr.load_rules(ROOT / "config/intelligence/governance.yaml")
     assert rules.screen.min_trades == 30
     assert rules.suspension.min_dry_run_trades == 20
     assert rules.suspension.method == "cusum"
@@ -184,7 +190,6 @@ def test_12_0_snapshot_fails_closed(ledger: Ledger) -> None:
 
 def test_shipped_rules_have_cells_and_models() -> None:
     rules = gr.load_rules(RULES_YAML)
-    assert rules.approved_sha256 is None
     cells, models = rules.regime_cells, rules.models
     assert cells is not None and models is not None
     assert cells.params() == CellParams(Decimal("0.95"), 30)

@@ -9,10 +9,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LEDGER_COMMANDS = r"(risk |strategy |evaluate capital|ops |evidence |governance )"
-# a one-off ops container that may write the rule files and the rulebook (D-84)
+# a one-off `app` container that may write the rule files and the rulebook (D-84): `app` has no
+# mounts of its own, while the read-only mount of `ops` wins over `-v` on Docker Desktop
 RUN_WRITABLE = (
     'docker compose run --rm -v "${PWD}\\config\\intelligence:/freqtrade/config/intelligence" '
-    '-v "${PWD}\\docs:/freqtrade/docs"'
+    '-v "${PWD}\\docs:/freqtrade/docs" -v "${PWD}\\reports:/freqtrade/reports"'
 )
 
 
@@ -35,14 +36,16 @@ def test_evidence_commands_run_in_the_ops_container() -> None:
     ):
         assert f"docker compose exec ops python -m trading_system {command}" in text
     # ops mounts config/intelligence read-only (D-84): these two write gate.yaml, so they
-    # run one-off with the folder mounted read-write
+    # run one-off in `app` with the folder mounted read-write
     for command in (
         "evidence calibrate --out /freqtrade/reports/evidence",
         "evidence sign --result /freqtrade/reports/evidence/",
     ):
-        assert f"{RUN_WRITABLE} ops {command}" in text, command
+        assert f"{RUN_WRITABLE} app {command}" in text, command
     assert "exec ops python -m trading_system evidence calibrate" not in text
     assert "exec ops python -m trading_system evidence sign" not in text
+    writes = r"evidence calibrate|evidence sign|governance sign"
+    assert re.findall(rf"docker compose run[^\n`]* ops (?:{writes})", text) == []
 
 
 def test_validate_runs_in_container_form_with_the_ledger_up() -> None:
@@ -122,7 +125,7 @@ def test_phase11_governance_commands_documented() -> None:
         "governance sign --rulebook /freqtrade/docs/GOVERNANCE_RULEBOOK.md "
         "--calibration /freqtrade/reports/evidence/<file>.json",
     ):
-        assert f"{RUN_WRITABLE} ops {command}" in text, command
+        assert f"{RUN_WRITABLE} app {command}" in text, command
     assert (
         "docker compose exec research python -m trading_system research governance reference "
         "--strategy" in text

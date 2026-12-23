@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -12,6 +13,7 @@ from typing import Any
 
 import pytest
 from test_promotion_flow import seed
+from unsigned import strip_signatures
 
 from trading_system.__main__ import main
 from trading_system.domain.enums import StrategyStatus
@@ -38,6 +40,7 @@ def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (cfg / "risk").mkdir()
     for name in FILES:
         shutil.copy(ROOT / "config" / name, cfg / name)
+    strip_signatures(cfg)
     monkeypatch.setattr(launch, "CONFIG_DIR", cfg)
     return cfg
 
@@ -244,12 +247,18 @@ def _replayed(rules: str) -> AveragedReplay:
 def test_committed_rulebook_current(
     cached_replay: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """The rulebook the owner signed, with the calibration result it names (the reports folder
+    is not in the repo, so the signed-off result is kept in docs/evidence)."""
     monkeypatch.chdir(ROOT)
-    assert main(["governance", "rulebook", "--check"]) == 0
+    text = (ROOT / "docs/GOVERNANCE_RULEBOOK.md").read_text()
+    named = re.search(r"^calibration_file: (calibration-\S+\.json)$", text, re.M)
+    assert named is not None
+    calibration = f"docs/evidence/{named[1]}"
+    assert main(["governance", "rulebook", "--check", "--calibration", calibration]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["current"] is True and out["evidence_complete"] is False
+    assert out["current"] is True and out["evidence_complete"] is True
     assert out["evidence"] == {
-        "gate_calibration": "missing",
+        "gate_calibration": "passing",
         "governance_replay": "passing",  # D-82: mean 81.46 / 9.42 over 100 replays
         "model_adoption_calibration": "passing",
     }

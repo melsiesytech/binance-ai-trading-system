@@ -148,5 +148,10 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Consequence:** the three baseline strategies cannot use the new 12-month holdout for about six months, and existing validation reports must be made again.
 - **Not verified:** Docker images, real data, the owner's PC.
 
+## Signed rules (2026-12-23)
+- **Owner action (2026-12-23):** the owner calibrated on their PC (seed 0, 1,000 runs: 10 / 0 / 14 false passes, 850 real edges passed) and signed the governance rules and the gate. `governance status` there showed `signed` and `gate_signed` true and `frozen` empty.
+- **Verified fact (code):** the hash lines match the shipped rules, thresholds and risk values, and the rulebook is current with the calibration result in `docs/evidence/`.
+- **Consequence:** the hourly job may move strategies forward by the rules, up to `PAPER`. `dry_run` and the risk limits are unchanged; there is no live trading. Nothing here shows that any strategy is profitable.
+
 ## Next milestone
-Phase 12 follows after its final whole-branch review and the owner's approval (acceptance: runbook §12). Merge of Phase 10 after the final branch review and CI, then the owner's acceptance (runbook §10); Phase 11 follows after its final whole-branch review and the owner's approval. Still open: the first full 1h download on the owner's PC (runbook §9), capture throughput (D-55), the owner's calibration and signatures (runbook §11; D-42 is decided). The live-readiness assessment (Phase 13) stays separate, blocked on D-09/D-10 and needs explicit owner authorisation. **Owner decision:** D-54 is decided (keep the 10% cost rule, accept fewer than 30 pairs).
+Phase 12 follows after its final whole-branch review and the owner's approval (acceptance: runbook §12). Merge of Phase 10 after the final branch review and CI, then the owner's acceptance (runbook §10); Phase 11 follows after its final whole-branch review and the owner's approval. Still open: the first full 1h download on the owner's PC (runbook §9), capture throughput (D-55), validation reports made again under the signed gate (runbook §3). The live-readiness assessment (Phase 13) stays separate, blocked on D-09/D-10 and needs explicit owner authorisation. **Owner decision:** D-54 is decided (keep the 10% cost rule, accept fewer than 30 pairs).

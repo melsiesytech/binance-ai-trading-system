@@ -1,0 +1,26 @@
+{
+  "null_single_pass": 10,
+  "null_best_of_50_pass": 0,
+  "null_clustered_pass": 14,
+  "power_pass": 850,
+  "runs": 1000,
+  "thresholds_sha256": "b7b34b862468337f24eb76f9b2b5dff8af74b0d5198bb74add00ba6ab493b54b",
+  "risk_max_drawdown": "0.05",
+  "risk_per_trade": "0.0025",
+  "calibration_sha256": "1dcf0316de366d5e30d555f560baf154de269b4ff5e7af4fea818bf9cdbf8622",
+  "passed": true,
+  "seed": 0,
+  "date": "2026-12-23T10:05:49.961778+00:00",
+  "gate_code_version": "13.0",
+  "targets": {
+    "runs": 1000,
+    "max_null_passes": 50,
+    "max_null_clustered_passes": 50,
+    "null_best_of": 50,
+    "power_edge_r": "0.2",
+    "power_trades": 600,
+    "trades_per_year": 133,
+    "min_power_passes": 800
+  },
+  "failed": []
+}

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from unsigned import unsigned_intelligence
 
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import REFERENCE_ENGINE, GovernanceEvidence, trades_digest
@@ -39,7 +40,7 @@ T0 = datetime(2026, 12, 11, tzinfo=UTC)
 RISK_DD = Decimal("0.05")
 RISK_PER_TRADE = Decimal("0.0025")
 ALLOW = ["BTC/USDT", "ETH/USDT"]  # the full pair allowlist promotion is given
-SHIPPED = load_gate(ROOT / "config/intelligence/gate.yaml")
+SHIPPED = load_gate(unsigned_intelligence() / "gate.yaml")
 SIGNED = SHIPPED.model_copy(
     update={
         "approved_sha256": SHIPPED.thresholds_sha256(),

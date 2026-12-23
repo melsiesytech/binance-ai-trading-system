@@ -7,7 +7,7 @@
 # not stop suspension or retirement: those keep running with this file and with the last
 # signed rules, and act if either fires. Comments are not part of the hash.
 # R values and shares are quoted strings so they parse as exact decimals.
-approved_sha256: null
+approved_sha256: 167b2efd8a310b1af76625cb3c5daa0d615da6788937ea8ec9f15f9190d7c8b6
 screen:
   min_trades: 30
   min_expectancy_r: "0"

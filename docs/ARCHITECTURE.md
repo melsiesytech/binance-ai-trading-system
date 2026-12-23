@@ -131,7 +131,7 @@ Idempotent proposal keys; fail closed on stale data, missing candles, inconsiste
 
 **Data handover (verified fact, code).** The trading image has no research code, so the research image hands its two computed inputs over through the ledger: `governance_evidence` rows (migration 0008) hold raw per-trade R with a hash of the trades, never a statistic, and `ops` recomputes every statistic from them. Parity results go through `parity_checks`. Every governance status change is one transaction of three rows: the new strategy row, a `strategy_transitions` evidence row and a system event.
 
-**Config mounts (recommendation, D-84).** `ops` mounts `config/intelligence` read-only; the commands that write rule files or the rulebook run as one-off containers with it and `docs` mounted read-write. The `research` and `freqtrade` images hold the copy of `config/` they were built with.
+**Config mounts (recommendation, D-84).** `ops` mounts `config/intelligence` read-only; the commands that write rule files or the rulebook run as one-off `app` containers with it, `docs` and `reports` mounted read-write (not `ops`: its read-only mount wins on Docker Desktop for Windows). The `research` and `freqtrade` images hold the copy of `config/` they were built with.
 
 ## Regime and models (Phase 12)
 
