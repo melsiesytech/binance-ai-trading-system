@@ -338,6 +338,31 @@ def test_files_of_different_symbols_download_at_the_same_time(tmp_path: Path) ->
     assert res.downloaded == 3 and store.symbols("1h") == symbols
 
 
+@pytest.mark.parametrize("stalled", ["listing", "zip"])
+def test_a_stalled_request_does_not_hold_up_the_other_workers(tmp_path: Path, stalled: str) -> None:
+    """The first symbol's listing or zip answers only after ten later symbols were fetched."""
+    symbols = [f"S{i:02d}USDT" for i in range(12)]
+    later = threading.Semaphore(0)
+
+    class Stall(ArchiveWorld):
+        def __call__(self, url: str) -> bytes:
+            listing = "prefix=" in url
+            if "S00USDT" in url and (listing if stalled == "listing" else url.endswith(".zip")):
+                if "daily" not in url:
+                    for _ in range(10):
+                        assert later.acquire(timeout=5), "the other workers waited"
+            elif (listing and "monthly" in url) if stalled == "listing" else url.endswith(".zip"):
+                later.release()
+            return super().__call__(url)
+
+    w = Stall()
+    for s in symbols:
+        _month(w, "2024-01", symbol=s)
+    _, manifest, res = _run(w, tmp_path, symbols, workers=3)
+    assert (res.downloaded, res.errors) == (12, {})
+    assert [e.symbol for e in manifest.entries()] == symbols
+
+
 def test_never_more_requests_at_once_than_workers(tmp_path: Path) -> None:
     w = SlowWorld(delay=0.002)
     symbols = [f"S{i}USDT" for i in range(8)]

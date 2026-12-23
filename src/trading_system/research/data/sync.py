@@ -33,8 +33,12 @@ from trading_system.research.data.store import ResearchStore
 _log = structlog.get_logger("research.archive")
 
 DOWNLOAD_WORKERS = 8
-"""Requests in flight at once. At most this many files wait in memory (a 1h month is well under
-0.1 MB, a 1m month a few MB): the research container shares a small Docker machine."""
+"""Requests in flight at once."""
+AHEAD = 4
+"""Files (and listings) started ahead of the oldest unfinished one, per worker, so that one
+stalled request does not leave the other workers idle. At most ``DOWNLOAD_WORKERS * AHEAD``
+files wait in memory (a 1h month is well under 0.1 MB, a 1m month a few MB): the research
+container shares a small Docker machine."""
 PROGRESS_SECONDS = 60.0
 
 
@@ -270,6 +274,7 @@ def sync_symbols(
     the net bytes each write added (new file size minus the size of the file it replaced).
     ``progress`` gets the number of finished symbols, after every stored file and symbol."""
     result = result if result is not None else SyncResult()
+    window = workers * AHEAD
     done = 0
 
     def report() -> None:
@@ -280,11 +285,11 @@ def sync_symbols(
         """Files to download, symbol by symbol; ``(symbol, None)`` marks a symbol's end."""
         named = ((s, s) for s in symbols)
         for symbol, _, listing in _ahead(
-            pool, lambda s: archive_files(fetch, s, interval), named, workers
+            pool, lambda s: _wanted(archive_files(fetch, s, interval), since, now), named, window
         ):
             assert listing is not None  # noqa: S101 - every symbol has a listing
             try:
-                files = _wanted(listing.result(), since, now)
+                files = listing.result()
             except (FetchError, ValueError) as exc:
                 result.errors[symbol] = str(exc)
                 files = []
@@ -323,7 +328,7 @@ def sync_symbols(
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="archive")
     try:
         for symbol, f, got in _ahead(
-            pool, lambda f: download_verified(fetch, f), pending(pool), workers
+            pool, lambda f: download_verified(fetch, f), pending(pool), window
         ):
             if f is None or got is None:
                 done += 1
