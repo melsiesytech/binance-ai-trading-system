@@ -10,11 +10,37 @@
 - **Recommendation (session instructions).** `docs/research/WEEKLY_RESEARCH_SESSION.md` now has the session read `results/` and `history/`, drop hypotheses with no positive variant after costs, refine a promising one only with a stated mechanism (at most two refinements per family and session, since each adds trials the signed gate deflates by), and keep at least half of each session's folders new families. Planned schedule: twice a week.
 - **Verified fact (scope).** Screener figures in the results are research only, not evidence of profit. No change to risk limits, strategy statuses, the gate or `dry_run`; no exchange key.
 
+## 2026-12-23 — Local dashboard of trades, profit and loss (branch `feat/trading-dashboard`, not merged)
+- **Owner request (2026-12-23):** a platform that shows trades, profit and loss, starting with historical data (D-04).
+- **Verified fact (code and tests).** New `dashboard` service (`trading_system.dashboard`, standard-library HTTP server) at 127.0.0.1:8090: balance over time, profit and loss by month, coin and strategy, every trade, and tabs that keep historical, paper and live apart. GET only, read-only mounts, no `.env`, read-only ledger transactions. `dashboard snapshot` writes the same page as one file.
+- New command `replay`: the whole bot and each strategy alone on past prices, up to the start of the holdout window. `validate` and the screener also write a run file into `reports/runs` when they finish; a failure to write it never fails the run. Validation report schema, gate inputs, trials and strategy hashes are unchanged.
+- **Verified fact (measured in a cloud container, 2026-12-23, checksum-verified archive candles).** The same range as the owner's 2026-12-21 validation reports gives the same number of trades for each strategy (113, 139, 95) and returns within 0.03 points of the reports (−3.32%, −7.41%, −5.82%).
+- **Verified fact (same runs, 2023-12-07 to 2025-12-22, 100 USDT each, base costs).** All lose money: whole bot −3.88 USDT, vol-breakout −3.57, trend-pullback −4.19, range-reversion −8.01. The whole bot made no trade after 2024-05-09 because the 5% drawdown breaker latched. The page says so when a run ends that way.
+- Verified fact (local container test): the service uses about 130 MB; its limit is 256 MB.
+- No change to risk limits, gate or governance values, signatures, strategy statuses or `dry_run`.
+
+## 2026-12-23 — Universe selection reads the archive coin by coin (branch `perf/universe-memory`, not merged)
+- **Verified fact (measured 2026-12-23, synthetic archive of 732 symbols and 39,656 files, cloud container).** `universe select`, the weekly universe job and `universe backfill` opened one DuckDB view over every stored 1h file. Finding the candidate pairs alone was killed for lack of memory in a container limited to 1.5 GB, and reading one symbol's history from that view took over 3 s and about 2.1 GB. They now read each symbol's own files: the candidates take 3 s and 204 MB, and the full backfill of 207 weeks took 7 minutes with at most about 480 MB in use.
+- **Verified fact (code and tests).** Results are unchanged: all 50 weekly lists computed over a 10-symbol archive have the same sha256 before and after, and `UNIVERSE_CODE_VERSION` stays 9.1. A new test refuses any read that spans more than one symbol.
+- **Runbook:** wait for `errors` 0 and `refused` 0 before the backfill, because stored weeks are never recomputed; `--jobs 1` for the screener on a PC with about 4 GB for Docker.
+- No change to the universe rules, risk limits, gate thresholds, strategy statuses or `dry_run`.
+
 ## 2026-12-23 — Stalled archive downloads (branch `fix/stalled-downloads`, not merged)
 - **Verified fact (measured on the owner's PC, 2026-12-23).** The parallel sync averaged 19 files a minute. Of 9 test downloads, 8 took 2 to 3 s and one 65 s: a connection that sent nothing until the 60 s timeout. Parsing and writing a file took under 0.1 s, so the disk is not the limit. Because files are stored in order, one stalled file left the other workers idle after 8 files.
 - **Verified fact (code and tests).** `http_fetch` gives up on a silent connection after 10 s instead of 60 and makes up to 6 attempts instead of 3; a body cut short is tried again too. The sync starts up to 32 files and listings ahead (`DOWNLOAD_WORKERS * AHEAD`), still with 8 requests at once and the same order of writes and manifest lines.
 - Verified fact (simulation, 1.3 s a request with 6% stalling): 13 files a minute before, 79 after. Assumption: the owner's PC gains about as much; not measured there yet.
 - Checksum verification, the disk budget check, the store lock, skipping of finished files and reporting of refused files are unchanged.
+
+## 2026-12-23 — Failed symbol listing is logged and retried (branch `fix/archive-listing-retry`, not merged)
+- **Verified fact (reproduced).** When the request for the symbol list failed, the archive job wrote nothing to the log (the alert went to Telegram only) and ran again after 6 hours.
+- **Verified fact (code and tests).** The job logs `archive_listing_started` before that request and `archive_listing_failed` with the reason if it fails. It then runs again after 30 minutes (`JobResult.retry_soon`, the scheduler's `retry_after`). The critical alert for a failed listing is repeated only every `alert_repeat_hours` until a listing works.
+- No change to other jobs, risk limits, strategy statuses or `dry_run`.
+
+## 2026-12-23 — Two new entry triggers (branch `feat/retest-and-sweep-triggers`, not merged)
+- **Owner decision (2026-12-23):** add two ideas to the first research batch, "breakout and retest" and "liquidity sweep reclaim", on 1h candles.
+- **Verified fact (code and tests).** No existing block could express them, so there are two new ones. `breakout_retest`: a rising candle dips back to a level broken on volume up to `within` candles ago and closes above it, with no close at or below the level since. `liquidity_sweep_reclaim`: the candle trades below the lowest low of the previous `lookback` candles and closes back above it. Both read closed candles only.
+- **Owner awareness (D-59):** a block change gives all three strategies a new code hash. They become new DRAFT versions, and earlier `validate` reports and block-based trial identities no longer match.
+- No change to the three strategies' signals, risk limits, gate thresholds, universe rules or `dry_run`. Neither idea has been tested on real prices.
 
 ## 2026-12-23 — Faster archive download (branch `feat/parallel-archive-sync`, not merged)
 - **Verified fact (code and tests).** The archive sync (service job and `research data sync`) lists and downloads up to 8 files at once (`DOWNLOAD_WORKERS`, `sync_symbols`). Checksum verification, the disk budget check, Parquet writes and the manifest are unchanged and still run one file at a time, in the same order as before; finished files are skipped, refused files are still recorded and reported, and the store lock is held for the whole pass.

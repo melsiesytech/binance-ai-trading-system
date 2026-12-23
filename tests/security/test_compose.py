@@ -273,7 +273,7 @@ def test_research_service_uses_research_image() -> None:
 def test_other_services_use_trading_image() -> None:
     services = _compose()["services"]
     built = {name for name, svc in services.items() if "build" in svc and name != "research"}
-    assert built == {"migrate", "app", "freqtrade", "ops", "capture"}
+    assert built == {"migrate", "app", "freqtrade", "ops", "capture", "dashboard"}
     for name in built:
         assert services[name]["build"] == ".", name
 
@@ -345,3 +345,15 @@ def test_models_volume_read_only_for_trading() -> None:
         assert MODELS_DIR in lines[mkdir].split(), name
         users = [x for x in lines[:mkdir] if x.startswith("USER")]
         assert users[-1] == "USER ftuser", name  # created, so owned, by the runtime user
+
+
+def test_dashboard_service_is_local_and_read_only() -> None:
+    """No .env (it holds the Freqtrade API secrets), the app role only, every mount read-only
+    and one port on this computer."""
+    svc = _compose()["services"]["dashboard"]
+    assert svc["command"] == ["dashboard", "serve", "--host", "0.0.0.0"]
+    assert svc["ports"] == ["127.0.0.1:8090:8090"]
+    assert "env_file" not in svc
+    assert svc["environment"] == {"DATABASE_URL": APP_URL, "POSTGRES_PASSWORD": ""}
+    assert svc["volumes"] and all(str(v).endswith(":ro") for v in svc["volumes"])
+    assert svc["read_only"] is True and svc["cap_drop"] == ["ALL"]

@@ -3,8 +3,9 @@
 ``archive_update`` syncs the checksum-verified archive every few hours: 1h klines for every
 USDT symbol and 1m klines for every pair ever selected (``config/research/data.yaml``
 ``archive.intervals``), a few files at a time, with a progress line in the log at most once a
-minute. Any refused file, unlistable symbol or budget stop makes the run not
-ok with a critical alert naming them.
+minute. When the symbol list itself cannot be fetched, that is logged and the job runs again
+after 30 minutes, not after its whole interval. Any refused file, unlistable symbol or budget
+stop makes the run not ok with a critical alert naming them.
 
 ``universe`` selects the current week once, live, at Monday 00:00 UTC:
 
@@ -65,6 +66,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import structlog
+
 from trading_system.domain.enums import StrategyStatus
 from trading_system.domain.governance import GovernanceEvidence
 from trading_system.domain.intelligence import StrategyDefinition
@@ -108,6 +111,8 @@ from trading_system.research.universe import select as uni
 from trading_system.research.universe.metrics import StopFn
 from trading_system.research.universe.report import render_markdown, report
 
+_log = structlog.get_logger("research.service")
+
 ARCHIVE_KEY = "research.archive_update"
 UNIVERSE_KEY = "research.universe"
 LIST_MAX = 20
@@ -141,13 +146,25 @@ def archive_update(
     fetch: Fetch,
     budget_bytes: int,
     now: datetime,
+    alerted: dict[str, datetime] | None = None,
+    repeat_after: timedelta = timedelta(hours=6),
 ) -> JobResult:
     """One sync pass over every configured interval, under the store lock. Not ok, with a
     critical alert, on any refused file, symbol error, listing failure or budget stop; not ok
-    without an alert ("busy") while another research command holds the lock."""
+    without an alert ("busy") while another research command holds the lock. A failed symbol
+    listing asks for a retry (``retry_soon``); ``alerted`` remembers its last alert, repeated
+    only after ``repeat_after``."""
     try:
         with store.lock():
-            return _archive_update(cfg, store, fetch, budget_bytes, now)
+            return _archive_update(
+                cfg,
+                store,
+                fetch,
+                budget_bytes,
+                now,
+                alerted if alerted is not None else {},
+                repeat_after,
+            )
     except StoreBusy as exc:
         return _busy(exc)
 
@@ -158,8 +175,11 @@ def _archive_update(
     fetch: Fetch,
     budget_bytes: int,
     now: datetime,
+    alerted: dict[str, datetime],
+    repeat_after: timedelta,
 ) -> JobResult:
     manifest = Manifest(store.root)
+    unlisted: dict[str, str] = {}
     downloaded = 0
     refused: list[str] = []
     errors: dict[str, str] = {}
@@ -168,11 +188,14 @@ def _archive_update(
 
     for interval, spec in cfg.archive.intervals.items():
         if spec.symbols == "all":
+            _log.info("archive_listing_started", interval=interval)
             try:
                 symbols = usdt_symbols(fetch, cfg.archive.exclude_bases)
             except FetchError as exc:
-                errors[f"{interval} listing"] = str(exc)
+                _log.warning("archive_listing_failed", interval=interval, error=str(exc))
+                unlisted[interval] = str(exc)
                 continue
+            alerted.pop(interval, None)
         else:
             symbols = uni.universe_members(store)
             if not symbols:
@@ -201,18 +224,26 @@ def _archive_update(
         downloaded += res.downloaded
         refused += res.refused
         errors.update({f"{symbol} {interval}": text for symbol, text in res.errors.items()})
-    summary = f"{downloaded} files ingested, {len(refused)} refused, {len(errors)} errors"
+    summary = (
+        f"{downloaded} files ingested, {len(refused)} refused, {len(errors) + len(unlisted)} errors"
+    )
     if notes:
         summary += "; " + "; ".join(notes)
+    for interval, text in unlisted.items():
+        last = alerted.get(interval)
+        if last is None or now - last >= repeat_after:
+            alerted[interval] = now
+            errors[f"{interval} listing"] = text
     if not refused and not errors:
-        return JobResult(True, summary)
+        return JobResult(not unlisted, summary, retry_soon=bool(unlisted))
     parts = []
     if refused:
         parts.append(f"refused (checksum or parse; not written): {_names(refused)}")
     if errors:
         parts.append("errors: " + _names([f"{k}: {v}" for k, v in sorted(errors.items())]))
     text = "Research archive update: " + "; ".join(parts)
-    return JobResult(False, summary, [Alert("critical", ARCHIVE_KEY, text)])
+    alerts = [Alert("critical", ARCHIVE_KEY, text)]
+    return JobResult(False, summary, alerts, retry_soon=bool(unlisted))
 
 
 # ---- universe ---------------------------------------------------------------------------
@@ -729,12 +760,15 @@ def research_jobs(
     and the models job (when given) last."""
     budget = ops_cfg.marketdata.budget_bytes
     warned: dict[str, datetime] = {}
+    unlisted: dict[str, datetime] = {}
     s = cfg.schedules
     jobs = [
         Job(
             "archive_update",
             s["archive_update"],
-            lambda now: archive_update(cfg, store, fetch, budget, now),
+            lambda now: archive_update(
+                cfg, store, fetch, budget, now, unlisted, ops_cfg.alert_repeat
+            ),
         ),
         Job(
             "universe",

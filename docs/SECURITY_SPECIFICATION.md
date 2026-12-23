@@ -61,6 +61,7 @@ Status of each item is in the table above. Everything is implemented and tested 
 - `dry_run: true`, empty `exchange.key` / `exchange.secret` (and every other credential field); the launcher refuses to start `freqtrade trade` if keys are present or `dry_run` is false, including values injected via `FREQTRADE__*` environment variables (D-19). The strategy constructor repeats the check for other commands.
 - `trading_mode: spot`, `margin_mode` unset; a config test fails if `futures` or `margin` appears.
 - `force_entry_enable: false`, so no REST/Telegram path bypasses `confirm_trade_entry`.
+- Dashboard (`127.0.0.1:8090`, verified by tests): no login, because it holds only simulated trades and offers no action. It answers GET only, refuses any host name but `127.0.0.1` and `localhost`, has read-only mounts, no `.env`, and opens read-only ledger transactions. Add a login before publishing it anywhere else.
 - Freqtrade REST API and FreqUI bound to `127.0.0.1`; remote access only through SSH tunnel or VPN, with a strong JWT secret and password from the environment.
 - `ConductorStrategy` must wrap every call into our package in `except Exception` and fail closed, because Freqtrade's callback wrapper fails open; shutdown signals (`BaseException` subclasses) must propagate.
 - Emergency stop: a ledger event checked by the risk engine on every proposal (`python -m trading_system risk emergency-stop on --reason …`), plus Freqtrade `/stopentry` for the running bot. Exits and stop-losses keep working.
