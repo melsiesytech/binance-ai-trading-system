@@ -40,6 +40,7 @@ from trading_system.intelligence.settings import ResearchSettings
 from trading_system.persistence.ledger import Ledger
 from trading_system.research.screener.costs import CostModel
 from trading_system.research.screener.data import PairBase
+from trading_system.research.screener.display import write_display_run
 from trading_system.research.screener.run import VariantResult, run_variants
 from trading_system.research.screener.summary import summarise, trades_r
 from trading_system.strategies.blocks import BLOCKS_CODE_HASH
@@ -143,9 +144,12 @@ def screen(
     now: datetime,
     selecting: bool = True,
     jobs: int = 1,
+    runs_dir: Path | None = None,
 ) -> list[ScreenedVariant]:
     """Screen ``variants`` over ``[start, end)`` and register each as a trial, in the order of
-    ``variants``. ``selecting`` trials count towards multiple-testing deflation."""
+    ``variants``. ``selecting`` trials count towards multiple-testing deflation. With
+    ``runs_dir`` the one-slot trades of every fresh variant are also written there for the
+    dashboard, after its trial is recorded."""
     start, end = _utc(start, "start"), _utc(end, "end")
     if start >= end:
         raise ValueError(f"start {start} must be before end {end}")
@@ -182,6 +186,18 @@ def screen(
         fresh[ids[k][2]] = _record(
             ledger, doc, ids[k], result, bases, costs, start, end, selecting, reports_dir, now
         )
+        if runs_dir is not None:
+            write_display_run(
+                runs_dir,
+                key=doc.key,
+                version=doc.version,
+                params=result.params,
+                trades=result.one_slot,
+                fee_per_side=costs.fee_per_side,
+                start=start,
+                end=end,
+                now=now,
+            )
     out: list[ScreenedVariant] = []
     for k, p in enumerate(full):
         spec = ids[k][2]

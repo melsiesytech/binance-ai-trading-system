@@ -46,6 +46,8 @@ uv run alembic upgrade head  # create/upgrade the database from DATABASE_URL
 uv run python -m trading_system health
 ```
 
+Dashboard (trades, profit and loss; read-only): http://127.0.0.1:8090 while the Docker stack runs, runbook §13.
+
 With Docker (everything bound to 127.0.0.1): run `sh scripts/init_env.sh` (Windows: `scripts\init_env.ps1`, see `docs/OPERATIONS_RUNBOOK.md`), then check with `docker compose config --quiet`. Compose builds the containers' `DATABASE_URL` from `POSTGRES_APP_PASSWORD`.
 
 **Safety flags (implemented, tested):** a flag that is missing defaults to its safe value (`paper` / `false`). A flag that is present must be exactly `false`, `False`, `FALSE` or `0` (and `TRADING_MODE` exactly `paper`); any other value, including `true`, `no`, an empty value, stray spaces, or two spellings of the same flag that disagree, makes the app refuse to start. This applies to the process environment and to `.env`, with the process environment taking precedence.

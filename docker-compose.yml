@@ -155,6 +155,32 @@ services:
       # model artefacts; only this service writes them
       - models:/freqtrade/user_data/models
 
+  # The owner's dashboard: http://127.0.0.1:8090, on this computer only. It reads run files,
+  # reports, the paper-trading database and the ledger (read-only transactions); it can not
+  # trade or change anything. Every mount is read-only.
+  dashboard:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *app_database_url
+      POSTGRES_PASSWORD: ""   # runs as the app role (DATABASE_URL); never the owner
+    command: ["dashboard", "serve", "--host", "0.0.0.0"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    volumes:
+      - ./reports:/freqtrade/reports:ro
+      - ftdb:/freqtrade/user_data/db:ro
+    ports:
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8090/healthz', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
   # Daily ledger dump (postgres:17's own pg_dump) into ./backups on this computer,
   # verified, 14 kept. Dumps as the app role: it can read everything and change nothing.
   backup:

@@ -137,6 +137,11 @@ def test_validate_writes_a_complete_report(
     assert json.loads(js.read_text())["base"]["trades"] == first["base"]["trades"]
     assert first["holdout"]["range"] == "20250305-20250312"
     assert first["in_sample"].endswith("-20250305")
+    # the in-sample base run for the dashboard, with the report's own figures
+    (display,) = (out.parent / "runs").glob("*-validation-trend-pullback-*.json")
+    shown = json.loads(display.read_text())["summary"]
+    for name in ("trades", "net_return", "max_drawdown", "fees", "slippage"):
+        assert shown[name] == pytest.approx(first["base"][name]), name
     accesses = ledger.recorded_since(HoldoutAccess, datetime(1970, 1, 1, tzinfo=UTC))
     assert [a.granted for a in accesses] == [True]
     assert not (out / "holdout-log.jsonl").exists()

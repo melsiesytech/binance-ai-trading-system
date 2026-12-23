@@ -393,3 +393,25 @@ def test_selecting_request_not_satisfied_by_non_selecting_trial(
     [loud] = _screen(anchored, bases, tmp=tmp_path, selecting=True)
     assert quiet.trial.selecting is False and loud.reused is False
     assert loud.trial.selecting is True and len(_trials(anchored)) == 2
+
+
+def test_runs_dir_gets_one_display_run_per_fresh_variant(
+    anchored: Ledger, bases: dict[str, PairBase], tmp_path: Path
+) -> None:
+    from trading_system.dashboard.runs import RunStore
+
+    kw: dict[str, Any] = {
+        "start": START,
+        "end": END,
+        "costs": sk.COSTS,
+        "settings": SETTINGS,
+        "regime_cfg": REGIME,
+        "reports_dir": tmp_path,
+        "runs_dir": tmp_path / "runs",
+        "now": NOW,
+    }
+    (first,) = screen(anchored, bases, DOC, [_defaults()], **kw)
+    (head,), bad = RunStore(tmp_path / "runs").heads()
+    assert bad == 0 and head["summary"]["trades"] == len(first.result.one_slot)
+    screen(anchored, bases, DOC, [_defaults()], **kw)  # reused: no second file
+    assert len(list((tmp_path / "runs").glob("*.json"))) == 1

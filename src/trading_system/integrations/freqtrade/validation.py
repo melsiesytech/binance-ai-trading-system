@@ -128,6 +128,10 @@ class TradeResult:
     exit_reason: str
     slippage: float = 0.0
     volatility: str = "UNCERTAIN"  # the volatility label at entry (regime cells)
+    # fill prices and coin amount, for the dashboard's trade list; no metric reads them
+    entry_price: float | None = None
+    exit_price: float | None = None
+    amount: float | None = None
 
     @property
     def r_multiple(self) -> float | None:
@@ -547,7 +551,7 @@ class RunOutput:
 
 def run_backtest(
     base_config: dict[str, Any],
-    strategy_key: str,
+    strategy_key: str | None,
     timerange: str,
     *,
     params: dict[str, float] | None = None,
@@ -555,17 +559,23 @@ def run_backtest(
     grammar: Mapping[str, Any] | None = None,
 ) -> RunOutput:
     """One research backtest of ConductorStrategy restricted to ``strategy_key``; with
-    ``grammar`` (a rule-block spec as data) it runs that spec instead of the module."""
+    ``grammar`` (a rule-block spec as data) it runs that spec instead of the module. With
+    ``strategy_key`` None every registered strategy competes for the one slot, as in the bot
+    (``params`` and ``grammar`` need a key)."""
     from freqtrade.enums import RunMode
     from freqtrade.optimize.backtesting import Backtesting
 
     from trading_system.domain.decisions import RiskDecision, TradeProposal
     from trading_system.domain.enums import RiskOutcome
 
+    if strategy_key is None and (params or grammar is not None):
+        raise ValueError("params and grammar need a strategy key")
     cfg = copy.deepcopy(base_config)
-    section: dict[str, Any] = {"strategy": strategy_key, "params": params or {}}
-    if grammar is not None:
-        section["grammar"] = dict(grammar)
+    section: dict[str, Any] | None = None
+    if strategy_key is not None:
+        section = {"strategy": strategy_key, "params": params or {}}
+        if grammar is not None:
+            section["grammar"] = dict(grammar)
     cfg.update(
         {
             "runmode": RunMode.BACKTEST,
@@ -574,7 +584,7 @@ def run_backtest(
             "fee": fee,
             "export": "none",
             "backtest_cache": "none",
-            "trading_system_research": section,
+            "trading_system_research": section,  # None: the whole registry
         }
     )
     from freqtrade.configuration import TimeRange
@@ -628,6 +638,9 @@ def run_backtest(
                 fees=fees,
                 risk_usdt=risk,
                 exit_reason=str(t["exit_reason"]),
+                entry_price=float(t["open_rate"]),
+                exit_price=float(t["close_rate"]),
+                amount=float(t["amount"]),
             )
         )
     rejected: Counter[str] = Counter()
@@ -1060,7 +1073,54 @@ def run_validation(
         json_path.write_text(json.dumps(report, indent=2, default=str))
         md_path.write_text(render_markdown(report))
     report["paths"] = [str(json_path), str(md_path)]
+    _write_display_run(
+        out_dir.parent / "runs",
+        strategy_key,
+        version,
+        start,
+        split,
+        at,
+        base_trades,
+        base_run,
+        start_equity,
+        datadir,
+    )
     return report
+
+
+def _write_display_run(
+    folder: Path,
+    key: str,
+    version: str,
+    start: datetime,
+    end: datetime,
+    at: datetime,
+    trades: Sequence[TradeResult],
+    run: RunOutput,
+    start_equity: float,
+    datadir: Path,
+) -> None:
+    """The in-sample base run for the dashboard. Never raises: the report is finished, and a
+    missing display file must not make a validation look failed."""
+    from trading_system.dashboard.runs import run_document, write_run
+    from trading_system.integrations.freqtrade.replay import btc_days, trade_rows
+
+    try:
+        doc = run_document(
+            kind="validation",
+            strategy=key,
+            version=version,
+            start=start,
+            end=end,
+            trades=trade_rows(trades),
+            start_equity=start_equity,
+            generated_at=at,
+            refused=run.rejected,
+            btc=btc_days(datadir, start, end),
+        )
+        write_run(folder, doc)
+    except Exception as exc:
+        print(json.dumps({"warning": f"no dashboard run file: {type(exc).__name__}"}))
 
 
 # --- command line ---------------------------------------------------------------------------

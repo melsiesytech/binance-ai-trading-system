@@ -51,7 +51,7 @@ Target design. As of Phase 2: the `trading_system` foundation, the Freqtrade dry
 | 8 | **Risk engine** | Deterministic, final authority. Pure functions over an immutable snapshot + config. Returns APPROVED / REJECTED / DEFERRED / REQUIRES_REVIEW with reasons. | `trading_system.risk` |
 | 9 | Execution boundary | `ConductorStrategy` adapter + Freqtrade dry-run. No other code reaches exchange order endpoints. | `trading_system.integrations.freqtrade`, `user_data/strategies/` |
 | 10 | Ledger | Append-only records linking candle → features → regime → evaluation → proposal → risk decision → order/fill → P&L. | `trading_system.persistence` |
-| 11 | Monitoring | FreqUI + structured logs initially; health endpoint; later a read-only ledger API. | `trading_system.monitoring` |
+| 11 | Monitoring | FreqUI, structured logs, health endpoint. The `dashboard` service is a local, read-only page of historical and paper trades (D-04): it reads run files (`reports/runs`), validation reports, Freqtrade's dry-run database and the ledger, and nothing reads its files back into a decision. | `trading_system.monitoring`, `trading_system.dashboard` |
 | 12 | Evaluation | Backtest orchestration, walk-forward, metrics, promotion gates. | `trading_system.backtesting` |
 | 13 | Operations (Phase 7) | Separate `ops` container: scheduler, health checks, send-only Telegram alerts, delisting refresh, Freqtrade DB backup, daily report, governance job (Phase 11; it replaced the drift pause). A `backup` sidecar dumps the ledger; a one-shot `migrate` service applies migrations and the app role. Reads the ledger; writes `ops.*` events and, through the governance job, strategy status changes. | `trading_system.ops`, `docker-compose.yml` |
 

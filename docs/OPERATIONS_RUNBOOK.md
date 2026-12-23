@@ -207,6 +207,7 @@ From Phase 7 the whole system runs as one Docker stack that starts by itself:
 | `freqtrade` | the dry-run bot; starts only after `migrate` succeeded |
 | `ops` | health checks every 5 minutes, Telegram alerts, the daily delisting refresh (00:30 UTC), the Freqtrade database backup (01:00 UTC), the daily report (06:00 Cairo time) and the governance job (hourly, §11) |
 | `backup` | the ledger backup (01:00 UTC) into the `backups` folder |
+| `dashboard` | the page with trades, profit and loss: http://127.0.0.1:8090 (§13) |
 
 **Database logins** (owner decision D-24: the bot can only add and read ledger rows):
 
@@ -561,6 +562,32 @@ docker compose exec ops python -m trading_system governance model-retire --name 
 docker compose run --rm --no-deps --entrypoint python freqtrade -c "import importlib.util; print(importlib.util.find_spec('sklearn') is not None)"
 ```
 **Success looks like:** `True` or `False`; send the line back. Either is acceptable: this system's code never imports it.
+
+## 13. Dashboard
+
+Open **http://127.0.0.1:8090** in your browser. It works on this computer only, needs no login and cannot trade or change anything. It starts with the Docker stack, so it comes back after a restart without the Claude app.
+
+**First start** (after updating the code):
+```powershell
+docker compose build dashboard
+docker compose up -d --no-deps dashboard
+```
+`--no-deps` leaves every other service, and a running download, alone.
+
+**What it shows:**
+- **Historical:** simulated trades on past prices. A run appears by itself after `replay` (below), `validate` (§3) or a screen of a new idea (§10). Trade sizes of a screened idea are worked out for the page, because the screener has no wallet and does not run the risk engine; the page says so.
+- **Paper:** the dry-run bot's own trades. Empty until a strategy is promoted.
+- **Live:** always empty. Live trading is not built.
+
+**Replay the past again**, for the whole bot and for each strategy alone (needs the data of §2 and one earlier `validate`; it runs four backtests one after another, so not while a large download or another backtest runs):
+```powershell
+docker compose run --rm -v "${PWD}\reports:/freqtrade/reports" --entrypoint python freqtrade -m trading_system replay --datadir /freqtrade/user_data/data/binance
+```
+**Success looks like:** one JSON line per run with `trades` and `net`; the runs are on the page within a minute. `--strategy trend-pullback` runs one strategy, `--from` and `--to` (YYYYMMDD) choose the days. It stops where the holdout window starts and refuses to go past it. It registers no trial and is not evidence for the gate.
+
+**If the page does not open:** `docker compose ps dashboard`, then `docker compose logs dashboard`. A red bar on the page names a source that could not be read.
+
+The run files are in `reports\runs`. Deleting one only removes it from the page.
 
 ## Safety notes
 
