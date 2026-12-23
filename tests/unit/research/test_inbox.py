@@ -918,6 +918,7 @@ def test_cli_pull_with_unset_token_fails_closed(
     run_migrations(url)
     monkeypatch.setenv("DATABASE_URL", url)
     monkeypatch.delenv("INBOX_GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(inbox, "_TOKENS", {})  # no token kept from an earlier read
     monkeypatch.chdir(tmp_path)
     called: list[Any] = []
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: called.append(a))

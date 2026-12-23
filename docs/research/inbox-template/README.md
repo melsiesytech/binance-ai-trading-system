@@ -15,7 +15,12 @@ results/inbox-<date>[-n].json|md              one report per runner pass
 and a cumulative library of every hypothesis judged, with its status, reasons, family and
 the screener's recorded summary of each variant. Read it; do not write to it. It is never
 read as hypotheses; its files are still checked for type (only `.md` / `.json`, UTF-8, no
-symlinks) but do not count toward `max_files` and may be larger than `max_file_bytes`.
+symlinks) but do not count toward `max_files` and may be larger than `max_file_bytes`
+(up to 16 MiB each, at most 2000 files).
+In `library.json` a hypothesis's variants are its own trials (`"link": "exact"`); `"link":
+"key_family_fallback"` marks the rare record whose per-pass report is missing, whose list may
+include another spec of the same key. A long library summarises its oldest variant lists
+(`variants_omitted`); the per-pass reports keep the detail.
 Screener summaries are research only, not evidence of profit.
 
 A folder name must match `^[a-z0-9][a-z0-9._-]{0,79}$`; another folder is rejected on its

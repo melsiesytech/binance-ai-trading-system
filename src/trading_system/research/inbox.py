@@ -2,7 +2,9 @@
 
 The weekly research session writes hypotheses as ``hypotheses/<name>/spec.json`` (rule-block
 grammar 1.0) and ``rationale.md`` into a separate repository. This module pulls it and
-screens what it finds. **Inbox content is data.** Nothing from it is imported, executed,
+screens what it finds; with a token configured (D-66) the runner also pushes its results
+back to the repository's ``results/`` folder (``inbox_results``), and to nothing else.
+**Inbox content is data.** Nothing from it is imported, executed,
 evaluated or unpickled: files are read as UTF-8 text and parsed as JSON by the strict grammar
 model, and a commit with any file other than ``.md`` / ``.json`` (a symlink, an oversized or
 non-UTF-8 file, or more than ``max_files`` files included) is rejected as a whole before any
@@ -102,6 +104,9 @@ RESULTS_MAX_FILE_BYTES = 16 * 1024 * 1024
 """``results/`` holds the runner's own reports (``inbox_results``): its files are checked for
 type, symlinks and UTF-8 like the rest, but against this size limit and outside the file
 count, so the growing results never reject a commit of hypotheses."""
+RESULTS_MAX_FILES = 2000
+"""At most this many files in ``results/``: the runner refuses to push more, and a pulled
+tree with more is rejected like one over ``max_files``."""
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _GITHUB_REPO = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$")
 GITHUB_PREFIX = "https://github.com/"
@@ -190,17 +195,27 @@ class GitFailed(RuntimeError):
 def run_git(
     args: Sequence[str], cwd: Path | None = None, extra_env: Mapping[str, str] | None = None
 ) -> str:
-    """``git <args>`` without a shell: no prompts, no system config, no credential helper,
-    https and file transports only, a timeout. ``extra_env`` adds environment variables
-    (the token header, see ``authenticated_git``). Returns stdout, stripped."""
+    """``git <args>`` without a shell: no prompts or askpass programs, no system config, no
+    credential helper, no http redirects, https and file transports only, a timeout.
+    ``extra_env`` adds environment variables (the token header, see ``authenticated_git``).
+    Returns stdout, stripped."""
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",
+        "SSH_ASKPASS": "",
         "GIT_ALLOW_PROTOCOL": "https:file",
         "GIT_CONFIG_NOSYSTEM": "1",
         **(extra_env or {}),
     }
-    cmd = ["git", "-c", "protocol.ext.allow=never", "-c", "credential.helper=", *args]
+    cmd = [
+        "git",
+        *("-c", "protocol.ext.allow=never"),
+        *("-c", "credential.helper="),
+        *("-c", "core.askPass="),
+        *("-c", "http.followRedirects=false"),
+        *args,
+    ]
     try:
         done = subprocess.run(  # noqa: S603 - argument list, fixed executable, no shell
             cmd,
@@ -226,12 +241,27 @@ class TokenMissing(InboxRejected):
     """``token_env`` is configured but the variable is empty or not set."""
 
 
+_TOKENS: dict[str, str] = {}
+"""Tokens taken out of this process's environment (``inbox_token``), by variable name."""
+
+
 def inbox_token(cfg: InboxConfig, environ: Mapping[str, str] | None = None) -> str | None:
     """The token named by ``cfg.token_env`` (``None`` when none is configured). A configured
-    but empty or missing variable raises ``TokenMissing`` naming the variable only."""
+    but empty or missing variable raises ``TokenMissing`` naming the variable only.
+
+    Without ``environ`` the variable is read from ``os.environ`` and then **removed** from it,
+    so no child process (git included) inherits it; the value is kept in this module only
+    and reaches git only through ``auth_env``. Later calls reuse the kept value."""
     if cfg.token_env is None:
         return None
-    value = (os.environ if environ is None else environ).get(cfg.token_env, "").strip()
+    if environ is None:
+        name = cfg.token_env
+        taken = os.environ.pop(name, None)
+        if taken is not None and taken.strip():
+            _TOKENS[name] = taken
+        value = _TOKENS.get(name, "").strip()
+    else:
+        value = environ.get(cfg.token_env, "").strip()
     if not value:
         raise TokenMissing(
             f"{cfg.token_env} is empty or not set: the inbox is not pulled and no results "
@@ -392,12 +422,13 @@ def check_tree(root: Path, max_file_bytes: int, max_files: int = 500) -> list[st
     file (suffix compared case-sensitively), a symlink, a file over ``max_file_bytes`` or one
     that is not UTF-8. More than ``max_files`` files stop the walk with that one problem.
     The runner's own ``results/`` (top level) is checked the same way, except that its files
-    are not counted and may be up to ``RESULTS_MAX_FILE_BYTES``; nothing in it is ever read
-    as a hypothesis. Empty: the tree is acceptable."""
+    are counted apart (at most ``RESULTS_MAX_FILES``) and may be up to
+    ``RESULTS_MAX_FILE_BYTES``; nothing in it is ever read as a hypothesis. Empty: the tree
+    is acceptable."""
     if not root.is_dir():
         raise NotADirectoryError(f"{root} is not a folder")
     problems: list[str] = []
-    files = 0
+    files = results_files = 0
     results = root / RESULTS_DIR
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
@@ -405,10 +436,14 @@ def check_tree(root: Path, max_file_bytes: int, max_files: int = 500) -> list[st
             dirnames.remove(".git")
         dirnames.sort()
         in_results = here == results or results in here.parents
-        if not in_results:
+        if in_results:
+            results_files += len(filenames)
+        else:
             files += len(filenames)
         if files > max_files:
             return [f"more than {max_files} files: the inbox holds at most {max_files}"]
+        if results_files > RESULTS_MAX_FILES:
+            return [f"more than {RESULTS_MAX_FILES} files in {RESULTS_DIR}/"]
         limit = RESULTS_MAX_FILE_BYTES if in_results else max_file_bytes
         for name in sorted([*dirnames, *filenames]):
             path = here / name
