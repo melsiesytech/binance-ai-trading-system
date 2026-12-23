@@ -339,6 +339,30 @@ def test_archive_update_listing_failure_is_critical(env: Env) -> None:
     assert alert.level == "critical" and "listing" in alert.text
 
 
+def test_failed_listing_is_logged_and_asks_for_a_retry(env: Env) -> None:
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        result = env.jobs()["archive_update"].run(NOW)
+    assert result.retry_soon and not result.retry_next_tick
+    assert [e["event"] for e in logs] == ["archive_listing_started", "archive_listing_failed"]
+    assert logs[-1]["interval"] == "1h" and logs[-1]["error"] and logs[-1]["log_level"] == "warning"
+
+
+def test_failed_listing_alerts_once_per_repeat_window_until_it_works_again(env: Env) -> None:
+    job = env.jobs()["archive_update"]
+    half_hour = timedelta(minutes=30)
+    assert len(job.run(NOW).alerts) == 1
+    assert not job.run(NOW + half_hour).alerts
+    assert len(job.run(NOW + env.ops_cfg.alert_repeat).alerts) == 1
+    listings = dict(env.fetch.responses)
+    _month(env.fetch, "AAAUSDT", "1h", "2024-01")
+    works = job.run(NOW + env.ops_cfg.alert_repeat + half_hour)
+    assert works.ok and not works.retry_soon
+    env.fetch.responses = listings
+    assert len(job.run(NOW + env.ops_cfg.alert_repeat + 2 * half_hour).alerts) == 1
+
+
 def test_archive_update_stops_at_the_budget(env: Env) -> None:
     _month(env.fetch, "AAAUSDT", "1h", "2024-01")
     md = env.ops_cfg.marketdata.model_copy(update={"budget_bytes": 10})
@@ -464,7 +488,11 @@ def test_archive_update_logs_progress(env: Env) -> None:
     with capture_logs() as logs:
         env.jobs()["archive_update"].run(NOW)
     events = [(e["event"], e["interval"]) for e in logs]
-    assert events == [("archive_sync_started", "1h"), ("archive_sync_finished", "1h")]
+    assert events == [
+        ("archive_listing_started", "1h"),
+        ("archive_sync_started", "1h"),
+        ("archive_sync_finished", "1h"),
+    ]
     assert logs[-1]["downloaded"] == 1 and logs[-1]["symbols"] == 1
 
 
