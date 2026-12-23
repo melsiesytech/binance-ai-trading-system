@@ -157,6 +157,30 @@ def test_metrics_evaluated_cheap_first(tmp_path: Path) -> None:
     assert calls == []  # the expensive stop distances were never computed
 
 
+def test_selection_never_opens_the_whole_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One view over every stored file needs more than 2 GB at full archive size: selection,
+    readiness and backfill must read symbol by symbol."""
+    store = ResearchStore(tmp_path)
+    for i in range(3):
+        put_hourly(store, _sym(i), START, AS_OF, quote_volume=QV)
+    opened: list[list[str]] = []
+    real = ResearchStore._open
+
+    def spy(self: ResearchStore, as_of: datetime, files: dict[str, list[str]], macro: bool) -> Any:
+        opened.append([f for name, fs in files.items() if name == "klines_1h" for f in fs])
+        return real(self, as_of, files, macro)
+
+    monkeypatch.setattr(ResearchStore, "_open", spy)
+    assert candidates(store, AS_OF) == [_sym(i) for i in range(3)]
+    archive_ready(store, AS_OF)
+    sel = select_universe(store, AS_OF, _cfg(), _stops())
+    assert backfill(store, _cfg(), _stops(), WEEK, WEEK)[0].sha256 == sel.sha256
+    assert opened, "nothing was read"
+    assert all(len({Path(f).parts[-3] for f in fs}) <= 1 for fs in opened)
+
+
 def test_candidates_need_recent_candles(tmp_path: Path) -> None:
     store = ResearchStore(tmp_path)
     _eligible(store, "OLDUSDT", end=AS_OF - timedelta(days=8))

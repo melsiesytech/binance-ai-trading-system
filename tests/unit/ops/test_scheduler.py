@@ -245,3 +245,29 @@ def test_busy_job_is_retried_next_tick_and_not_recorded(ledger: Ledger) -> None:
     s.tick(t + 2 * MIN)
     s.tick(t + 3 * MIN)
     assert runs["daily"] == [t, t + MIN, t + 2 * MIN] and runs["every"] == runs["daily"]
+
+
+def test_interval_job_that_asks_for_a_retry_runs_again_after_retry_after(ledger: Ledger) -> None:
+    runs: list[datetime] = []
+
+    def job(now: datetime) -> JobResult:
+        runs.append(now)
+        return JobResult(len(runs) > 1, "x", retry_soon=len(runs) == 1)
+
+    s = Scheduler([Job("sync", Every(timedelta(hours=6)), job)], ledger, notify=lambda a: None)
+    run(s, T0, T0 + timedelta(hours=6, minutes=29))
+    assert runs == [T0, T0 + timedelta(minutes=30)]  # then back to the 6 h interval
+    s.tick(T0 + timedelta(hours=6, minutes=30))
+    assert len(runs) == 3
+
+
+def test_failed_interval_job_that_does_not_ask_waits_for_its_interval(ledger: Ledger) -> None:
+    runs: list[datetime] = []
+
+    def job(now: datetime) -> JobResult:
+        runs.append(now)
+        return JobResult(False, "x")
+
+    s = Scheduler([Job("sync", Every(timedelta(hours=6)), job)], ledger, notify=lambda a: None)
+    run(s, T0, T0 + timedelta(hours=5))
+    assert runs == [T0]

@@ -4,7 +4,8 @@ Daily jobs record each run as an ``ops.job.<name>`` system event, so a restart n
 one twice, and after a gap (a sleeping PC) an overdue job runs once, not once per missed
 day. Interval jobs keep their last run in memory. A failed daily job (it raised or
 reported not ok) is alerted and retried every ``retry_after`` until it succeeds; a job that
-reports ``retry_next_tick`` (busy) is logged, not recorded, and runs again next tick. The loop
+reports ``retry_next_tick`` (busy) is logged, not recorded, and runs again next tick; an
+interval job that reports ``retry_soon`` runs again after ``retry_after``. The loop
 never stops on a job error, and never on a ledger error either: while the ledger is down,
 daily jobs wait (their last run is unknown) and interval jobs such as health keep running,
 so the owner is told the database is down."""
@@ -36,6 +37,9 @@ class JobResult:
     retry_next_tick: bool = False
     """The job could not start (a research job found the store lock held): it is logged,
     not recorded as run, and runs again on the next tick."""
+    retry_soon: bool = False
+    """The run could not do its work for a passing reason (the network): an interval job runs
+    again after the scheduler's ``retry_after`` instead of its whole interval."""
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,7 @@ class Scheduler:
         self._retry = retry_after
         self._detect_resume = detect_resume  # off where one job may outlast several ticks
         self._memory: dict[str, datetime] = {}
+        self._retry_soon: set[str] = set()
         self._last_tick: datetime | None = None
 
     def _record(self, event: SystemEvent) -> None:
@@ -72,7 +77,10 @@ class Scheduler:
 
     def _due(self, job: Job, now: datetime) -> bool:
         if not isinstance(job.schedule, Daily):
-            return job.schedule.due(now, self._memory.get(job.name))
+            last = self._memory.get(job.name)
+            if last is not None and job.name in self._retry_soon and now - last >= self._retry:
+                return True
+            return job.schedule.due(now, last)
         try:
             ev = self._ledger.latest_event([f"ops.job.{job.name}"])
         except Exception:
@@ -131,6 +139,10 @@ class Scheduler:
                 )
             else:
                 self._memory[job.name] = now
+                if result.retry_soon:
+                    self._retry_soon.add(job.name)
+                else:
+                    self._retry_soon.discard(job.name)
             for alert in result.alerts:
                 self._notify(alert)
         return results
