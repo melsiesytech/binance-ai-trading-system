@@ -67,6 +67,18 @@ def test_sync_verify_report(world: ArchiveWorld, tmp_path: Path, capsys: Any) ->
     assert json.loads(Path(out["report"]).read_text())[0]["delisted"] is False
 
 
+def test_sync_progress_goes_to_stderr_not_into_the_json(
+    world: ArchiveWorld, tmp_path: Path, capsys: Any
+) -> None:
+    _add(world)
+    argv = ["research", "data", "sync", "--interval", "1h", "--root", str(tmp_path)]
+    assert cli.main(argv) == 0
+    got = capsys.readouterr()
+    assert json.loads(got.out)["downloaded"] == 1
+    events = [json.loads(line)["event"] for line in got.err.splitlines()]
+    assert events == ["archive_sync_started", "archive_sync_finished"]
+
+
 def test_checksum_refusal_exits_1(world: ArchiveWorld, tmp_path: Path, capsys: Any) -> None:
     url = _add(world, checksum=b"0" * 64 + b"  BTCUSDT-1h-2024-01.zip\n")
     code, out = _run(capsys, "sync", "--interval", "1h", "--root", str(tmp_path))

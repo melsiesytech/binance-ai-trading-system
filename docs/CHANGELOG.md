@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-23 — Faster archive download (branch `feat/parallel-archive-sync`, not merged)
+- **Verified fact (code and tests).** The archive sync (service job and `research data sync`) lists and downloads up to 8 files at once (`DOWNLOAD_WORKERS`, `sync_symbols`). Checksum verification, the disk budget check, Parquet writes and the manifest are unchanged and still run one file at a time, in the same order as before; finished files are skipped, refused files are still recorded and reported, and the store lock is held for the whole pass.
+- **Verified fact (code and tests).** Progress in the log: `archive_sync_started`, `archive_sync_progress` at most once a minute, `archive_sync_finished`, each with symbols done, files stored, refused and errors. The manual command writes them to stderr; its JSON summary on stdout is unchanged.
+- Verified fact (measured 2026-12-23 in a cloud container, real 1h archive files read from the S3 endpoint, two runs of about 35 s each): 31 and 31 files a minute with 1 worker, 295 and 152 with 8. Peak memory of the process: 182 MB with 1 worker, 217 MB with 8 (1h files); 389 MB with 8 (1m files). Not measured on the owner's PC.
+- Verified fact (listed 2026-12-23): the first 1h pass is 732 symbols and about 39,300 files (27,716 monthly, 11,633 daily).
+- No change to the archive scope, the budget, schedules, risk limits, strategy statuses or `dry_run`.
+
 ## 2026-12-23 — Months with an outage candle are stored (branch `fix/odd-close-times`, not merged)
 - **Verified fact (archive files, 2026-12-23).** 14 months of BTC and ETH 1h files between 2017-09 and 2023-03 hold a candle whose close time is not open + interval, and so did 116 of 117 files of 60 other random symbols in those months. The whole file was refused, so March 2023 and the others were missing for nearly every pair. Each file has one or two such candles; February 2018 also has 43 candles off the hourly grid.
 - **Owner decision (2026-12-23, D-98), implemented in code and tests.** Such a file is now stored. A candle that closed early is kept, known at the end of its period; one that closed late, closed before its open, or does not open on the interval grid is left out and is a gap. A file with more than 2 odd closes, or with no usable candle, is still refused.
