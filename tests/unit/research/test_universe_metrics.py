@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -9,6 +10,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from trading_system.research.config import UniverseConfig, load_research_data_config
 from trading_system.research.universe.metrics import (
@@ -33,8 +35,13 @@ AS_OF = datetime(2025, 6, 2, tzinfo=UTC)  # a Monday, 00:00 UTC
 H = timedelta(hours=1)
 
 
-def _cfg() -> UniverseConfig:
+def _shipped() -> UniverseConfig:
     return load_research_data_config(ROOT / "config" / "research" / "data.yaml").universe
+
+
+def _cfg() -> UniverseConfig:
+    """The shipped values with a 10% cost cap, so the cost criterion stays tested (D-99)."""
+    return _shipped().model_copy(update={"max_cost_to_stop": Decimal("0.10")})
 
 
 def _k1h(
@@ -222,9 +229,27 @@ def test_cost_rule_exact() -> None:
 
 
 def test_cost_limit_is_configurable() -> None:
-    cfg = _cfg().model_copy(update={"max_cost_to_stop": _cfg().max_cost_to_stop * 2})
+    cfg = _cfg().model_copy(update={"max_cost_to_stop": Decimal("0.20")})
     cost = round_trip_cost(0.0002, cfg)
     assert eligibility(_metrics(cost=cost, stop_distance=0.0319), cfg) == []
+
+
+def test_without_a_cost_cap_cost_excludes_no_pair_but_is_measured() -> None:
+    cfg = _shipped()
+    assert eligibility(_metrics(cost=0.02, stop_distance=0.01, cost_to_stop=2.0), cfg) == []
+    assert eligibility(_metrics(cost=None, stop_distance=None, cost_to_stop=None), cfg) == []
+    assert eligibility(_metrics(listed_days=364), cfg) == ["listing_age"]
+    k = _k1h(AS_OF - timedelta(days=400), 24 * 400, quote_volume=1e6)
+    m = pair_metrics("ABCUSDT", k, AS_OF, cfg, _constant_stops(0.01))
+    assert eligibility(m, cfg) == []
+    assert m.cost_to_stop is not None and m.cost_to_stop > 0.10
+
+
+def test_cost_cap_must_be_written_out() -> None:
+    values = _shipped().model_dump()
+    del values["max_cost_to_stop"]
+    with pytest.raises(ValidationError):
+        UniverseConfig(**values)
 
 
 # --- data quality -----------------------------------------------------------------------
@@ -368,12 +393,12 @@ def test_eligible_pair_has_no_reasons() -> None:
 
 
 def test_universe_config_values() -> None:
-    cfg = _cfg()
+    cfg = _shipped()
     assert cfg.size == 30
     assert cfg.min_median_daily_quote_volume_usdt == 20_000_000
     assert cfg.min_listed_days == 365 and cfg.relist_gap_days == 30
     assert str(cfg.fee_per_side) == "0.001" and str(cfg.slippage_per_side) == "0.0005"
-    assert str(cfg.max_cost_to_stop) == "0.10"
+    assert cfg.max_cost_to_stop is None  # no cost cap (D-99)
     assert str(cfg.max_missing_share) == "0.001" and cfg.max_gap_hours == 6
     assert cfg.history_from.isoformat() == "2023-01-02"
 

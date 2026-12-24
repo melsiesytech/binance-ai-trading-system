@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -44,8 +45,13 @@ QV = 1e6  # hourly quote volume: 24M USDT a day, above the 20M threshold
 TAGGED_AT = 1704067200000  # 2024-01-01 00:00 UTC in ms
 
 
-def _cfg() -> UniverseConfig:
+def _shipped() -> UniverseConfig:
     return load_research_data_config(ROOT / "config" / "research" / "data.yaml").universe
+
+
+def _cfg() -> UniverseConfig:
+    """The shipped values with a 10% cost cap, so the cost criterion stays tested (D-99)."""
+    return _shipped().model_copy(update={"max_cost_to_stop": Decimal("0.10")})
 
 
 def _stops(value: float = 0.05) -> StopFn:

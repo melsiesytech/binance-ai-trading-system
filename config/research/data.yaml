@@ -13,7 +13,7 @@ universe:                       # spec 6.1 values; provisional
   relist_gap_days: 30           # plan's call: listing age restarts after a gap this long
   fee_per_side: "0.001"
   slippage_per_side: "0.0005"   # = config/intelligence/research.yaml est_slippage
-  max_cost_to_stop: "0.10"
+  max_cost_to_stop: null        # D-99: no cost cap on the list; every test trade pays its costs
   stop_window_days: 365
   spread_window_days: 30
   max_missing_share: "0.001"

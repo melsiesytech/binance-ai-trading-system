@@ -10,6 +10,12 @@
 - **Recommendation (session instructions).** `docs/research/WEEKLY_RESEARCH_SESSION.md` now has the session read `results/` and `history/`, drop hypotheses with no positive variant after costs, refine a promising one only with a stated mechanism (at most two refinements per family and session, since each adds trials the signed gate deflates by), and keep at least half of each session's folders new families. Planned schedule: twice a week.
 - **Verified fact (scope).** Screener figures in the results are research only, not evidence of profit. No change to risk limits, strategy statuses, the gate or `dry_run`; no exchange key.
 
+## 2026-12-24 — No cost cap when choosing the coins to test (branch `fix/universe-cost-rule`, not merged)
+- **Owner decision (2026-12-24, D-99, replaces D-54):** trading cost no longer excludes a pair from the weekly research lists. `max_cost_to_stop` is `null` in `config/research/data.yaml`; it must be written out, and a number switches the rule back on.
+- **Verified fact (measured on real 1h candles, 18 large pairs, 2023-01-02 to 2025-12-15):** with the 10% rule no pair-week passed, so the stored lists would have been empty for good.
+- Cost and the cost-to-stop ratio are still measured and reported. Volume, listing age, data quality and the top 30 by volume are unchanged.
+- No change to simulated trade costs, risk limits, gate or governance values, signatures, strategy statuses, the trading allowlist or `dry_run`.
+
 ## 2026-12-23 — Local dashboard of trades, profit and loss (branch `feat/trading-dashboard`, not merged)
 - **Owner request (2026-12-23):** a platform that shows trades, profit and loss, starting with historical data (D-04).
 - **Verified fact (code and tests).** New `dashboard` service (`trading_system.dashboard`, standard-library HTTP server) at 127.0.0.1:8090: balance over time, profit and loss by month, coin and strategy, every trade, and tabs that keep historical, paper and live apart. GET only, read-only mounts, no `.env`, read-only ledger transactions. `dashboard snapshot` writes the same page as one file.

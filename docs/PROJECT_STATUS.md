@@ -117,7 +117,7 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Verified fact (tests):** archive parsing (ms and us timestamps), checksum refusal, store `known_at` views, universe rules (relisting, not padded, waits for archive), capture (no forward fill, silent pairs, uptime), disk budget, macro calendar from 2023, the import boundary and the runbook command lines.
 - **Not verified here:** real downloads from data.binance.vision and the live websocket (the sandbox has no access); capture throughput at 30 pairs and uptime on the owner's PC; Docker behaviour of the new services.
 - **Gate:** still unsigned (D-42 pending owner); promotion stays closed. Phase 9 does not change any strategy status, risk limit or `dry_run`.
-- **Open questions:** D-55 (capture throughput). D-54 was decided by the owner on 2026-12-14: keep the 10% cost rule, accept fewer than 30 pairs.
+- **Open questions:** D-55 (capture throughput). D-54 was decided by the owner on 2026-12-14: keep the 10% cost rule, accept fewer than 30 pairs. Replaced on 2026-12-24 by D-99: no cost cap.
 
 ## Phase 10 implementation status (2026-12-21, branch feat/phase-10-research-engine, not merged)
 - **Verified fact (tests in the build environment):** state features are causal; blocks reproduce the old strategy signals; grammar and screener rules; trials; parity on fixed synthetic data for the three baselines; gate item 6; inbox handling; the import boundaries and a simulated trading image.

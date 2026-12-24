@@ -48,7 +48,8 @@ class UniverseConfig(_Strict):
     relist_gap_days: int = Field(gt=0)
     fee_per_side: Decimal = Field(ge=0, lt=1)
     slippage_per_side: Decimal = Field(ge=0, lt=1)
-    max_cost_to_stop: Decimal = Field(gt=0)
+    max_cost_to_stop: Decimal | None = Field(gt=0)
+    """None (written out as ``null``): cost is measured and reported but excludes no pair."""
     stop_window_days: int = Field(gt=0)
     spread_window_days: int = Field(gt=0)
     max_missing_share: Decimal = Field(ge=0, lt=1)

@@ -215,7 +215,8 @@ def eligibility(
 ) -> list[str]:
     """Failed criteria among ``criteria``, in a fixed order; an empty list means eligible. A
     criterion whose inputs are missing is not passed: it adds ``insufficient_data`` (fail
-    closed). This is the only place a criterion is decided."""
+    closed). The cost criterion is off, missing inputs included, while ``max_cost_to_stop`` is
+    None. This is the only place a criterion is decided."""
     reasons: list[str] = []
     insufficient = False
     if "volume" in criteria:
@@ -228,7 +229,7 @@ def eligibility(
             insufficient = True
         elif m.listed_days < cfg.min_listed_days:
             reasons.append("listing_age")
-    if "cost" in criteria:
+    if "cost" in criteria and cfg.max_cost_to_stop is not None:
         if m.cost is None or m.stop_distance is None or m.stop_distance <= 0:
             insufficient = True
         elif _dec(m.cost) > cfg.max_cost_to_stop * _dec(m.stop_distance):
