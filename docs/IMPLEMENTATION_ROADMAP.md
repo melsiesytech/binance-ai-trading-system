@@ -6,7 +6,7 @@
 |---|---|---|
 | 0 | Audit and architecture | Deliverables reviewed; ADR-0001 accepted ✅ |
 | 1 | Engineering foundation | `uv` env, pyproject, ruff/mypy/pytest green in CI, config validation, structured logging, Alembic baseline, Docker image on Freqtrade 2026.11 |
-| 2 | Freqtrade foundation | Dry-run config (spot, no keys, max_open_trades 1, 100 USDT), static allowlist, data download, a no-op `ConductorStrategy` loads, a backtest runs, dry-run starts on owner's machine |
+| 2 | Freqtrade foundation | Dry-run config (spot, no keys, max_open_trades 1); configurable paper starting balance mirrors the owner's intended test capital. Trading eligibility requires wallet equity ≥ 100 USDT equivalent; position sizing uses full current equity, not a fixed 100 USDT cap. Static allowlist, data download, a no-op `ConductorStrategy` loads, a backtest runs, dry-run starts on owner's machine |
 | 3 | Domain and ledger | Pydantic models + SQLAlchemy tables + migrations for the core models; integrity tests |
 | 4 | Risk engine | All checks, sizing, breakers, emergency stop, audit; 100% branch coverage on `risk/`; fail-closed adapter tests |
 | 5 | First end-to-end simulation | Data quality → features → rule regime → 3 baseline strategies → selection → ranking → risk → dry-run → ledger; first full validation report |
