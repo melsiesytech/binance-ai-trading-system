@@ -1,6 +1,6 @@
 # Portfolio Management Specification
 
-**Status:** Proposed. Owner decisions: one wallet, one open trade at a time, paper wallet 100 USDT.
+**Status:** Proposed. Owner decisions: one wallet, one open trade at a time, minimum 100 USDT-equivalent wallet equity to enable trading; the full actual wallet equity is trading capital and the basis for percentage-based sizing/risk (not a fixed 100 USDT wallet).
 
 ## Responsibilities
 
