@@ -18,7 +18,8 @@ The following remain unchanged:
 
 - Binance Spot only; no futures, margin, borrowing or leverage.
 - One Freqtrade bot, one Conductor adapter, one wallet and at most one open trade.
-- Paper wallet: 100 USDT.
+- Minimum capital threshold to enable trading: 100 USDT equivalent. Below this threshold, the system must not start opening trades.
+- Trading capital is the full current wallet equity/balance, not a fixed 100 USDT allocation. All percentage-based risk limits and position sizing are calculated from the actual current wallet equity, subject to the existing approved caps and available balance. If wallet equity changes, the risk budget changes proportionally; the 100 USDT threshold is only an eligibility floor, not a sizing cap.
 - Dry-run only; no live exchange credentials or live order path.
 - Risk per trade: 0.25% of equity.
 - Daily loss limit: 0.75% of equity, subject to the existing signed risk configuration and owner-approved recalibration before any change.
