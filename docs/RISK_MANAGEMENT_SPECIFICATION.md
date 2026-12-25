@@ -37,7 +37,7 @@ Values are **simulation-only provisional defaults** unless marked as an owner de
 | Drawdown breaker | 5.0% | Provisional | `(peak equity − current equity) ÷ peak equity`; trips to REQUIRES_REVIEW, manual reset only |
 | Max allocation per asset | 25% | Provisional | position notional ÷ equity |
 | Max total deployed exposure | 50% | Provisional | sum of open notionals ÷ equity |
-| Paper wallet | 100 USDT | Owner intent 2026-12-11 (willing to top up to $100) | — |
+| Minimum capital eligibility threshold | 100 USDT equivalent | Owner clarification 2026-12-25 | No new entries while current wallet equity is below this threshold; this is not a fixed wallet size or a cap on trading capital |
 | Spread limit | 0.15% | Provisional | `(ask − bid) ÷ mid` |
 | Slippage limit | 0.1% | **Owner decision 2026-12-11** (provisional value) | estimated slippage of the entry |
 | Round-trip fee assumption | 0.2% | Provisional | added to the stop distance in sizing |

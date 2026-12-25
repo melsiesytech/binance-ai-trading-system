@@ -12,7 +12,7 @@ An independently running, modular Binance **Spot** system. Freqtrade is the trad
 |---|---|
 | Integration model A (single bot + conductor adapter) | Owner, 2026-12-11 |
 | One wallet, **one open trade at a time** | Owner, 2026-12-11 |
-| Paper wallet **100 USDT** (owner will top up the ~3,000 EGP account to ~$100) | Owner, 2026-12-11 |
+| Minimum wallet capital to enable trading: **100 USDT equivalent**; below this, no new entries. The full actual wallet equity is the trading capital and the basis for percentage risk/sizing (not a fixed 100 USDT wallet cap). | Owner clarification, 2026-12-25 |
 | Goal: slow, steady, capital-preserving growth; prefer no trade over a doubtful trade | Owner, 2026-12-11 |
 | Both technical **and fundamental** analysis must be included | Owner, 2026-12-11 |
 | Holding period hours to days; 1h decision candles, 4h and 1d context | Owner delegated; Claude Code recommendation |
@@ -149,3 +149,18 @@ Idempotent proposal keys; fail closed on stale data, missing candles, inconsiste
 3. `freqtrade` (`PipelineProposalSource`, dry-run only) reads the `ACTIVE` model, checks the artefact's sha256 on every use and may veto the winning candidate before the risk engine; it records `model.filter` events.
 
 **Boundaries (verified fact, tests).** `lightgbm` is imported only under `research.ml` and is in the `research` extra only; only `research` and `__main__.py` import `research.ml`; the trading-image check refuses `lightgbm`, `xgboost`, `catboost` and `torch`. **Recommendation (D-93):** artefacts are data (canonical JSON), never pickle or code.
+
+
+## Multi-agent operations, telemetry and pre-trade integrity (Version 1.3)
+
+The approved design direction for the three borrowed capabilities—specialized agent roles, read-only operational telemetry, and block-only pre-trade asset/market-integrity screening—is specified in [Multi-Agent Operations Specification](MULTI_AGENT_OPERATIONS_SPECIFICATION.md).
+
+This is an extension of the existing architecture:
+- Conductor schedules logical workers; it remains the only orchestrator.
+- Freqtrade remains the only execution framework and the single-bot/single-wallet/single-position model is unchanged.
+- The existing dashboard is extended; it remains localhost-only, GET-only and read-only.
+- Integrity checks extend existing data-quality and fundamentals context. They may veto but never originate, rank upward or size trades.
+- The deterministic Risk Engine remains the final authority.
+- Research, paper and live boundaries, signed evidence governance and owner approval requirements remain unchanged.
+
+All capabilities in the Version 1.3 specification are proposed until their implementation and acceptance tests are merged.
