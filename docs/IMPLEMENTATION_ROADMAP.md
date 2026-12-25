@@ -34,3 +34,19 @@
 ## Testing strategy
 
 Unit tests per module; property tests for risk maths; contract tests pinning Freqtrade behaviour; integration test of the full simulated flow on a fixed historical fixture; regression snapshots of key calculations; security tests (no secrets in logs, unsafe config rejected, force-entry disabled, API bound to localhost). A component is complete only when its acceptance tests pass.
+
+
+## Version 1.3 — Multi-agent operations, telemetry and pre-trade integrity
+
+See [Multi-Agent Operations Specification](MULTI_AGENT_OPERATIONS_SPECIFICATION.md). This work is an extension to existing modules, not a parallel trading system.
+
+| Work item | Scope | Exit criteria |
+|---|---|---|
+| 1.3.1 | Audit current agent, fundamentals, monitoring, dashboard and ledger capabilities | File/module mapping; no duplicate service or database |
+| 1.3.2 | Agent message contracts and permission boundaries | Schema, idempotency, timeout and forbidden-action tests pass |
+| 1.3.3 | Block-only pre-trade integrity assessment | PASS/BLOCK/UNKNOWN, provenance, known_at and fail-closed tests pass; cannot increase score |
+| 1.3.4 | Read-only operational telemetry | Dashboard values reconcile to ledger/Freqtrade; GET-only, localhost-only and read-only tests pass |
+| 1.3.5 | Conductor orchestration | Agent failures/timeouts cannot create entries; existing Risk Engine remains final |
+| 1.3.6 | End-to-end acceptance | Existing suite plus new security/contract/integration tests pass; owner-machine public-data dry-run verified |
+
+Version 1.3 does not authorize live trading or change signed risk/evidence configuration.
