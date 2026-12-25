@@ -12,7 +12,7 @@ An independently running, modular Binance **Spot** system. Freqtrade is the trad
 |---|---|
 | Integration model A (single bot + conductor adapter) | Owner, 2026-12-11 |
 | One wallet, **one open trade at a time** | Owner, 2026-12-11 |
-| Paper wallet **100 USDT** (owner will top up the ~3,000 EGP account to ~$100) | Owner, 2026-12-11 |
+| Minimum wallet capital to enable trading: **100 USDT equivalent**; below this, no new entries. The full actual wallet equity is the trading capital and the basis for percentage risk/sizing (not a fixed 100 USDT wallet cap). | Owner clarification, 2026-12-25 |
 | Goal: slow, steady, capital-preserving growth; prefer no trade over a doubtful trade | Owner, 2026-12-11 |
 | Both technical **and fundamental** analysis must be included | Owner, 2026-12-11 |
 | Holding period hours to days; 1h decision candles, 4h and 1d context | Owner delegated; Claude Code recommendation |
