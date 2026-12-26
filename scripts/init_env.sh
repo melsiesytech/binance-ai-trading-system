@@ -12,6 +12,8 @@ EXAMPLE="$ROOT/.env.example"
 ENV_FILE="$ROOT/.env"
 [ -f "$EXAMPLE" ] || { echo ".env.example not found in $ROOT" >&2; exit 1; }
 
+# INBOX_GITHUB_TOKEN (D-66) is known but not a secret to generate: it stays empty until the
+# owner pastes the GitHub token, so it is deliberately absent from this list (length 0).
 secret_length() {
   case "$1" in
     POSTGRES_PASSWORD | POSTGRES_APP_PASSWORD | FREQTRADE__API_SERVER__PASSWORD) echo 32 ;;

@@ -71,6 +71,7 @@ def test_fresh_install_gets_every_variable(tmp_path: Path, run: Runner) -> None:
     assert env["POSTGRES_APP_PASSWORD"] != env["POSTGRES_PASSWORD"]
     assert env["FREQTRADE__API_SERVER__USERNAME"] == "owner"
     assert "TELEGRAM_BOT_TOKEN" not in env  # optional: stays commented out
+    assert env["INBOX_GITHUB_TOKEN"] == ""  # D-66: pasted by the owner, never generated
     assert "WARNING" not in (out.stdout + out.stderr).upper()
 
 

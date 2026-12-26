@@ -51,6 +51,12 @@ def make_repo(path: Path) -> Path:
     return path
 
 
+def make_bare(path: Path, seed: Path) -> Path:
+    """A bare repository holding the commits of ``seed`` (the remote of the push tests)."""
+    git(path.parent, "clone", "-q", "--bare", str(seed), str(path))
+    return path
+
+
 def commit(repo: Path, message: str = "c") -> str:
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", message)

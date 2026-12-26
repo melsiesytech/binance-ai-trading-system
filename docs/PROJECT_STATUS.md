@@ -124,7 +124,8 @@ Owner roadmap, Phase 6 = regime detection, opportunity ranking, strategy selecti
 - **Verified fact (as of 2026-12-21):** CI is blocked by GitHub Actions billing (no job started), so CI has not run on this work and **both Docker images are unverified**.
 - **Acceptance pending on the owner's PC** (runbook §10): image split, strategy statuses, screener throughput (target ≥ 1,000 variants per hour, not yet measured), parity on real data, trials, the parity row, the inbox.
 - **Gate:** unsigned (D-42); no strategy can be promoted. Nothing here shows that any strategy is profitable.
-- **Open questions:** D-57 (research-only features), D-66 (private inbox access and result return), D-68 (risk refusals in parity), D-69 to D-71 (spec hash alignment before Phase 11, inbox duplicate detection, inbox clone size); D-42 to D-45 and D-55 from earlier phases.
+- **Owner decision (2026-12-23, D-66, closed):** private inbox reached with a token limited to `melsiesytech/trading-research-inbox`; the runner pushes its results back to `results/` (verified fact: code and tests; not yet run on the owner's PC: needs the token in `.env`, runbook §10 step 7).
+- **Open questions:** D-57 (research-only features), D-68 (risk refusals in parity), D-69 to D-71 (spec hash alignment before Phase 11, inbox duplicate detection, inbox clone size); D-42 to D-45 and D-55 from earlier phases.
 
 ## Phase 11 implementation status (2026-12-22, branch feat/phase-11-governance, not merged)
 - **Verified fact (tests in the build environment):** the status state machine and transition records, rule signature and freeze reasons, suspension, reinstatement and retirement rules, the hourly ops job, owner commands, rulebook and signing refusals, the research evidence job, the library in the daily report.

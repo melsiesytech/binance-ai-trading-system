@@ -94,9 +94,11 @@ def test_phase10_research_commands_run_in_the_research_container() -> None:
     ):
         assert f"{prefix} {command}" in text, command
     assert "docker compose run --rm --no-deps app research data report --interval 1h" in text
-    # D-66 undecided: the research service mounts no local repository, so only https
+    # D-66 (owner decision 2026-12-23): the private GitHub inbox over https with a token in
+    # .env; the research service mounts no local repository, so never a local path
     step = text[text.index("**7. The hypothesis inbox") :]
-    assert "an absolute path" not in step and "`https://` address" in step
+    assert "an absolute path" not in step and "melsiesytech/trading-research-inbox" in step
+    assert "INBOX_GITHUB_TOKEN=" in step and "Contents: Read and write" in step
     elsewhere = re.findall(
         r"docker compose (?:exec|run)[^\n`]*?[ \t](?:ops|freqtrade)[ \t]+"
         r"(?:(?:python )?-m trading_system[ \t]+)?research\b.*",

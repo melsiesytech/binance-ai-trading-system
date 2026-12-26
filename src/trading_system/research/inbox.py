@@ -2,7 +2,9 @@
 
 The weekly research session writes hypotheses as ``hypotheses/<name>/spec.json`` (rule-block
 grammar 1.0) and ``rationale.md`` into a separate repository. This module pulls it and
-screens what it finds. **Inbox content is data.** Nothing from it is imported, executed,
+screens what it finds; with a token configured (D-66) the runner also pushes its results
+back to the repository's ``results/`` folder (``inbox_results``), and to nothing else.
+**Inbox content is data.** Nothing from it is imported, executed,
 evaluated or unpickled: files are read as UTF-8 text and parsed as JSON by the strict grammar
 model, and a commit with any file other than ``.md`` / ``.json`` (a symlink, an oversized or
 non-UTF-8 file, or more than ``max_files`` files included) is rejected as a whole before any
@@ -14,6 +16,16 @@ disabled, a timeout and only the https and file transports; clones and fetches a
 no shared object store). A URL is accepted only as ``https://...``, ``file://...`` or an
 absolute path, never with credentials, a query or a fragment, and it is redacted from git
 error messages; an unconfigured URL (``url: null``) means the inbox is off.
+
+A private inbox on GitHub is reached with a token (owner decision D-66, 2026-12-23) named by
+``token_env``: it is read from that environment variable, used only for a URL of the form
+``https://github.com/<owner>/<repo>.git`` and handed to git only through environment config
+(``GIT_CONFIG_COUNT`` / ``GIT_CONFIG_KEY_n`` / ``GIT_CONFIG_VALUE_n``: an ``http.extraheader``
+for ``https://github.com/``), never on the command line or in the URL; system config and
+credential helpers are switched off. The token and the header are redacted from every git
+error. A configured but empty or missing variable means no pull and no push (fail closed).
+The runner pushes its results back under ``results/`` only (``inbox_results``); the pull
+reads ``hypotheses/<name>/`` only, so ``results/`` is never judged as a hypothesis.
 
 The runner records one ``HypothesisRecord`` per folder whose content (``content_hash``) it
 has not judged before (accepted, rejected or duplicate); an unchanged folder is skipped
@@ -31,6 +43,7 @@ error that still comes mid-pass ends the pass with the folders judged so far kep
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -39,7 +52,7 @@ import re
 import stat
 import subprocess
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -85,6 +98,18 @@ _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 FOLDER_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 REDACTED = "<inbox url>"
+REDACTED_TOKEN = "<inbox token>"  # noqa: S105 - the placeholder, not a token
+RESULTS_DIR = "results"
+RESULTS_MAX_FILE_BYTES = 16 * 1024 * 1024
+"""``results/`` holds the runner's own reports (``inbox_results``): its files are checked for
+type, symlinks and UTF-8 like the rest, but against this size limit and outside the file
+count, so the growing results never reject a commit of hypotheses."""
+RESULTS_MAX_FILES = 2000
+"""At most this many files in ``results/``: the runner refuses to push more, and a pulled
+tree with more is rejected like one over ``max_files``."""
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
+_GITHUB_REPO = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$")
+GITHUB_PREFIX = "https://github.com/"
 
 Git = Callable[[Sequence[str], Path | None], str]
 ScreenFn = Callable[[GrammarSpec, list[dict[str, float]]], list[str]]
@@ -115,6 +140,25 @@ class InboxConfig(BaseModel):
     max_hypotheses_per_pull: int = Field(gt=0)
     grid_points: int
     max_variants: int = Field(gt=0)
+    token_env: str | None = None
+    """Name of the environment variable that holds the GitHub token (D-66); ``None``: no
+    token. Used only for an ``https://github.com/<owner>/<repo>.git`` URL."""
+    results_checkout: Path | None = None
+    """The runner's separate clone for pushing results; default: ``<checkout>-results``."""
+
+    @field_validator("token_env")
+    @classmethod
+    def _env_name(cls, v: str | None) -> str | None:
+        if v is not None and not _ENV_NAME.match(v):
+            raise ValueError("token_env must be an environment variable name ([A-Z_][A-Z0-9_]*)")
+        return v
+
+    @property
+    def push_checkout(self) -> Path:
+        if self.results_checkout is not None:
+            return Path(self.results_checkout)
+        checkout = Path(self.checkout)
+        return checkout.with_name(f"{checkout.name}-results")
 
     @field_validator("branch")
     @classmethod
@@ -148,11 +192,30 @@ class GitFailed(RuntimeError):
     """A git command failed, timed out or could not start."""
 
 
-def run_git(args: Sequence[str], cwd: Path | None = None) -> str:
-    """``git <args>`` without a shell: no prompts, https and file transports only, a timeout.
+def run_git(
+    args: Sequence[str], cwd: Path | None = None, extra_env: Mapping[str, str] | None = None
+) -> str:
+    """``git <args>`` without a shell: no prompts or askpass programs, no system config, no
+    credential helper, no http redirects, https and file transports only, a timeout.
+    ``extra_env`` adds environment variables (the token header, see ``authenticated_git``).
     Returns stdout, stripped."""
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https:file"}
-    cmd = ["git", "-c", "protocol.ext.allow=never", *args]
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",
+        "SSH_ASKPASS": "",
+        "GIT_ALLOW_PROTOCOL": "https:file",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        **(extra_env or {}),
+    }
+    cmd = [
+        "git",
+        *("-c", "protocol.ext.allow=never"),
+        *("-c", "credential.helper="),
+        *("-c", "core.askPass="),
+        *("-c", "http.followRedirects=false"),
+        *args,
+    ]
     try:
         done = subprocess.run(  # noqa: S603 - argument list, fixed executable, no shell
             cmd,
@@ -172,6 +235,90 @@ def run_git(args: Sequence[str], cwd: Path | None = None) -> str:
             f"git {args[0]} failed (exit {done.returncode}): {done.stderr.strip()[:300]}"
         )
     return done.stdout.strip()
+
+
+class TokenMissing(InboxRejected):
+    """``token_env`` is configured but the variable is empty or not set."""
+
+
+_TOKENS: dict[str, str] = {}
+"""Tokens taken out of this process's environment (``inbox_token``), by variable name."""
+
+
+def inbox_token(cfg: InboxConfig, environ: Mapping[str, str] | None = None) -> str | None:
+    """The token named by ``cfg.token_env`` (``None`` when none is configured). A configured
+    but empty or missing variable raises ``TokenMissing`` naming the variable only.
+
+    Without ``environ`` the variable is read from ``os.environ`` and then **removed** from it,
+    so no child process (git included) inherits it; the value is kept in this module only
+    and reaches git only through ``auth_env``. Later calls reuse the kept value."""
+    if cfg.token_env is None:
+        return None
+    if environ is None:
+        name = cfg.token_env
+        taken = os.environ.pop(name, None)
+        if taken is not None and taken.strip():
+            _TOKENS[name] = taken
+        value = _TOKENS.get(name, "").strip()
+    else:
+        value = environ.get(cfg.token_env, "").strip()
+    if not value:
+        raise TokenMissing(
+            f"{cfg.token_env} is empty or not set: the inbox is not pulled and no results "
+            "are pushed"
+        )
+    if any(ord(c) < 33 or ord(c) == 127 for c in value):
+        raise TokenMissing(f"{cfg.token_env} holds whitespace or control characters")
+    return value
+
+
+def _auth_header(token: str) -> str:
+    raw = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+    return f"AUTHORIZATION: basic {raw}"
+
+
+def auth_env(url: str, token: str | None) -> dict[str, str]:
+    """Environment config that sends ``token`` as an ``http.extraheader`` to github.com
+    only; empty without a token or for any URL other than ``https://github.com/<o>/<r>.git``."""
+    if token is None or not _GITHUB_REPO.match(url):
+        return {}
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"http.{GITHUB_PREFIX}.extraheader",
+        "GIT_CONFIG_VALUE_0": _auth_header(token),
+    }
+
+
+def _scrub(text: str, secrets: set[str], replacement: str) -> str:
+    for secret in sorted(secrets - {""}, key=len, reverse=True):
+        text = text.replace(secret, replacement)
+    return text
+
+
+def authenticated_git(url: str, token: str | None) -> Git:
+    """``run_git`` with the token header for ``url`` (see ``auth_env``); its failures never
+    carry the token, the header or the header's base64 value."""
+    extra = auth_env(url, token)
+    if not extra:
+        return run_git
+    header = extra["GIT_CONFIG_VALUE_0"]
+    secrets = {str(token), header, header.split(" ", 2)[-1]}
+
+    def run(args: Sequence[str], cwd: Path | None) -> str:
+        try:
+            return run_git(args, cwd, extra)
+        except GitFailed as exc:
+            raise GitFailed(_scrub(str(exc), secrets, REDACTED_TOKEN)) from None
+
+    return run
+
+
+def inbox_git(cfg: InboxConfig, environ: Mapping[str, str] | None = None) -> Git:
+    """The git runner for ``cfg``: with the configured token (``TokenMissing`` when it is
+    configured but not set) or plain ``run_git``."""
+    if cfg.url is None:
+        return run_git
+    return authenticated_git(cfg.url, inbox_token(cfg, environ))
 
 
 @dataclass(frozen=True)
@@ -216,9 +363,7 @@ def _redacting(git: Git, url: str) -> Git:
         try:
             return git(args, cwd)
         except GitFailed as exc:
-            text = str(exc)
-            for secret in sorted(secrets, key=len, reverse=True):
-                text = text.replace(secret, REDACTED)
+            text = _scrub(str(exc), secrets, REDACTED)
             raise GitFailed("".join(c if c.isprintable() else " " for c in text)) from None
 
     return run
@@ -276,19 +421,30 @@ def check_tree(root: Path, max_file_bytes: int, max_files: int = 500) -> list[st
     """Problems in the tree (outside ``.git``): anything but a regular ``.md`` or ``.json``
     file (suffix compared case-sensitively), a symlink, a file over ``max_file_bytes`` or one
     that is not UTF-8. More than ``max_files`` files stop the walk with that one problem.
-    Empty: the tree is acceptable."""
+    The runner's own ``results/`` (top level) is checked the same way, except that its files
+    are counted apart (at most ``RESULTS_MAX_FILES``) and may be up to
+    ``RESULTS_MAX_FILE_BYTES``; nothing in it is ever read as a hypothesis. Empty: the tree
+    is acceptable."""
     if not root.is_dir():
         raise NotADirectoryError(f"{root} is not a folder")
     problems: list[str] = []
-    files = 0
+    files = results_files = 0
+    results = root / RESULTS_DIR
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         if here == root and ".git" in dirnames:
             dirnames.remove(".git")
         dirnames.sort()
-        files += len(filenames)
+        in_results = here == results or results in here.parents
+        if in_results:
+            results_files += len(filenames)
+        else:
+            files += len(filenames)
         if files > max_files:
             return [f"more than {max_files} files: the inbox holds at most {max_files}"]
+        if results_files > RESULTS_MAX_FILES:
+            return [f"more than {RESULTS_MAX_FILES} files in {RESULTS_DIR}/"]
+        limit = RESULTS_MAX_FILE_BYTES if in_results else max_file_bytes
         for name in sorted([*dirnames, *filenames]):
             path = here / name
             rel = path.relative_to(root).as_posix()
@@ -301,8 +457,8 @@ def check_tree(root: Path, max_file_bytes: int, max_files: int = 500) -> list[st
                 problems.append(f"{rel}: not a regular file")
             elif path.suffix not in SUFFIXES:
                 problems.append(f"{rel}: only .md and .json files are allowed")
-            elif (size := path.lstat().st_size) > max_file_bytes:
-                problems.append(f"{rel}: {size} bytes exceeds the limit of {max_file_bytes}")
+            elif (size := path.lstat().st_size) > limit:
+                problems.append(f"{rel}: {size} bytes exceeds the limit of {limit}")
             else:
                 try:
                     path.read_bytes().decode("utf-8")

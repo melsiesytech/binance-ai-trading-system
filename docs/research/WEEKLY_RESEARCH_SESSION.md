@@ -1,17 +1,32 @@
-# Weekly research session: instructions
+# Research session: instructions
 
-Scheduled Claude Code session that proposes new strategy hypotheses. Labels: **owner
+Scheduled Claude Code session (twice a week; recommendation, 2026-12-23) that proposes new strategy hypotheses and refines promising ones from their results. Labels: **owner
 decision** (settled), **verified fact**, **recommendation**, **assumption**, **open
 question**.
 
 ## What the session does
 
-1. (owner decision) Read the results the research runner wrote to `reports/research/`
-   (`inbox-<date>.md` and `inbox-<date>.json`, numbered `inbox-<date>-2.*` and so on when
-   there are several on one day): each hypothesis with its status (accepted, rejected or
-   duplicate), its reasons, family, sources, evidence label and the standalone summary of its
-   screened variants. These files are the session's only view of the hypothesis log. Learn
-   from rejections and from what was already tried; do not resubmit a duplicate.
+1. (owner decision, D-66 2026-12-23) Read the results the PC runner pushes to the inbox
+   repository under `results/`: `results/library.json` (every hypothesis ever judged, with
+   status, reasons, family, its own screened variants marked `"link": "exact"` and family trial
+   counts) and the per-pass `results/inbox-<date>*.json|md`. Also read `history/` (ideas tested
+   by hand, with their results; the runner never reads that folder). These are the session's
+   view of the hypothesis log. Learn from rejections and from what was already tried; do not
+   resubmit a duplicate.
+   - (recommendation) **Drop** a hypothesis whose variants all have expectancy at or below 0 R
+     after costs, or fewer trades than the gate could ever use: note why in the next
+     rationale, do not retry it with tweaked numbers.
+   - (recommendation) **Refine** a hypothesis only when a variant is positive after costs with
+     enough trades, and only with a stated mechanism for the change (a filter for the market
+     state where it lost, a different exit), never by searching parameters. Every refinement
+     is a new folder and new trials in the same family: the signed gate deflates a family by
+     its trial count, so each refinement makes passing harder. Prefer at most two refinements
+     per family and session.
+   - (recommendation) **Discover**: each session, at least half of the new folders are new
+     mechanisms (new families) from sources, not refinements.
+   - (recommendation) The three shipped strategies (trend-pullback, range-reversion,
+     vol-breakout) may be improved the same way, as grammar hypotheses with a new `key`; their
+     own registry entries are never changed by the session.
 2. (owner decision) Write each new hypothesis **only** as two files in the inbox repository,
    under `hypotheses/<date>-<short-name>/` (the folder name must match
    `^[a-z0-9][a-z0-9._-]{0,79}$`: lower case, digits, `.`, `_`, `-`; other folders are
@@ -39,8 +54,9 @@ question**.
 - (owner decision) Touch the trading repository, the research data, the ledger, `gate.yaml`
   or the holdout window; promote a strategy; call an exchange; use an API key.
 - (owner decision) Claim a hypothesis is profitable. A screened result is a trial in the
-  registry, not evidence: only the owner-signed evidence gate can promote anything, and it is
-  not signed yet.
+  registry, not evidence: only the owner-signed evidence gate can promote anything (signed
+  2026-12-23), and a research hypothesis needs the owner-approved listing step before it can
+  reach paper trading.
 
 ## How the runner treats the inbox
 
@@ -61,8 +77,9 @@ question**.
 - (verified fact) When screening is refused (no holdout anchor yet, no universe members), the
   pass records nothing and the next pull retries; alerts carry counts and folder names only,
   the reasons are in the results files.
-- (open question, D-66) The results are written on the owner's PC and are not yet returned to
-  this session: until the owner decides how, the session sees only what the owner gives it. A
-  private inbox repository cannot be pulled yet (no credentials are accepted).
-- (open question) The owner step that remains: set `url` in `config/research/inbox.yaml` to the
-  inbox repository (an https URL or an absolute local path, without credentials).
+- (owner decision, D-66 2026-12-23) The runner pulls the private inbox repository with a
+  GitHub token limited to it and, after each pass that judged something, pushes results to
+  `results/` only. It never writes `hypotheses/` or `history/`. The session never writes
+  `results/`.
+- (verified fact) Inbox address: `https://github.com/melsiesytech/trading-research-inbox.git`
+  (`config/research/inbox.yaml`).
